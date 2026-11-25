@@ -1993,9 +1993,10 @@ html, body {{
   -webkit-font-smoothing: antialiased;
 }}
 .wrap {{
-  max-width: 780px;
+  max-width: 920px;
+  width: 100%;
   margin: 0 auto;
-  padding: 18px 16px 64px;
+  padding: clamp(14px, 2.6vw, 24px) clamp(14px, 3vw, 28px) 64px;
 }}
 header {{
   padding-bottom: 12px;
@@ -2003,7 +2004,7 @@ header {{
 }}
 h1 {{
   margin: 0;
-  font-size: 20px;
+  font-size: clamp(18px, 2.4vw, 22px);
   font-weight: 700;
   letter-spacing: -0.01em;
 }}
@@ -2020,6 +2021,11 @@ h1 {{
   padding: 12px 0 10px;
   border-bottom: 1px solid var(--border);
 }}
+@media (max-height: 520px) {{
+  .controls {{
+    position: static;
+  }}
+}}
 .search-wrap {{
   position: relative;
   display: flex;
@@ -2027,7 +2033,7 @@ h1 {{
 }}
 #q {{
   width: 100%;
-  padding: 8px 86px 8px 12px;
+  padding: 8px 96px 8px 12px;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--bg-sec);
@@ -2047,22 +2053,24 @@ h1 {{
 }}
 .pills {{
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
-  overflow-x: auto;
   padding-top: 10px;
-  scrollbar-width: none;
 }}
-.pills::-webkit-scrollbar {{ display: none; }}
 .pill {{
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  max-width: 100%;
   border: 1px solid var(--border);
   background: var(--bg-sec);
   color: var(--text);
   padding: 4px 10px;
   border-radius: 999px;
   font-size: 12.5px;
+  line-height: 1.4;
   cursor: pointer;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   transition: background 0.15s, color 0.15s, border-color 0.15s;
 }}
 .pill .cnt {{
@@ -2258,7 +2266,25 @@ h1 {{
       applyFilter();
     }});
   }}
-  if (qInput) qInput.addEventListener("input", applyFilter);
+  if (qInput) {{
+    qInput.addEventListener("input", applyFilter);
+    document.addEventListener("keydown", function(ev) {{
+      if (ev.key === "/" && document.activeElement !== qInput) {{
+        ev.preventDefault();
+        qInput.focus();
+      }} else if (ev.key === "Escape" && (qInput.value || activeSrc !== "all")) {{
+        qInput.value = "";
+        activeSrc = "all";
+        if (pillsWrap) {{
+          pillsWrap.querySelectorAll(".pill").forEach(function(p) {{
+            p.classList.toggle("active", p.dataset.src === "all");
+          }});
+        }}
+        applyFilter();
+        qInput.blur();
+      }}
+    }});
+  }}
 
   var toTop = document.getElementById("to-top");
   if (toTop) {{
