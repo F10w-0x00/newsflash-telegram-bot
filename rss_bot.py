@@ -23,7 +23,6 @@ import json
 import logging
 import os
 import random
-import re
 import sqlite3
 import sys
 import time
@@ -854,8 +853,8 @@ CN_HOLIDAYS_BY_YEAR: dict[int, list[tuple[str, str]]] = {
 }
 
 
-def get_next_holiday(today: date | None = None) -> tuple[str, int]:
-    """零网络延迟的精确中国法定节假日计算（涵盖 2025-2030 精确农历与公历节假日）"""
+def get_next_holiday(today: date | None = None) -> tuple[str, int, str]:
+    """零网络延迟的精确中国法定节假日计算，返回 (节日名, 剩余天数, YYYY-MM-DD)"""
     now = today or datetime.now(TIMEZONE).date()
     candidates: list[tuple[date, str]] = []
 
@@ -871,10 +870,10 @@ def get_next_holiday(today: date | None = None) -> tuple[str, int]:
     candidates.sort(key=lambda item: item[0])
     for h_date, name in candidates:
         if h_date >= now:
-            return name, (h_date - now).days
+            return name, (h_date - now).days, h_date.strftime("%Y-%m-%d")
 
     next_new_year = date(now.year + 1, 1, 1)
-    return "元旦", (next_new_year - now).days
+    return "元旦", (next_new_year - now).days, next_new_year.strftime("%Y-%m-%d")
 
 
 def get_all_targets(today: date | None = None) -> tuple[list[dict], list[dict]]:
@@ -1870,14 +1869,24 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
 
 # ==================== Telegra.ph 分卷排版与可靠发布 ====================
-def _build_article_paragraph(articles: list[dict]) -> dict:
-    children = []
-    for idx, art in enumerate(articles):
-        title = (art["art_title"] or "无标题").strip()
-        children.append({"tag": "a", "attrs": {"href": art["link"]}, "children": [title]})
-        if idx < len(articles) - 1:
-            children.append({"tag": "br"})
-    return {"tag": "p", "children": children}
+def _build_article_list(articles: list[dict]) -> dict:
+    """使用标准 ul/li 列表渲染文章目录，避免 Telegraph 预览摘要吞掉 <br> 导致标题粘连"""
+    return {
+        "tag": "ul",
+        "children": [
+            {
+                "tag": "li",
+                "children": [
+                    {
+                        "tag": "a",
+                        "attrs": {"href": art["link"]},
+                        "children": [(art["art_title"] or "无标题").strip()],
+                    }
+                ],
+            }
+            for art in articles
+        ],
+    }
 
 
 def _section_json_bytes(nodes: list[dict]) -> int:
@@ -1896,7 +1905,7 @@ def _build_feed_sections_bounded(
         heading = heading_builder(start_idx, len(sub_items), len(items))
         sec = [
             {"tag": "h3", "children": [heading]},
-            _build_article_paragraph(sub_items),
+            _build_article_list(sub_items),
             {"tag": "hr"},
         ]
         if _section_json_bytes(sec) <= max_section_bytes or len(sub_items) <= 1:
@@ -2058,50 +2067,16 @@ async def publish_telegraph_page(
     return None
 
 
-# ==================== 伴侣文案排版引擎 ====================
-def strip_custom_target_clause(template: str) -> str:
-    """无未来日程时，优雅剥离模板中涉及 custom_name/custom_days 的分句，保留人设原声"""
-    sentences = re.split(r"([。！？])", template)
-    out: list[str] = []
-    for sent in sentences:
-        if "{custom_name}" in sent or "{custom_days}" in sent:
-            clauses = re.split(r"([，、；])", sent)
-            kept: list[str] = []
-            for part in clauses:
-                if "{custom_name}" in part or "{custom_days}" in part:
-                    if kept and kept[-1] in ("，", "、", "；"):
-                        kept.pop()
-                    continue
-                kept.append(part)
-            sent = "".join(kept).strip("，、；")
-        out.append(sent)
-    return "".join(out)
-
-
-def polish_zero_day_phrasing(text: str) -> str:
-    """将“离 X 还有 0 天 / 距「Y」也只有 0 天了”等机械表述润色为自然的“就在今天”"""
-    verbs = r"(?:就只剩|也仅余|也只余|也只剩|也只有|也还剩|也还有|仅余|只余|亦余|亦剩|剩余|只剩|只有|尚余|尚有|还有|还剩)"
-    text = re.sub(
-        rf"(?:距离|离|距)\s*([^，。！？：]+?)\s*{verbs}\s*0\s*[天日](?:了吗|了吧|了|啦|呢)?",
-        lambda m: f"{m.group(1).strip()} 就在今天",
-        text,
-    )
-    return re.sub(
-        rf"{verbs}\s*0\s*[天日](?:了吗|了吧|了|啦|呢)?",
-        "就在今天",
-        text,
-    )
-
-
+# ==================== 伴侣文案与杂志双层卡片排版引擎（方案 A） ====================
 def format_persona_blog_status(
     persona: dict,
     stats: dict,
     report_type: str = "daily",
     now: datetime | None = None,
 ) -> str:
+    """渲染纯净伴侣开场白（日报活跃时自动去除括号内重复文章名，避免与顶部速览卡片重复）"""
     now = now or datetime.now(TIMEZONE)
     blog_days = stats.get("days", -1)
-    latest_title = stats.get("latest_title") or "最新文章"
     week_count = stats.get("week_count", 0)
     month_count = stats.get("month_count", 0)
     year_count = stats.get("year_count", 0)
@@ -2147,9 +2122,12 @@ def format_persona_blog_status(
     if blog_days == 0:
         tpl = persona.get(
             "daily_opening_active",
-            "夜色深了，方才看见主人博客上新落下的字句（{blog_status_text}）。",
+            "夜色深了，方才看见主人博客上新落下的字句，字里行间都是凝神思考后的余温。",
         )
-        return tpl.format(blog_status_text=f"今日发表了《{html.escape(latest_title)}》")
+        cleaned = tpl.replace("（{blog_status_text}）", "").replace("({blog_status_text})", "")
+        if "{blog_status_text}" in cleaned:
+            cleaned = cleaned.format(blog_status_text="今日已更新博文")
+        return cleaned
 
     tpl = persona.get(
         "daily_opening_quiet",
@@ -2159,108 +2137,133 @@ def format_persona_blog_status(
     return tpl.format(blog_status_text=status_desc)
 
 
-def _format_target_groups(items: list[dict], is_passed: bool) -> list[str]:
-    grouped: dict[tuple[str, int], list[dict]] = {}
-    for t in items:
-        d_val = t["passed_days"] if is_passed else t["days"]
-        grouped.setdefault((t["target_date"], d_val), []).append(t)
-
-    lines: list[str] = []
-    for (t_date, d_val), group_items in grouped.items():
-        if is_passed:
-            day_tag = f"距今已过 {d_val} 天"
-        elif d_val == 0:
-            day_tag = "就在今天"
-        else:
-            day_tag = f"倒计时 {d_val} 天"
-
-        if len(group_items) == 1:
-            it = group_items[0]
-            lines.append(f"• {t_date} ({day_tag}): {html.escape(it['title'])}")
-            if it.get("remark"):
-                lines.append(f"  备注：{html.escape(it['remark'])}")
-        else:
-            titles_str = " · ".join(html.escape(it["title"]) for it in group_items)
-            lines.append(f"• {t_date} ({day_tag}): {titles_str}")
-            for it in group_items:
-                if it.get("remark"):
-                    lines.append(f"  - {html.escape(it['title'])} 备注：{html.escape(it['remark'])}")
-    return lines
-
-
-def format_persona_countdown_a1(
-    persona: dict,
-    holiday_name: str,
-    holiday_days: int,
-    upcoming: list[dict],
-    passed: list[dict],
-    report_type: str = "daily",
-    now: datetime | None = None,
+def _format_dashboard_blog_line(
+    blog_stats: dict, report_type: str, master_today_count: int = 0
 ) -> str:
-    """双分区看板流：完整 HTML 转义、支持无未来日程优雅降级、正确渲染全周期占位符"""
-    now = now or datetime.now(TIMEZONE)
-    tpl = persona.get(f"{report_type}_countdown_remark", "")
-    safe_holiday = html.escape(holiday_name)
+    blog_days = blog_stats.get("days", -1)
+    latest_title = html.escape(blog_stats.get("latest_title") or "")
 
-    if upcoming:
-        min_days = upcoming[0]["days"]
-        same_day_items = [t for t in upcoming if t["days"] == min_days]
-        custom_days = min_days
-        if len(same_day_items) == 1:
-            custom_name = html.escape(same_day_items[0]["title"])
-        elif len(same_day_items) == 2:
-            custom_name = (
-                f"{html.escape(same_day_items[0]['title'])}」与「"
-                f"{html.escape(same_day_items[1]['title'])}"
+    if report_type == "weekly":
+        cnt = blog_stats.get("week_count", 0)
+        if cnt > 0:
+            tail = f" · 最新《{latest_title}》" if latest_title else ""
+            return f"本周发文 <code>{cnt}</code> 篇{tail}"
+        return "本周暂未发布新文章"
+
+    if report_type == "monthly":
+        cnt = blog_stats.get("month_count", 0)
+        if cnt > 0:
+            tail = f" · 最新《{latest_title}》" if latest_title else ""
+            return f"本月发文 <code>{cnt}</code> 篇{tail}"
+        return "本月暂未发布新文章"
+
+    if report_type == "annual":
+        cnt = blog_stats.get("year_count", 0)
+        if cnt > 0:
+            return f"全年累计发文 <code>{cnt}</code> 篇"
+        return "本年暂未发布新文章"
+
+    if blog_days == 0:
+        if latest_title:
+            extra = f" 等 <code>{master_today_count}</code> 篇" if master_today_count > 1 else ""
+            return f"今日更新《{latest_title}》{extra}"
+        return "今日已有新文章发布"
+    if blog_days > 0:
+        return f"距上次更新已过 <code>{blog_days}</code> 天"
+    return "近日暂未检测到新文章"
+
+
+def _format_milestone_line(item: dict) -> str:
+    line = (
+        f"• 历程 · {html.escape(item['title'])} · "
+        f"已过 <code>{item['passed_days']}</code> 天（<code>{item['target_date']}</code>）"
+    )
+    if item.get("remark"):
+        line += f"\n  <i>备注：{html.escape(item['remark'])}</i>"
+    return line
+
+
+def build_digest_card_html(
+    report_type: str,
+    header_date_label: str,
+    period_name: str,
+    blog_stats: dict,
+    master_today_count: int,
+    holiday_info: tuple[str, int, str],
+    upcoming_targets: list[dict],
+    passed_targets: list[dict],
+    article_count: int,
+    feed_count: int,
+    page_urls: list[str],
+    opening_text: str,
+    closing_text: str,
+    is_preview: bool = False,
+) -> str:
+    """
+    方案 A · 杂志双层卡片排版：
+    1. 顶部标题栏 + <blockquote> 速览仪表盘（博客动态 / 时间刻度 / 今日特刊）
+       当历程记事超过 3 条时自动收纳至 <blockquote expandable> 折叠卡片
+    2. 底部伴侣私语（纯净开场 + 晚安收尾，无冗余过渡废话）
+    """
+    preview_badge = "  <i>[预览]</i>" if is_preview else ""
+    header_line = f"<b>NewsFlash · {html.escape(header_date_label)} {html.escape(period_name)}</b>{preview_badge}"
+
+    sections: list[str] = []
+
+    if MASTER_BLOG_RSS or blog_stats.get("days", -1) >= 0:
+        blog_line = _format_dashboard_blog_line(blog_stats, report_type, master_today_count)
+        sections.append(f"<b>博客动态</b>\n{blog_line}")
+
+    h_name, h_days, h_date = holiday_info
+    h_status = "<b>就在今天</b>" if h_days == 0 else f"剩余 <code>{h_days}</code> 天"
+    time_lines = [
+        "<b>时间刻度</b>",
+        f"• 节假 · {html.escape(h_name)} · {h_status}（<code>{h_date}</code>）",
+    ]
+    for t in upcoming_targets:
+        t_status = "<b>就在今天</b>" if t["days"] == 0 else f"剩余 <code>{t['days']}</code> 天"
+        t_line = f"• 目标 · {html.escape(t['title'])} · {t_status}（<code>{t['target_date']}</code>）"
+        if t.get("remark"):
+            t_line += f"\n  <i>备注：{html.escape(t['remark'])}</i>"
+        time_lines.append(t_line)
+
+    collapse_passed = len(passed_targets) > 3
+    if passed_targets and not collapse_passed:
+        for t in passed_targets:
+            time_lines.append(_format_milestone_line(t))
+
+    sections.append("\n".join(time_lines))
+
+    if article_count > 0:
+        digest_summary = f"过去 24h 共收录 <code>{article_count}</code> 篇（<code>{feed_count}</code> 源）"
+        if len(page_urls) > 1:
+            part_links = " · ".join(
+                f'<a href="{u}">第 {i + 1} 卷</a>' for i, u in enumerate(page_urls)
             )
-        else:
-            custom_name = (
-                f"{html.escape(same_day_items[0]['title'])}」等 {len(same_day_items)} 项要务"
-            )
-        active_tpl = tpl
+            digest_summary += f" · {part_links}"
+        elif not page_urls:
+            digest_summary += "\n<i>Telegra.ph 服务暂时繁忙，稍后可发送 /digest 重试</i>"
     else:
-        custom_name = ""
-        custom_days = 0
-        active_tpl = strip_custom_target_clause(tpl)
+        digest_summary = "过去 24h 各订阅源均无新动态"
+    sections.append(f"<b>今日特刊</b>\n{digest_summary}")
 
-    try:
-        main_quote = active_tpl.format(
-            holiday_name=safe_holiday,
-            holiday_days=holiday_days,
-            custom_name=custom_name,
-            custom_days=custom_days,
-            month=now.month,
-            year=now.year,
-        )
-    except Exception:
-        main_quote = active_tpl
+    dashboard_block = "<blockquote>" + "\n\n".join(sections) + "</blockquote>"
 
-    main_quote = polish_zero_day_phrasing(main_quote)
-    lines = [main_quote]
+    blocks = [header_line, dashboard_block]
 
-    if upcoming or passed:
-        lines.append("")
-        raw_transition = persona.get(
-            f"{report_type}_transition",
-            "翻开手边的随身备忘，我替主人把近期的重要事项理一理：",
-        )
-        try:
-            transition_text = raw_transition.format(month=now.month, year=now.year)
-        except Exception:
-            transition_text = raw_transition
-        lines.append(transition_text)
+    if collapse_passed:
+        passed_lines = [f"<b>历程记事（共 {len(passed_targets)} 项）</b>"]
+        passed_lines.extend(_format_milestone_line(t) for t in passed_targets)
+        blocks.append("<blockquote expandable>" + "\n".join(passed_lines) + "</blockquote>")
 
-        if upcoming:
-            lines.append("未来征途：")
-            lines.extend(_format_target_groups(upcoming, is_passed=False))
+    blocks.append(opening_text)
+    blocks.append(closing_text)
 
-        if passed:
-            if upcoming:
-                lines.append("")
-            lines.append("历程记事：")
-            lines.extend(_format_target_groups(passed, is_passed=True))
-
-    return "\n".join(lines)
+    final_card = "\n\n".join(blocks)
+    if page_urls:
+        # 零宽锚点 + LinkPreviewOptions 锁定 Telegram 原生即时预览按钮
+        final_card += f'<a href="{page_urls[0]}">&#x200b;</a>'
+    return final_card
 
 
 # ==================== 晚报生成与推送调度引擎 ====================
@@ -2290,40 +2293,33 @@ async def send_digest_dispatch(
         w_start = (now - timedelta(days=now.weekday())).strftime("%m.%d")
         w_end = (now + timedelta(days=6 - now.weekday())).strftime("%m.%d")
         title_date = f"{now.year}年第{week_num}周 ({w_start} - {w_end})"
-        default_title = "NewsFlash 周度特刊 · {title_date}"
+        header_date_label = f"{now.year}年第{week_num}周"
         period_name = "周报"
     elif rt == "monthly":
         title_date = f"{now.year}年{now.month}月"
-        default_title = "NewsFlash 月度特刊 · {title_date}"
+        header_date_label = title_date
         period_name = "月报"
     elif rt == "annual":
         title_date = f"{now.year}年度全景"
-        default_title = "NewsFlash 年度史册 · {title_date}"
+        header_date_label = f"{now.year}年度"
         period_name = "年报"
     else:
         title_date = now.strftime("%Y年%m月%d日")
-        default_title = "NewsFlash 晚间精编 · {title_date}"
+        header_date_label = now.strftime("%Y-%m-%d")
         period_name = "晚报"
 
     persona = pick_next_persona()
-    title_fmt = persona.get(f"title_{rt}", default_title)
-    header_title = f"<b>{html.escape(title_fmt.format(title_date=title_date))}</b>"
-
     http_client = get_http_client(context)
     blog_stats = await get_master_blog_stats(client=http_client)
-    holiday_name, holiday_days = get_next_holiday(now.date())
+    holiday_info = get_next_holiday(now.date())
     upcoming_targets, passed_targets = get_all_targets(now.date())
 
-    blog_status_text = format_persona_blog_status(persona, blog_stats, report_type=rt, now=now)
-    countdown_text = format_persona_countdown_a1(
-        persona, holiday_name, holiday_days, upcoming_targets, passed_targets, report_type=rt, now=now
-    )
-
+    opening_text = format_persona_blog_status(persona, blog_stats, report_type=rt, now=now)
     closing_tpl = persona.get(f"{rt}_closing", "夜深了，早些歇息吧，主人晚安。")
     try:
-        goodnight_closing = closing_tpl.format(year=now.year, month=now.month)
+        closing_text = closing_tpl.format(year=now.year, month=now.month)
     except Exception:
-        goodnight_closing = closing_tpl
+        closing_text = closing_tpl
 
     with get_db() as conn:
         raw_articles = conn.execute(
@@ -2349,6 +2345,11 @@ async def send_digest_dispatch(
             placeholders = ",".join("?" for _ in art_ids)
             conn.execute(f"UPDATE articles SET is_in_digest = 1 WHERE id IN ({placeholders})", art_ids)
             conn.commit()
+
+    master_today_count = sum(
+        1 for art in valid_articles if is_master_feed(art["feed_id"], art["feed_url"])
+    )
+    active_feed_count = len({art["feed_id"] for art in valid_articles})
 
     page_title = f"NewsFlash {period_name} · {title_date}"
     page_urls: list[str] = []
@@ -2395,33 +2396,26 @@ async def send_digest_dispatch(
             else:
                 logger.error("Telegra.ph 第 %d/%d 卷发布失败", part_num, total_parts)
 
-    telegraph_url = page_urls[0] if page_urls else None
+    final_card = build_digest_card_html(
+        report_type=rt,
+        header_date_label=header_date_label,
+        period_name=period_name,
+        blog_stats=blog_stats,
+        master_today_count=master_today_count,
+        holiday_info=holiday_info,
+        upcoming_targets=upcoming_targets,
+        passed_targets=passed_targets,
+        article_count=len(valid_articles),
+        feed_count=active_feed_count,
+        page_urls=page_urls,
+        opening_text=opening_text,
+        closing_text=closing_text,
+        is_preview=is_preview,
+    )
 
-    card_lines = [
-        header_title,
-        "",
-        blog_status_text,
-        "",
-        "<b>倒数备忘：</b>",
-        countdown_text,
-        "",
-        goodnight_closing,
-    ]
-    final_card = "\n".join(card_lines)
-    if is_preview:
-        final_card = f"<i>[{rt.upper()} 预览]</i>\n\n" + final_card
-
-    if telegraph_url:
-        # 零宽锚点 + LinkPreviewOptions 锁定 Telegram 原生即时预览按钮
-        final_card += f'<a href="{telegraph_url}">&#x200b;</a>'
-        if len(page_urls) > 1:
-            part_links = " · ".join(
-                f'<a href="{u}">第 {i + 1} 卷</a>' for i, u in enumerate(page_urls)
-            )
-            final_card += f"\n\n▍ <b>长报分卷：</b>{part_links}"
-
+    if page_urls:
         preview_opts = LinkPreviewOptions(
-            url=telegraph_url,
+            url=page_urls[0],
             is_disabled=False,
             prefer_large_media=False,
             show_above_text=False,
@@ -2433,8 +2427,6 @@ async def send_digest_dispatch(
             link_preview_options=preview_opts,
         )
     else:
-        if valid_articles:
-            final_card += "\n\n<i>（注：Telegra.ph 服务暂时繁忙，稍后可发送 /digest 重新生成长报）</i>"
         await context.bot.send_message(
             chat_id=ADMIN_USER_ID,
             text=final_card,
