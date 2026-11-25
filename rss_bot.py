@@ -2713,7 +2713,7 @@ async def cmd_del(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "支持单个或批量移除（序号与 <code>/list</code> 一致，删后自动重排）：\n"
             "• <code>/del 9</code>（按序号）\n"
             "• <code>/del 3 5 8</code> 或 <code>/del 10-12</code>（多选 / 区间）\n"
-            "• <code>/del Anthropic</code>（按名称或链接）\n"
+            "• <code>/del V2EX</code>（按名称或链接）\n"
             "• 也支持一次粘贴多行 <code>/del ...</code>，或点击下方直接多选：",
             parse_mode=ParseMode.HTML,
             reply_markup=kb,

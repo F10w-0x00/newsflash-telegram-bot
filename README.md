@@ -1,8 +1,39 @@
+<p align="center">
+  <img src="assets/banner.jpg" alt="NewsFlash Telegram Bot" width="100%">
+</p>
+
 # NewsFlash Telegram Bot
 
 > 纯文本零 Emoji 极简排版 · 33 套无重复伴侣人设 · Material 3 Expressive 单页 WebApp 晚报 · 多协议并发 RSS 聚合系统
 
 NewsFlash 是一个面向个人日常阅读的 Telegram 资讯聚合与晚间陪伴机器人。白天全静默并发采集，每晚 22:00 仅送达 1 张精编晚报卡片，点击按钮即可在 Telegram 内秒开无广告、无 AI 摘要干扰的单页阅读器。
+
+---
+
+## 晚报卡片示例
+
+> **NewsFlash · 2026-11-25 晚报**
+>
+> **博客动态**
+> 今日更新《深入理解分布式一致性》等 2 篇
+>
+> **日程倒数**
+> - `17` 天后 · 英语四级（`2026-12-12`）
+> - `28` 天后 · 期末考试（`2026-12-23`）
+>
+> **下个节假**
+> - `37` 天后 · 元旦（`2027-01-01`）
+>
+> **今日特刊**
+> 过去 24h 共收录 `128` 篇（`10` 源）· 浏览器打开
+>
+> ---
+>
+> 主人今天新写的文章我已经一字不落地看完了，逻辑清晰得让人忍不住想多读两遍。夜色渐深，剩下的时间就安心交给休息吧。
+>
+> 窗外的风有点凉，早些躺下盖好被子。主人，晚安。
+>
+> `[ 打开今日特刊 (128 篇) ]` *(点击秒开单页 M3E WebApp 阅读器)*
 
 ---
 
@@ -102,7 +133,7 @@ python3 rss_bot.py
 | :--- | :--- |
 | `/list` | 查看订阅列表与健康状态（主人博客置顶第 1 位） |
 | `/add <URL...>` | 单个或一次粘贴多行批量添加（支持 RSS/Atom、`rsshub://`、`bgm://`） |
-| `/del <序号/区间/名称...>` | 单个或批量移除（如 `/del 3 5`、`/del 10-12`、`/del Anthropic`） |
+| `/del <序号/区间/名称...>` | 单个或批量移除（如 `/del 3 5`、`/del 10-12`、`/del V2EX`） |
 | `/export` | 导出标准 `.opml` 订阅备份 |
 | 直接发送 `.opml` 文件 | 自动并发探测连通性并批量导入 |
 
@@ -122,11 +153,12 @@ python3 rss_bot.py
 # 批量添加（支持多行直接粘贴）
 /add bgm://groups
 /add bgm://calendar
-/add https://rsshub.app/anthropic/engineering
+/add rsshub://github/trending/daily/python
 
 # 区间或名称批量移除订阅（删后自动连续重排，模糊多命中自动二次确认）
 /del 10-12
 /del 3 5 8
+/del V2EX
 
 # 按名称或全局添加标题屏蔽词
 /block V2EX 招聘 相亲
@@ -140,6 +172,8 @@ python3 rss_bot.py
 
 ```text
 newsflash-telegram-bot/
+├── assets/
+│   └── banner.jpg       # README 顶部视觉头图
 ├── rss_bot.py           # 主程序：并发采集、多协议适配、M3E WebApp 与交互控制中心
 ├── personas.json        # 33 套精编二次元伴侣人设库
 ├── start.sh             # POSIX 后台进程与守护管理脚本
