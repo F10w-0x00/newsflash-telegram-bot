@@ -9,9 +9,9 @@ NewsFlash Telegram Bot
 - 主人个人博客专享 ID = 1（列表置顶、专栏置顶、全周期写作活跃度陪伴）
 - 日程倒数看板：支持完整年份 YYYY-MM-DD，到期自动清理，与节假分区清晰展示
 - 智能时序晋级周期特刊：日报 / 周报 / 月报 / 年报，每晚 22:00 仅推最高层级 1 张精编卡片
-- Telegra.ph 全量收录与多卷防爆分卷引擎：零精选截断、零重复、等宽精确时间戳、卡片内直达阅读（关闭底部冗赘预览框）
+- 自托管 M3E 单页 WebApp 长报引擎 + Telegra.ph 多卷自动降级：零分卷、零重复、等宽精确时间戳、卡片内直达阅读
 - 并发 RSS/Atom 静默轮询（支持 ETag / Last-Modified 条件请求、源健康度监控、自动清理过期缓存）
-- 动态 + 追溯双重严格关键词屏蔽、OPML 拖拽并发导入导出、一键导出复刻 Skill 归档包
+- 原地切换式交互控制中心与全功能原生菜单：订阅增删、OPML 拖拽导入导出、日程增删、关键词动态 + 追溯屏蔽一步直达
 - 原生零依赖 .env 环境变量加载，代码库与生产环境完全同源、零硬编码凭据
 """
 
@@ -28,7 +28,6 @@ import sqlite3
 import sys
 import time
 import xml.etree.ElementTree as ET
-import zipfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -115,6 +114,9 @@ MAX_TELEGRAPH_PAGE_BYTES = 36000
 TELEGRAPH_OVERHEAD_RESERVE = 1800
 POLL_CONCURRENCY = 5
 MASTER_BLOG_CACHE_TTL_SECONDS = 600
+PANEL_FEEDS_PAGE_SIZE = 10
+PANEL_FILTERS_PAGE_SIZE = 10
+PENDING_INPUT_TTL_SECONDS = 300
 
 _POLL_LOCK: asyncio.Lock | None = None
 _MASTER_BLOG_CACHE: dict = {"ts": 0.0, "date": "", "etag": "", "last_modified": "", "stats": None}
@@ -479,11 +481,13 @@ async def send_html_chunked(
     separator: str = "\n\n",
     disable_web_page_preview: bool = True,
     max_len: int = 3900,
+    reply_markup: InlineKeyboardMarkup | None = None,
 ) -> None:
     """按段落安全分片发送 HTML 长消息，避免触发 Telegram 4096 字符上限"""
     current: list[str] = []
     current_len = 0
     sep_len = len(separator)
+    link_opts = LinkPreviewOptions(is_disabled=disable_web_page_preview)
 
     for block in blocks:
         add_len = len(block) + (sep_len if current else 0)
@@ -491,7 +495,7 @@ async def send_html_chunked(
             await message.reply_text(
                 separator.join(current),
                 parse_mode=ParseMode.HTML,
-                disable_web_page_preview=disable_web_page_preview,
+                link_preview_options=link_opts,
             )
             current = [block]
             current_len = len(block)
@@ -503,7 +507,8 @@ async def send_html_chunked(
         await message.reply_text(
             separator.join(current),
             parse_mode=ParseMode.HTML,
-            disable_web_page_preview=disable_web_page_preview,
+            link_preview_options=link_opts,
+            reply_markup=reply_markup,
         )
 
 
@@ -1005,107 +1010,94 @@ async def auth_check(update: Update) -> bool:
     return True
 
 
-# ==================== 菜单与指令文案 ====================
+# ==================== 菜单、实时控制中心与交互辅助 ====================
 HELP_TEXT = (
-    "<b>NewsFlash 指令与功能指南</b>\n\n"
+    "<b>NewsFlash 指令与交互指南</b>\n\n"
+    "<blockquote>推荐直接发送 <code>/menu</code> 打开控制中心，所有查询、增删与预览均可点击按钮原地完成。</blockquote>\n\n"
     "<b>一、 晚报与周期特刊</b>\n"
-    "• <code>/digest</code>（或 <code>/daily</code>）- 手动预览今日晚报\n"
-    "• <code>/weekly</code> - 预览周度特刊（每周日晚 22:00 自动推送）\n"
-    "• <code>/monthly</code> - 预览月度特刊（每月末晚 22:00 自动推送）\n"
-    "• <code>/annual</code> - 预览年度史册（每年 12 月 31 日晚自动推送）\n\n"
+    "• <code>/digest</code>（或 <code>/daily</code>）- 预览今日晚报\n"
+    "• <code>/weekly</code> - 预览周度特刊（每周日晚自动推送）\n"
+    "• <code>/monthly</code> - 预览月度特刊（每月末晚自动推送）\n"
+    "• <code>/annual</code> - 预览年度特刊（每年 12 月 31 日晚自动推送）\n\n"
     "<b>二、 采集与系统运维</b>\n"
-    "• <code>/poll</code> - 立即并发抓取全部订阅源最新动态\n"
+    "• <code>/menu</code> - 打开实时控制中心面板\n"
+    "• <code>/poll</code> - 立即并发抓取全部订阅源\n"
     "• <code>/status</code> - 查看运行状态、源健康度与下次推送倒计时\n\n"
-    "<b>三、 日程倒数看板</b>\n"
-    "• <code>/target &lt;日期&gt; &lt;事项&gt;</code> - 新增或更新日程目标（过期后自动清理）\n"
-    "  <i>例：<code>/target 2026-12-20 研究生初试</code></i>\n"
-    "• <code>/targets</code> - 查看当前日程倒数列表\n"
-    "• <code>/deltarget &lt;编号&gt;</code> - 手动移除指定日程\n\n"
-    "<b>四、 订阅管理</b>\n"
-    "• <code>/add &lt;URL&gt;</code> - 添加 RSS/Atom 订阅源\n"
+    "<b>三、 订阅管理</b>\n"
     "• <code>/list</code> - 查看订阅列表与健康状态（主人博客置顶第 1 位）\n"
-    "• <code>/del &lt;编号&gt;</code> - 取消指定订阅\n"
-    "• <b>直接发送 .opml 文件</b> - 并发探测连通性并批量导入\n"
+    "• <code>/add &lt;URL&gt;</code> - 添加 RSS/Atom 订阅源\n"
+    "• <code>/del &lt;编号&gt;</code> - 取消指定订阅及关联屏蔽规则\n"
     "• <code>/export</code> - 导出标准 .opml 订阅文件\n"
-    "• <code>/export_skill</code> - 一键导出含订阅、33 人设与屏蔽规则的复刻 Skill 压缩包\n\n"
+    "• <b>直接发送 .opml 文件</b> - 并发探测连通性并批量导入\n\n"
+    "<b>四、 日程倒数看板</b>\n"
+    "• <code>/targets</code> - 查看进行中的日程倒数（过期自动清理）\n"
+    "• <code>/target &lt;日期&gt; &lt;事项&gt;</code> - 新增或更新日程目标\n"
+    "  <i>例：<code>/target 2026-12-20 期末考试</code></i>\n"
+    "• <code>/deltarget &lt;编号&gt;</code> - 手动移除指定日程\n\n"
     "<b>五、 关键词屏蔽</b>\n"
-    "• <code>/block &lt;源编号&gt; &lt;关键词...&gt;</code> - 添加标题屏蔽词并追溯清理历史缓存\n"
     "• <code>/blocklist</code> - 查看当前屏蔽规则列表\n"
+    "• <code>/block &lt;源编号&gt; &lt;关键词...&gt;</code> - 添加屏蔽词并追溯清理历史缓存\n"
     "• <code>/unblock &lt;规则ID&gt;</code> 或 <code>/unblock &lt;源编号&gt; &lt;关键词&gt;</code> - 解除屏蔽\n\n"
     "<i>全天后台静默轮询采集；每晚 22:00 准时为主人送达精编晚报。</i>"
 )
 
 
-def build_menu_keyboard() -> InlineKeyboardMarkup:
-    """纯文字对称双列控制面板，严格零 Emoji"""
-    return InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton("预览日报", callback_data="menu_digest"),
-                InlineKeyboardButton("立即抓取", callback_data="menu_poll"),
-            ],
-            [
-                InlineKeyboardButton("预览周报", callback_data="menu_weekly"),
-                InlineKeyboardButton("预览月报", callback_data="menu_monthly"),
-            ],
-            [
-                InlineKeyboardButton("预览年报", callback_data="menu_annual"),
-                InlineKeyboardButton("系统状态", callback_data="menu_status"),
-            ],
-            [
-                InlineKeyboardButton("订阅列表", callback_data="menu_list"),
-                InlineKeyboardButton("日程看板", callback_data="menu_targets"),
-            ],
-            [
-                InlineKeyboardButton("屏蔽过滤", callback_data="menu_blocklist"),
-                InlineKeyboardButton("导出 OPML", callback_data="menu_export"),
-            ],
-            [
-                InlineKeyboardButton("导出 Skill", callback_data="menu_export_skill"),
-                InlineKeyboardButton("指令指南", callback_data="menu_help"),
-            ],
-        ]
-    )
+def get_bot_commands() -> list[BotCommand]:
+    """Telegram 原生左下角全功能分组指令清单（零 Emoji、一眼可扫）"""
+    return [
+        BotCommand("menu", "控制中心 · 一键管理全部功能"),
+        BotCommand("digest", "特刊 · 预览今日晚报"),
+        BotCommand("weekly", "特刊 · 预览周度特刊"),
+        BotCommand("monthly", "特刊 · 预览月度特刊"),
+        BotCommand("annual", "特刊 · 预览年度特刊"),
+        BotCommand("poll", "运维 · 立即抓取全部订阅"),
+        BotCommand("status", "运维 · 系统状态与源健康度"),
+        BotCommand("list", "订阅 · 查看已订阅博客列表"),
+        BotCommand("add", "订阅 · 添加源 (/add URL)"),
+        BotCommand("del", "订阅 · 移除源 (/del 编号)"),
+        BotCommand("export", "订阅 · 导出 OPML 备份文件"),
+        BotCommand("targets", "日程 · 查看日程倒数看板"),
+        BotCommand("target", "日程 · 添加日程 (/target 日期 事项)"),
+        BotCommand("deltarget", "日程 · 删除日程 (/deltarget 编号)"),
+        BotCommand("blocklist", "屏蔽 · 查看关键词屏蔽列表"),
+        BotCommand("block", "屏蔽 · 添加屏蔽词 (/block 源ID 词)"),
+        BotCommand("unblock", "屏蔽 · 解除屏蔽 (/unblock 规则ID)"),
+        BotCommand("help", "帮助 · 完整指令与交互指南"),
+    ]
 
 
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await auth_check(update):
-        return
-    greeting = get_time_greeting()
-    await update.effective_message.reply_text(
-        f"{greeting}，NewsFlash 已就绪。",
-        reply_markup=ReplyKeyboardRemove(),
-    )
-    welcome = (
-        "<b>NewsFlash 控制中心</b>\n\n"
-        f"后台每 {POLL_INTERVAL_MINUTES} 分钟静默采集一次订阅动态，"
-        f"每晚 {EVENING_DIGEST_HOUR:02d}:{EVENING_DIGEST_MINUTE:02d} 准时为主人送达精编晚报。\n\n"
-        "请从下方选择快捷操作，或点击左下角 <code>Menu</code> 浏览全部指令："
-    )
-    await update.effective_message.reply_text(
-        welcome, parse_mode=ParseMode.HTML, reply_markup=build_menu_keyboard()
-    )
+def _short_label(text: str, max_len: int = 15) -> str:
+    clean = " ".join((text or "").split())
+    if len(clean) <= max_len:
+        return clean
+    return clean[: max_len - 1].rstrip() + "…"
 
 
-async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await auth_check(update):
-        return
-    await update.effective_message.reply_text(
-        "<b>NewsFlash 控制中心</b>",
-        parse_mode=ParseMode.HTML,
-        reply_markup=build_menu_keyboard(),
-    )
+def _clear_pending(context: ContextTypes.DEFAULT_TYPE | None) -> None:
+    if context and getattr(context, "user_data", None) is not None:
+        context.user_data.pop("pending_action", None)
 
 
-async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await auth_check(update):
-        return
-    await update.effective_message.reply_text(HELP_TEXT, parse_mode=ParseMode.HTML)
+def _set_pending(context: ContextTypes.DEFAULT_TYPE, action_type: str, **extra) -> None:
+    context.user_data["pending_action"] = {
+        "type": action_type,
+        "ts": time.monotonic(),
+        **extra,
+    }
 
 
-async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await auth_check(update):
-        return
+def _get_pending(context: ContextTypes.DEFAULT_TYPE) -> dict | None:
+    pending = context.user_data.get("pending_action")
+    if not isinstance(pending, dict):
+        return None
+    if (time.monotonic() - float(pending.get("ts", 0.0))) > PENDING_INPUT_TTL_SECONDS:
+        context.user_data.pop("pending_action", None)
+        return None
+    return pending
+
+
+def _collect_system_snapshot(context: ContextTypes.DEFAULT_TYPE | None = None) -> dict:
+    """采集实时运行快照，供控制中心首页与 /status 共用"""
     now = datetime.now(TIMEZONE)
     since_24h_str = (now - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
 
@@ -1127,9 +1119,12 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         last_poll_at = get_setting("last_poll_at", "尚未记录", conn)
 
     upcoming = get_upcoming_targets(now.date())
+    holiday = get_next_holiday(now.date())
     reader_engine = "自托管单页 WebApp" if is_web_digest_enabled() else "Telegra.ph 多卷"
 
-    started_at = context.application.bot_data.get("started_at")
+    started_at = None
+    if context and getattr(context, "application", None):
+        started_at = context.application.bot_data.get("started_at")
     uptime_str = format_duration_cn(time.monotonic() - started_at) if started_at else "未知"
 
     next_digest = now.replace(
@@ -1139,19 +1134,451 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         next_digest += timedelta(days=1)
     next_digest_delta = format_duration_cn((next_digest - now).total_seconds())
 
+    return {
+        "now": now,
+        "feed_count": feed_count,
+        "unhealthy": unhealthy,
+        "art_total": art_total,
+        "art_24h": art_24h,
+        "filter_count": filter_count,
+        "last_poll_at": last_poll_at or "尚未记录",
+        "upcoming": upcoming,
+        "holiday": holiday,
+        "reader_engine": reader_engine,
+        "uptime_str": uptime_str,
+        "next_digest": next_digest,
+        "next_digest_delta": next_digest_delta,
+    }
+
+
+def _build_pagination_row(prefix: str, page: int, total_pages: int) -> list[InlineKeyboardButton]:
+    row: list[InlineKeyboardButton] = []
+    if page > 0:
+        row.append(InlineKeyboardButton("上一页", callback_data=f"{prefix}:{page - 1}"))
+    row.append(InlineKeyboardButton(f"{page + 1} / {total_pages}", callback_data="noop"))
+    if page + 1 < total_pages:
+        row.append(InlineKeyboardButton("下一页", callback_data=f"{prefix}:{page + 1}"))
+    return row
+
+
+def build_home_panel(
+    context: ContextTypes.DEFAULT_TYPE | None = None,
+    greeting: str | None = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """实时概览 + 分组清晰的一级控制中心首页"""
+    snap = _collect_system_snapshot(context)
+    feed_cnt = snap["feed_count"]
+    bad_cnt = len(snap["unhealthy"])
+    upcoming = snap["upcoming"]
+    filter_cnt = snap["filter_count"]
+
+    if bad_cnt:
+        feed_line = f"• 订阅源：<code>{feed_cnt}</code> 源（健康 {feed_cnt - bad_cnt} / 异常 <b>{bad_cnt}</b>）"
+    else:
+        feed_line = f"• 订阅源：<code>{feed_cnt}</code> 源（全部健康）"
+
+    if upcoming:
+        nearest = upcoming[0]
+        day_txt = "<b>就在今天</b>" if nearest["days"] == 0 else f"<code>{nearest['days']}</code> 天后"
+        extra = f"（共 {len(upcoming)} 项）" if len(upcoming) > 1 else ""
+        sched_line = f"• 近期日程：{day_txt} {html.escape(nearest['title'])}{extra}"
+    else:
+        h_name, h_days, _ = snap["holiday"]
+        h_txt = "就在今天" if h_days == 0 else f"{h_days} 天后"
+        sched_line = f"• 近期日程：暂无（下个节假：{html.escape(h_name)} · {h_txt}）"
+
+    engine_short = "WebApp 单页" if is_web_digest_enabled() else "Telegra.ph"
+    header = "<b>NewsFlash 控制中心</b>"
+    if greeting:
+        header += f"\n<i>{html.escape(greeting)}，系统一切运转正常。</i>"
+
+    text = (
+        f"{header}\n\n"
+        f"<blockquote><b>运行概览</b>\n"
+        f"{feed_line}\n"
+        f"• 待发池：过去 24h 收录 <code>{snap['art_24h']}</code> 篇 · 屏蔽 <code>{filter_cnt}</code> 条\n"
+        f"{sched_line}\n"
+        f"• 下次晚报：<code>{snap['next_digest'].strftime('%H:%M')}</code>"
+        f"（距今 {snap['next_digest_delta']}）· {engine_short}</blockquote>\n\n"
+        "<i>点击下方按钮即可原地切换管理页，增删查改全流程免敲命令。</i>"
+    )
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("预览今日晚报", callback_data="a:dg:daily"),
+                InlineKeyboardButton("立即抓取刷新", callback_data="a:poll"),
+            ],
+            [
+                InlineKeyboardButton(f"订阅管理 ({feed_cnt})", callback_data="p:feeds:0"),
+                InlineKeyboardButton(f"日程看板 ({len(upcoming)})", callback_data="p:targets"),
+            ],
+            [
+                InlineKeyboardButton(f"屏蔽过滤 ({filter_cnt})", callback_data="p:filters:0"),
+                InlineKeyboardButton("周期特刊预览", callback_data="p:digests"),
+            ],
+            [
+                InlineKeyboardButton("系统状态详情", callback_data="p:status"),
+                InlineKeyboardButton("完整指令指南", callback_data="p:help"),
+            ],
+            [InlineKeyboardButton("刷新总览", callback_data="p:home")],
+        ]
+    )
+    return text, kb
+
+
+def build_digests_panel() -> tuple[str, InlineKeyboardMarkup]:
+    snap = _collect_system_snapshot(None)
+    text = (
+        "<b>周期特刊预览</b>\n\n"
+        f"<blockquote>• 当前待发池：过去 24h 共 <code>{snap['art_24h']}</code> 篇\n"
+        f"• 长报引擎：{snap['reader_engine']}\n"
+        "• 自动晋级规则：年报 > 月报 > 周报 > 日报\n"
+        f"• 定时推送：每晚 <code>{EVENING_DIGEST_HOUR:02d}:{EVENING_DIGEST_MINUTE:02d}</code> 仅推最高层级 1 封</blockquote>\n\n"
+        "<i>预览模式不会标记文章已发，可随时测试各周期排版效果：</i>"
+    )
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("预览今日晚报", callback_data="a:dg:daily"),
+                InlineKeyboardButton("预览周度特刊", callback_data="a:dg:weekly"),
+            ],
+            [
+                InlineKeyboardButton("预览月度特刊", callback_data="a:dg:monthly"),
+                InlineKeyboardButton("预览年度特刊", callback_data="a:dg:annual"),
+            ],
+            [InlineKeyboardButton("返回控制中心", callback_data="p:home")],
+        ]
+    )
+    return text, kb
+
+
+def build_feeds_panel(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    with get_db() as conn:
+        feeds = conn.execute(
+            "SELECT id, title, url, consecutive_failures, last_error FROM feeds ORDER BY id ASC"
+        ).fetchall()
+
+    total = len(feeds)
+    if total == 0:
+        text = (
+            "<b>订阅管理</b>\n\n"
+            "当前暂无任何订阅源。\n\n"
+            "<i>点击「添加订阅源」输入链接，或直接将 .opml 文件发入聊天窗口批量导入。</i>"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("添加订阅源", callback_data="i:add_feed")],
+                [InlineKeyboardButton("返回控制中心", callback_data="p:home")],
+            ]
+        )
+        return text, kb
+
+    total_pages = max(1, (total + PANEL_FEEDS_PAGE_SIZE - 1) // PANEL_FEEDS_PAGE_SIZE)
+    page = max(0, min(page, total_pages - 1))
+    start = page * PANEL_FEEDS_PAGE_SIZE
+    slice_feeds = feeds[start : start + PANEL_FEEDS_PAGE_SIZE]
+
+    page_suffix = f" · 第 {page + 1}/{total_pages} 页" if total_pages > 1 else ""
+    lines = [f"<b>订阅管理（共 {total} 源{page_suffix}）</b>", ""]
+    for f in slice_feeds:
+        badges = []
+        if is_master_feed(f["id"], f["url"]):
+            badges.append("主人博客")
+        if (f["consecutive_failures"] or 0) >= 2:
+            badges.append(f"异常 {f['consecutive_failures']} 次")
+        badge_str = f" <i>({' · '.join(badges)})</i>" if badges else ""
+        lines.append(f"• <b>[{f['id']}]</b> {html.escape(f['title'])}{badge_str}")
+        lines.append(f"  <code>{html.escape(f['url'])}</code>")
+    lines.append("")
+    lines.append("<i>也支持直接发送 .opml 文件批量导入。</i>")
+
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton("添加订阅源", callback_data="i:add_feed"),
+            InlineKeyboardButton("移除订阅源", callback_data=f"p:fdel:{page}"),
+        ],
+        [
+            InlineKeyboardButton("导出 OPML", callback_data="a:export"),
+            InlineKeyboardButton("立即抓取", callback_data="a:poll"),
+        ],
+    ]
+    if total_pages > 1:
+        rows.append(_build_pagination_row("p:feeds", page, total_pages))
+    rows.append([InlineKeyboardButton("返回控制中心", callback_data="p:home")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+def build_feeds_del_panel(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    with get_db() as conn:
+        feeds = conn.execute("SELECT id, title, url FROM feeds ORDER BY id ASC").fetchall()
+
+    total = len(feeds)
+    if total == 0:
+        return build_feeds_panel(0)
+
+    total_pages = max(1, (total + PANEL_FEEDS_PAGE_SIZE - 1) // PANEL_FEEDS_PAGE_SIZE)
+    page = max(0, min(page, total_pages - 1))
+    start = page * PANEL_FEEDS_PAGE_SIZE
+    slice_feeds = feeds[start : start + PANEL_FEEDS_PAGE_SIZE]
+
+    page_suffix = f"（第 {page + 1}/{total_pages} 页）" if total_pages > 1 else ""
+    text = (
+        f"<b>移除订阅源{page_suffix}</b>\n\n"
+        "请点击要移除的订阅源（进入二次确认，不会误删）："
+    )
+    rows: list[list[InlineKeyboardButton]] = []
+    pair: list[InlineKeyboardButton] = []
+    for f in slice_feeds:
+        lbl = f"[{f['id']}] {_short_label(f['title'], 13)}"
+        pair.append(InlineKeyboardButton(lbl, callback_data=f"p:fdel_cf:{f['id']}:{page}"))
+        if len(pair) == 2:
+            rows.append(pair)
+            pair = []
+    if pair:
+        rows.append(pair)
+    if total_pages > 1:
+        rows.append(_build_pagination_row("p:fdel", page, total_pages))
+    rows.append([InlineKeyboardButton("返回订阅管理", callback_data=f"p:feeds:{page}")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+def build_feed_del_confirm_panel(feed_id: int, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    with get_db() as conn:
+        row = conn.execute("SELECT id, title, url FROM feeds WHERE id = ?", (feed_id,)).fetchone()
+    if not row:
+        return build_feeds_panel(page)
+
+    warn = (
+        "\n\n<b>注意：该源为主人博客置顶源，请确认是否移除。</b>"
+        if is_master_feed(row["id"], row["url"])
+        else ""
+    )
+    text = (
+        "<b>确认移除订阅源</b>\n\n"
+        f"<b>[{row['id']}]</b> {html.escape(row['title'])}\n"
+        f"<code>{html.escape(row['url'])}</code>\n\n"
+        f"移除后将同时清理该源的历史缓存文章与关联屏蔽规则。{warn}"
+    )
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("确认移除", callback_data=f"p:fdel_ok:{feed_id}:{page}"),
+                InlineKeyboardButton("取消", callback_data=f"p:fdel:{page}"),
+            ]
+        ]
+    )
+    return text, kb
+
+
+def build_targets_panel() -> tuple[str, InlineKeyboardMarkup]:
+    now_date = datetime.now(TIMEZONE).date()
+    upcoming = get_upcoming_targets(now_date)
+    h_name, h_days, h_date = get_next_holiday(now_date)
+    h_days_txt = "<b>就在今天</b>" if h_days == 0 else f"<code>{h_days}</code> 天后"
+
+    lines = ["<b>日程倒数看板</b>", ""]
+    if upcoming:
+        for t in upcoming:
+            day_label = "<b>就在今天</b>" if t["days"] == 0 else f"<code>{t['days']}</code> 天后"
+            lines.append(
+                f"• <b>[{t['id']}]</b> {day_label} · {html.escape(t['title'])}（<code>{t['target_date']}</code>）"
+            )
+    else:
+        lines.append("• 当前暂无进行中的个人日程。")
+
+    lines.append("")
+    lines.append(f"<b>下个节假</b>\n• {h_days_txt} · {html.escape(h_name)}（<code>{h_date}</code>）")
+    lines.append("\n<i>过期日程会自动清理；晚报卡片中日程与节假将分区展示。</i>")
+
+    action_row = [InlineKeyboardButton("添加日程", callback_data="i:add_target")]
+    if upcoming:
+        action_row.append(InlineKeyboardButton("删除日程", callback_data="p:tdel"))
+    kb = InlineKeyboardMarkup(
+        [
+            action_row,
+            [InlineKeyboardButton("返回控制中心", callback_data="p:home")],
+        ]
+    )
+    return "\n".join(lines), kb
+
+
+def build_targets_del_panel() -> tuple[str, InlineKeyboardMarkup]:
+    upcoming = get_upcoming_targets()
+    if not upcoming:
+        return build_targets_panel()
+
+    text = "<b>删除日程</b>\n\n请点击要移除的日程（进入二次确认）："
+    rows: list[list[InlineKeyboardButton]] = []
+    for t in upcoming:
+        short_d = t["target_date"][5:] if len(t["target_date"]) >= 10 else t["target_date"]
+        lbl = f"[{t['id']}] {_short_label(t['title'], 16)} ({short_d})"
+        rows.append([InlineKeyboardButton(lbl, callback_data=f"p:tdel_cf:{t['id']}")])
+    rows.append([InlineKeyboardButton("返回日程看板", callback_data="p:targets")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+def build_target_del_confirm_panel(target_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT id, title, target_date FROM countdown_targets WHERE id = ?", (target_id,)
+        ).fetchone()
+    if not row:
+        return build_targets_panel()
+
+    text = (
+        "<b>确认删除日程</b>\n\n"
+        f"<b>[{row['id']}] {html.escape(row['title'])}</b>（<code>{row['target_date']}</code>）"
+    )
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("确认删除", callback_data=f"p:tdel_ok:{target_id}"),
+                InlineKeyboardButton("取消", callback_data="p:tdel"),
+            ]
+        ]
+    )
+    return text, kb
+
+
+def build_filters_panel(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    with get_db() as conn:
+        feeds = conn.execute("SELECT id, title FROM feeds ORDER BY id ASC").fetchall()
+        rows = conn.execute(
+            "SELECT id, feed_id, keyword FROM feed_filters ORDER BY feed_id ASC, id ASC"
+        ).fetchall()
+
+    total = len(rows)
+    if total == 0:
+        text = (
+            "<b>关键词屏蔽过滤</b>\n\n"
+            "当前未设置任何标题屏蔽词。\n\n"
+            "<i>点击「添加屏蔽词」可直接点选目标订阅源，生效时同步追溯清理历史缓存。</i>"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("添加屏蔽词", callback_data="p:fpick:0")],
+                [InlineKeyboardButton("返回控制中心", callback_data="p:home")],
+            ]
+        )
+        return text, kb
+
+    total_pages = max(1, (total + PANEL_FILTERS_PAGE_SIZE - 1) // PANEL_FILTERS_PAGE_SIZE)
+    page = max(0, min(page, total_pages - 1))
+    start = page * PANEL_FILTERS_PAGE_SIZE
+    slice_rows = rows[start : start + PANEL_FILTERS_PAGE_SIZE]
+
+    feed_map = {f["id"]: f["title"] for f in feeds}
+    grouped: dict[int, list[tuple[int, str]]] = {}
+    for r in slice_rows:
+        grouped.setdefault(r["feed_id"], []).append((r["id"], r["keyword"]))
+
+    page_suffix = f" · 第 {page + 1}/{total_pages} 页" if total_pages > 1 else ""
+    lines = [f"<b>关键词屏蔽过滤（共 {total} 条{page_suffix}）</b>", ""]
+    for fid in sorted(grouped.keys()):
+        f_title = feed_map.get(fid, f"未知源 (ID {fid})")
+        kw_items = [f"<code>{html.escape(kw)}</code> (ID:{rid})" for rid, kw in grouped[fid]]
+        lines.append(f"<b>[{fid}] {html.escape(f_title)}</b>\n  " + "，".join(kw_items))
+
+    btn_rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton("添加屏蔽词", callback_data="p:fpick:0"),
+            InlineKeyboardButton("解除屏蔽", callback_data=f"p:frem:{page}"),
+        ]
+    ]
+    if total_pages > 1:
+        btn_rows.append(_build_pagination_row("p:filters", page, total_pages))
+    btn_rows.append([InlineKeyboardButton("返回控制中心", callback_data="p:home")])
+    return "\n".join(lines), InlineKeyboardMarkup(btn_rows)
+
+
+def build_filter_pick_feed_panel(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    with get_db() as conn:
+        feeds = conn.execute("SELECT id, title FROM feeds ORDER BY id ASC").fetchall()
+
+    total = len(feeds)
+    if total == 0:
+        text = "<b>添加屏蔽词</b>\n\n当前暂无任何订阅源，请先添加订阅源。"
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("返回屏蔽过滤", callback_data="p:filters:0")]])
+        return text, kb
+
+    total_pages = max(1, (total + PANEL_FEEDS_PAGE_SIZE - 1) // PANEL_FEEDS_PAGE_SIZE)
+    page = max(0, min(page, total_pages - 1))
+    start = page * PANEL_FEEDS_PAGE_SIZE
+    slice_feeds = feeds[start : start + PANEL_FEEDS_PAGE_SIZE]
+
+    page_suffix = f"（第 {page + 1}/{total_pages} 页）" if total_pages > 1 else ""
+    text = f"<b>添加屏蔽词 · 第 1/2 步{page_suffix}</b>\n\n请点选要设置屏蔽规则的订阅源："
+    rows: list[list[InlineKeyboardButton]] = []
+    pair: list[InlineKeyboardButton] = []
+    for f in slice_feeds:
+        lbl = f"[{f['id']}] {_short_label(f['title'], 13)}"
+        pair.append(InlineKeyboardButton(lbl, callback_data=f"i:add_block:{f['id']}"))
+        if len(pair) == 2:
+            rows.append(pair)
+            pair = []
+    if pair:
+        rows.append(pair)
+    if total_pages > 1:
+        rows.append(_build_pagination_row("p:fpick", page, total_pages))
+    rows.append([InlineKeyboardButton("返回屏蔽过滤", callback_data="p:filters:0")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+def build_filters_rem_panel(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    with get_db() as conn:
+        feeds = conn.execute("SELECT id, title FROM feeds ORDER BY id ASC").fetchall()
+        rows = conn.execute(
+            "SELECT id, feed_id, keyword FROM feed_filters ORDER BY feed_id ASC, id ASC"
+        ).fetchall()
+
+    total = len(rows)
+    if total == 0:
+        return build_filters_panel(0)
+
+    total_pages = max(1, (total + PANEL_FILTERS_PAGE_SIZE - 1) // PANEL_FILTERS_PAGE_SIZE)
+    page = max(0, min(page, total_pages - 1))
+    start = page * PANEL_FILTERS_PAGE_SIZE
+    slice_rows = rows[start : start + PANEL_FILTERS_PAGE_SIZE]
+    feed_map = {f["id"]: f["title"] for f in feeds}
+
+    page_suffix = f"（第 {page + 1}/{total_pages} 页）" if total_pages > 1 else ""
+    text = f"<b>解除屏蔽词{page_suffix}</b>\n\n直接点击下方规则即可立即解除："
+    btn_rows: list[list[InlineKeyboardButton]] = []
+    for r in slice_rows:
+        f_short = _short_label(feed_map.get(r["feed_id"], f"源{r['feed_id']}"), 12)
+        kw_short = _short_label(r["keyword"], 14)
+        btn_rows.append(
+            [
+                InlineKeyboardButton(
+                    f"解除 · {f_short}: {kw_short}",
+                    callback_data=f"p:frem_ok:{r['id']}:{page}",
+                )
+            ]
+        )
+    if total_pages > 1:
+        btn_rows.append(_build_pagination_row("p:frem", page, total_pages))
+    btn_rows.append([InlineKeyboardButton("返回屏蔽过滤", callback_data=f"p:filters:{page}")])
+    return text, InlineKeyboardMarkup(btn_rows)
+
+
+def build_status_text(context: ContextTypes.DEFAULT_TYPE | None = None) -> str:
+    snap = _collect_system_snapshot(context)
+    feed_count = snap["feed_count"]
+    unhealthy = snap["unhealthy"]
     lines = [
         "<b>NewsFlash 系统运转简报</b>",
         "",
-        f"• 持续在线：{uptime_str}",
-        f"• 长报引擎：{reader_engine}",
-        f"• 订阅源数：<b>{feed_count}</b> 个（健康 {feed_count - len(unhealthy)} / 异常 {len(unhealthy)}）",
-        f"• 过去 24h 待发池：<b>{art_24h}</b> 篇（库内累计 {art_total} 篇）",
-        f"• 进行中日程：{len(upcoming)} 项",
-        f"• 关键词屏蔽规则：{filter_count} 条",
-        f"• 最近轮询：{html.escape(last_poll_at or '尚未记录')}",
-        f"• 下次晚报：{next_digest.strftime('%m-%d %H:%M')}（距今 {next_digest_delta}）",
+        "<blockquote>"
+        f"• 持续在线：{snap['uptime_str']}\n"
+        f"• 长报引擎：{snap['reader_engine']}\n"
+        f"• 订阅源数：<b>{feed_count}</b> 个（健康 {feed_count - len(unhealthy)} / 异常 {len(unhealthy)}）\n"
+        f"• 过去 24h 待发池：<b>{snap['art_24h']}</b> 篇（库内累计 {snap['art_total']} 篇）\n"
+        f"• 进行中日程：{len(snap['upcoming'])} 项\n"
+        f"• 关键词屏蔽规则：{snap['filter_count']} 条\n"
+        f"• 最近轮询：{html.escape(snap['last_poll_at'])}\n"
+        f"• 下次晚报：{snap['next_digest'].strftime('%m-%d %H:%M')}（距今 {snap['next_digest_delta']}）"
+        "</blockquote>",
     ]
-
     if unhealthy:
         lines.append("")
         lines.append("<b>近期连续拉取异常的订阅源：</b>")
@@ -1160,16 +1587,101 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 f"• [{row['id']}] {html.escape(row['title'])} "
                 f"（连续失败 {row['consecutive_failures']} 次：{html.escape(row['last_error'] or '未知异常')}）"
             )
+    return "\n".join(lines)
 
-    await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+def build_status_panel(context: ContextTypes.DEFAULT_TYPE | None = None) -> tuple[str, InlineKeyboardMarkup]:
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("立即抓取刷新", callback_data="a:poll"),
+                InlineKeyboardButton("刷新状态", callback_data="p:status"),
+            ],
+            [InlineKeyboardButton("返回控制中心", callback_data="p:home")],
+        ]
+    )
+    return build_status_text(context), kb
 
 
-async def cmd_poll(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+def build_help_panel() -> tuple[str, InlineKeyboardMarkup]:
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("返回控制中心", callback_data="p:home")]])
+    return HELP_TEXT, kb
+
+
+async def _edit_panel(
+    query,
+    text: str,
+    reply_markup: InlineKeyboardMarkup,
+    toast: str | None = None,
+) -> None:
+    try:
+        await query.edit_message_text(
+            text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=reply_markup,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+        await query.answer(toast or "")
+    except BadRequest as exc:
+        if "message is not modified" in str(exc).lower():
+            await query.answer(toast or "已是最新状态")
+        else:
+            raise
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await auth_check(update):
         return
-    status_msg = await update.effective_message.reply_text("正在为主人并发刷新全部订阅源...")
-    summary = await poll_all_feeds(client=get_http_client(context), force_refresh=False)
+    _clear_pending(context)
+    text, kb = build_home_panel(context, greeting=get_time_greeting())
+    await update.effective_message.reply_text(
+        text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
 
+
+async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
+    _clear_pending(context)
+    text, kb = build_home_panel(context)
+    await update.effective_message.reply_text(
+        text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
+
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
+    _clear_pending(context)
+    text, kb = build_help_panel()
+    await update.effective_message.reply_text(
+        text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
+
+
+async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
+    _clear_pending(context)
+    text, kb = build_status_panel(context)
+    await update.effective_message.reply_text(
+        text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
+
+
+def _format_poll_summary_html(summary: dict) -> str:
     lines = [
         "<b>订阅源即时抓取完成</b>",
         f"• 扫描订阅源：{summary['total_feeds']} 个（更新 {summary['updated_feeds']} / 无变更 {summary['not_modified_feeds']} / 异常 {len(summary['failed_feeds'])}）",
@@ -1181,34 +1693,44 @@ async def cmd_poll(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         lines.append("<b>拉取异常列表：</b>")
         for fid, title, err in summary["failed_feeds"][:8]:
             lines.append(f"• [{fid}] {html.escape(title)}：<code>{html.escape(err)}</code>")
+    return "\n".join(lines)
 
-    await status_msg.edit_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+async def cmd_poll(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
+    _clear_pending(context)
+    status_msg = await update.effective_message.reply_text("正在为主人并发刷新全部订阅源...")
+    summary = await poll_all_feeds(client=get_http_client(context), force_refresh=False)
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("预览今日晚报", callback_data="a:dg:daily"),
+                InlineKeyboardButton("返回控制中心", callback_data="p:home"),
+            ]
+        ]
+    )
+    await status_msg.edit_text(
+        _format_poll_summary_html(summary),
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
+    )
 
 
 # ==================== 订阅管理指令 ====================
-async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await auth_check(update):
-        return
-    if not context.args:
-        await update.effective_message.reply_text(
-            "格式错误，请使用：<code>/add https://example.com/feed.xml</code>",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-    url = context.args[0].strip()
-    if not url.startswith(("http://", "https://")):
-        await update.effective_message.reply_text(
-            "链接格式无效，请输入以 <code>http://</code> 或 <code>https://</code> 开头的订阅地址。",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    msg = await update.effective_message.reply_text("正在探测订阅源连通性...")
+async def _execute_add_feed(
+    message,
+    context: ContextTypes.DEFAULT_TYPE,
+    url: str,
+    post_kb: InlineKeyboardMarkup | None = None,
+) -> None:
+    msg = await message.reply_text("正在探测订阅源连通性...")
     res = await fetch_feed(url, client=get_http_client(context))
     if res.status != "ok" or res.feed is None:
         await msg.edit_text(
             f"无法添加该订阅源。\n\n原因：<code>{html.escape(res.error or '未知错误')}</code>",
             parse_mode=ParseMode.HTML,
+            reply_markup=post_kb,
         )
         return
 
@@ -1240,24 +1762,55 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             f"<code>{html.escape(url)}</code>\n\n"
             f"<i>已同步收录过去 24 小时内的 {inserted_count} 篇最新文章，将在今晚 {EVENING_DIGEST_HOUR:02d}:{EVENING_DIGEST_MINUTE:02d} 晚报中呈现。</i>",
             parse_mode=ParseMode.HTML,
-            disable_web_page_preview=True,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+            reply_markup=post_kb,
         )
     except sqlite3.IntegrityError:
-        await msg.edit_text("该订阅源已在列表中，无需重复添加。")
+        await msg.edit_text("该订阅源已在列表中，无需重复添加。", reply_markup=post_kb)
+
+
+async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
+    _clear_pending(context)
+    if not context.args:
+        await update.effective_message.reply_text(
+            "格式错误，请使用：<code>/add https://example.com/feed.xml</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    url = context.args[0].strip()
+    if not url.startswith(("http://", "https://")):
+        await update.effective_message.reply_text(
+            "链接格式无效，请输入以 <code>http://</code> 或 <code>https://</code> 开头的订阅地址。",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    await _execute_add_feed(update.effective_message, context, url)
 
 
 async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await auth_check(update):
         return
+    _clear_pending(context)
     with get_db() as conn:
         feeds = conn.execute(
             "SELECT id, title, url, consecutive_failures, last_error FROM feeds ORDER BY id ASC"
         ).fetchall()
 
     if not feeds:
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("添加订阅源", callback_data="i:add_feed"),
+                    InlineKeyboardButton("返回控制中心", callback_data="p:home"),
+                ]
+            ]
+        )
         await update.effective_message.reply_text(
             "当前暂无任何订阅，请发送 <code>/add &lt;URL&gt;</code> 或直接发送 <code>.opml</code> 文件导入。",
             parse_mode=ParseMode.HTML,
+            reply_markup=kb,
         )
         return
 
@@ -1277,12 +1830,25 @@ async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             entry_text += f"\n<i>最近错误：{html.escape(f['last_error'])}</i>"
         blocks.append(entry_text)
 
-    await send_html_chunked(update.effective_message, blocks)
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("添加订阅源", callback_data="i:add_feed"),
+                InlineKeyboardButton("移除订阅源", callback_data="p:fdel:0"),
+            ],
+            [
+                InlineKeyboardButton("导出 OPML", callback_data="a:export"),
+                InlineKeyboardButton("控制中心", callback_data="p:home"),
+            ],
+        ]
+    )
+    await send_html_chunked(update.effective_message, blocks, reply_markup=kb)
 
 
 async def cmd_del(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await auth_check(update):
         return
+    _clear_pending(context)
     if not context.args:
         await update.effective_message.reply_text(
             "格式错误，请使用：<code>/del &lt;编号&gt;</code>（编号可通过 /list 查看）",
@@ -1340,6 +1906,7 @@ def build_opml_xml(feeds, doc_title: str = "NewsFlash RSS Subscriptions") -> str
 async def cmd_export(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await auth_check(update):
         return
+    _clear_pending(context)
     with get_db() as conn:
         feeds = conn.execute("SELECT title, url FROM feeds ORDER BY id ASC").fetchall()
 
@@ -1359,37 +1926,21 @@ async def cmd_export(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 
 # ==================== 日程倒数指令 ====================
-async def cmd_target(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await auth_check(update):
-        return
-    if not context.args or len(context.args) < 2:
-        await update.effective_message.reply_text(
-            "格式错误，请使用：<code>/target &lt;日期&gt; &lt;事项名称&gt;</code>\n"
-            "<i>示例：<code>/target 2026-12-20 期末考试</code></i>",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    date_str = context.args[0].strip()
-    title = " ".join(context.args[1:]).strip()
-    if not title:
-        await update.effective_message.reply_text("事项名称不能为空，请补充后重试。")
-        return
-
+async def _execute_add_target(
+    message,
+    date_str: str,
+    title: str,
+    post_kb: InlineKeyboardMarkup | None = None,
+) -> tuple[bool, str | None]:
     target_date, err = parse_target_date(date_str)
     if err or not target_date:
-        await update.effective_message.reply_text(html.escape(err or "日期格式无效"), parse_mode=ParseMode.HTML)
-        return
+        return False, err or "日期格式无效"
 
     now = datetime.now(TIMEZONE).date()
     t_date = datetime.strptime(target_date, "%Y-%m-%d").date()
     diff_days = (t_date - now).days
     if diff_days < 0:
-        await update.effective_message.reply_text(
-            f"日期 <code>{target_date}</code> 已经过去，日程倒数仅支持今天及以后的日期。",
-            parse_mode=ParseMode.HTML,
-        )
-        return
+        return False, f"日期 {target_date} 已经过去，日程倒数仅支持今天及以后的日期。"
 
     with get_db() as conn:
         cur = conn.cursor()
@@ -1415,38 +1966,53 @@ async def cmd_target(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             action_desc = "已为主人记入日程倒数"
 
     desc = "<b>就在今天</b>" if diff_days == 0 else f"<b>{diff_days}</b> 天后"
-    await update.effective_message.reply_text(
+    await message.reply_text(
         f"{action_desc}：\n<b>[{new_id}] {html.escape(title)}</b> · {desc}（<code>{target_date}</code>）",
         parse_mode=ParseMode.HTML,
+        reply_markup=post_kb,
     )
+    return True, None
+
+
+async def cmd_target(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
+    _clear_pending(context)
+    if not context.args or len(context.args) < 2:
+        await update.effective_message.reply_text(
+            "格式错误，请使用：<code>/target &lt;日期&gt; &lt;事项名称&gt;</code>\n"
+            "<i>示例：<code>/target 2026-12-20 期末考试</code></i>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    date_str = context.args[0].strip()
+    title = " ".join(context.args[1:]).strip()
+    if not title:
+        await update.effective_message.reply_text("事项名称不能为空，请补充后重试。")
+        return
+
+    ok, err_msg = await _execute_add_target(update.effective_message, date_str, title)
+    if not ok and err_msg:
+        await update.effective_message.reply_text(html.escape(err_msg), parse_mode=ParseMode.HTML)
 
 
 async def cmd_targets(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await auth_check(update):
         return
-    upcoming = get_upcoming_targets()
-    if not upcoming:
-        await update.effective_message.reply_text(
-            "当前暂无进行中的日程。\n"
-            "发送 <code>/target &lt;日期&gt; &lt;事项名称&gt;</code> 即可添加。",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    lines = ["<b>日程倒数看板</b>", ""]
-    for t in upcoming:
-        day_label = "<b>就在今天</b>" if t["days"] == 0 else f"<code>{t['days']}</code> 天后"
-        lines.append(
-            f"• <b>[{t['id']}]</b> {day_label} · {html.escape(t['title'])}（<code>{t['target_date']}</code>）"
-        )
-
-    lines.append("\n<i>移除指令：<code>/deltarget &lt;编号&gt;</code>（过期日程会自动清理）</i>")
-    await send_html_chunked(update.effective_message, lines, separator="\n")
+    _clear_pending(context)
+    text, kb = build_targets_panel()
+    await update.effective_message.reply_text(
+        text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
+    )
 
 
 async def cmd_deltarget(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await auth_check(update):
         return
+    _clear_pending(context)
     if not context.args:
         await update.effective_message.reply_text(
             "格式错误，请使用：<code>/deltarget &lt;编号&gt;</code>（编号可通过 /targets 查看）",
@@ -1476,143 +2042,20 @@ async def cmd_deltarget(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     )
 
 
-# ==================== 动态导出 1:1 复刻 Skill 压缩包 ====================
-async def cmd_export_skill(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await auth_check(update):
-        return
-    status_msg = await update.effective_message.reply_text("正在为主人打包最新 Skill 复刻归档...")
-
-    with get_db() as conn:
-        feeds = conn.execute("SELECT id, title, url FROM feeds ORDER BY id ASC").fetchall()
-        filters_rows = conn.execute(
-            """
-            SELECT ff.id, ff.feed_id, f.title AS feed_title, ff.keyword
-            FROM feed_filters ff
-            JOIN feeds f ON ff.feed_id = f.id
-            ORDER BY ff.feed_id ASC, ff.id ASC
-            """
-        ).fetchall()
-
-    opml_str = build_opml_xml(feeds, doc_title="NewsFlash Subscriptions Baseline")
-    filters_data = [
-        {
-            "feed_id": r["feed_id"],
-            "feed_title": r["feed_title"],
-            "keyword": r["keyword"],
-        }
-        for r in filters_rows
-    ]
-    filters_json_str = json.dumps(filters_data, ensure_ascii=False, indent=2)
-
-    grouped_filters: dict[str, list[str]] = {}
-    for r in filters_rows:
-        grouped_filters.setdefault(r["feed_title"], []).append(r["keyword"])
-    filter_lines = [
-        f"- Target Feed: `{f_title}`\n  Blocked Keywords: `{', '.join(kws)}`"
-        for f_title, kws in grouped_filters.items()
-    ]
-    filters_md_block = "\n".join(filter_lines) if filter_lines else "- 当前未设置任何屏蔽词"
-
-    skill_md = f"""---
-name: tg-rss-digest-bot
-description: Build, deploy, and maintain an automated Telegram RSS evening digest bot with daytime silence, Master-companion tone, 33 no-repeat personas, auto-pruning schedule countdowns, self-hosted M3E WebApp reader with Telegra.ph fallback, ETag concurrent polling, retroactive title keyword filtering, and Master blog ID=1 top priority.
----
-
-# Telegram RSS Digest Bot Builder
-
-A comprehensive engineering guide for an AI Agent to build, deploy, and configure a personalized Telegram RSS Subscription & Evening Digest Bot 1:1 from scratch.
-
-## 1. System Architecture & Prerequisites
-- **OS**: FreeBSD 14+ / Linux / Docker
-- **Runtime**: Python 3.11+
-- **Database**: SQLite3 (WAL mode)
-- **Configuration**: `.env` file loaded natively without hardcoded secrets
-- **Dependencies**: `python-telegram-bot[job-queue]>=20.8`, `httpx>=0.27.0`, `feedparser>=6.0.11`, `tzdata>=2024.1`
-
-## 2. Core Business Rules & Constraints
-1. **Master's Blog Dedicated ID = 1 & Absolute Top Priority**:
-   - Master's blog MUST be registered as `id = 1` in `feeds`, displayed once at the top under Master Column without duplication.
-2. **Strict Daytime Silence & Concurrent Conditional Polling**:
-   - Background concurrent polling every {POLL_INTERVAL_MINUTES} minutes with ETag/Last-Modified support and feed health monitoring; zero daytime popups.
-3. **Master Personalization & 33 Companion Personas**:
-   - MUST address user exclusively as "主人" (Master).
-   - 33 distinct companion personas rotate via persistent shuffled bag (no back-to-back repeats) across daily, weekly, monthly, and annual digests.
-4. **Auto-Pruning Schedule & Built-In Holiday Table**:
-   - Supports full `YYYY-MM-DD` dates; expired schedules are automatically purged; personal countdowns and statutory holidays are rendered in separate dashboard sections.
-5. **Dual-Engine Digest Reader (Self-Hosted M3E WebApp + Telegra.ph Fallback)**:
-   - When `DIGEST_WEB_DIR` and `DIGEST_WEB_BASE_URL` are configured, publishes a single-page Material 3 Expressive HTML reader opened via Telegram WebApp button (zero volume splits, zero Cocoon AI summary).
-   - Automatically falls back to Telegra.ph multi-volume publishing when self-hosted web vars are unset.
-6. **Strict Zero-Emoji UI & Typography**:
-   - 100% pure plain text across all buttons, messages, logs, and commits.
-
-## 3. Subscriptions Baseline
-```xml
-{opml_str}
-```
-
-## 4. Active Keyword Filters
-{filters_md_block}
-"""
-
-    zip_buffer = io.BytesIO()
-    with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zip_file:
-        zip_file.writestr("SKILL.md", skill_md.encode("utf-8"))
-        zip_file.writestr("subscriptions.opml", opml_str.encode("utf-8"))
-        zip_file.writestr("feed_filters.json", filters_json_str.encode("utf-8"))
-        zip_file.writestr(
-            "personas.json",
-            json.dumps(load_personas(), ensure_ascii=False, indent=2).encode("utf-8"),
-        )
-
-    zip_buffer.seek(0)
-    filename = f"tg_rss_bot_skill_{datetime.now(TIMEZONE).strftime('%Y%m%d_%H%M%S')}.zip"
-
-    try:
-        await status_msg.delete()
-    except Exception:
-        pass
-
-    await update.effective_message.reply_document(
-        document=zip_buffer,
-        filename=filename,
-        caption=(
-            "已为主人完成 1:1 复刻归档打包，内含：\n"
-            "• <code>SKILL.md</code>（核心架构与约束规范）\n"
-            "• <code>subscriptions.opml</code>（当前全部订阅基准）\n"
-            "• <code>feed_filters.json</code>（当前生效的屏蔽词规则）\n"
-            "• <code>personas.json</code>（33 套精编伴侣人设库）"
-        ),
-        parse_mode=ParseMode.HTML,
-    )
-
-
 # ==================== 关键词过滤指令 ====================
-async def cmd_block(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await auth_check(update):
-        return
-    if not context.args or len(context.args) < 2:
-        await update.effective_message.reply_text(
-            "格式错误，请使用：<code>/block &lt;源编号&gt; &lt;关键词1&gt; [关键词2...]</code>\n"
-            "<i>（编号可通过 /list 查看，多个关键词以空格分隔）</i>",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-    raw_feed_id = context.args[0].strip()
-    if not raw_feed_id.isdigit():
-        await update.effective_message.reply_text("源编号必须为纯数字，请发送 <code>/list</code> 核对。", parse_mode=ParseMode.HTML)
-        return
-    feed_id = int(raw_feed_id)
-    keywords = [kw.strip() for kw in context.args[1:] if kw.strip()]
-    if not keywords:
-        await update.effective_message.reply_text("请至少输入一个有效的屏蔽关键词。")
-        return
-
+async def _execute_add_block(
+    message,
+    feed_id: int,
+    keywords: list[str],
+    post_kb: InlineKeyboardMarkup | None = None,
+) -> None:
     with get_db() as conn:
         feed = conn.execute("SELECT id, title FROM feeds WHERE id = ?", (feed_id,)).fetchone()
         if not feed:
-            await update.effective_message.reply_text(
+            await message.reply_text(
                 f"未找到编号为 <code>{feed_id}</code> 的订阅源，请发送 <code>/list</code> 核对。",
                 parse_mode=ParseMode.HTML,
+                reply_markup=post_kb,
             )
             return
 
@@ -1654,44 +2097,48 @@ async def cmd_block(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         reply_parts.append(f"• 已存在跳过：<code>{html.escape(', '.join(existed))}</code>")
     if purged_count > 0:
         reply_parts.append(f"<i>（已追溯清理库中 {purged_count} 篇含屏蔽词的历史文章）</i>")
-    await update.effective_message.reply_text("\n".join(reply_parts), parse_mode=ParseMode.HTML)
+    await message.reply_text("\n".join(reply_parts), parse_mode=ParseMode.HTML, reply_markup=post_kb)
+
+
+async def cmd_block(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
+    _clear_pending(context)
+    if not context.args or len(context.args) < 2:
+        await update.effective_message.reply_text(
+            "格式错误，请使用：<code>/block &lt;源编号&gt; &lt;关键词1&gt; [关键词2...]</code>\n"
+            "<i>（编号可通过 /list 查看，多个关键词以空格分隔）</i>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    raw_feed_id = context.args[0].strip()
+    if not raw_feed_id.isdigit():
+        await update.effective_message.reply_text("源编号必须为纯数字，请发送 <code>/list</code> 核对。", parse_mode=ParseMode.HTML)
+        return
+    feed_id = int(raw_feed_id)
+    keywords = [kw.strip() for kw in context.args[1:] if kw.strip()]
+    if not keywords:
+        await update.effective_message.reply_text("请至少输入一个有效的屏蔽关键词。")
+        return
+    await _execute_add_block(update.effective_message, feed_id, keywords)
 
 
 async def cmd_blocklist(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await auth_check(update):
         return
-    with get_db() as conn:
-        feeds = conn.execute("SELECT id, title FROM feeds ORDER BY id ASC").fetchall()
-        rows = conn.execute(
-            "SELECT id, feed_id, keyword FROM feed_filters ORDER BY feed_id ASC, id ASC"
-        ).fetchall()
-
-    if not rows:
-        await update.effective_message.reply_text(
-            "当前未对任何订阅源设置屏蔽词。\n使用 <code>/block &lt;源编号&gt; &lt;关键词&gt;</code> 即可添加。",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    feed_map = {f["id"]: f["title"] for f in feeds}
-    grouped: dict[int, list[tuple[int, str]]] = {}
-    for r in rows:
-        grouped.setdefault(r["feed_id"], []).append((r["id"], r["keyword"]))
-
-    blocks = ["<b>标题关键词屏蔽列表：</b>"]
-    for fid in sorted(grouped.keys()):
-        f_title = feed_map.get(fid, f"未知源 (ID {fid})")
-        kw_items = [f"<code>{html.escape(kw)}</code> (ID:{rid})" for rid, kw in grouped[fid]]
-        blocks.append(f"<b>[{fid}] {html.escape(f_title)}</b>\n  " + "，".join(kw_items))
-    blocks.append(
-        "<i>删除规则：<code>/unblock &lt;规则ID&gt;</code> 或 <code>/unblock &lt;源编号&gt; &lt;关键词&gt;</code></i>"
+    _clear_pending(context)
+    text, kb = build_filters_panel(0)
+    await update.effective_message.reply_text(
+        text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
     )
-    await send_html_chunked(update.effective_message, blocks)
 
 
 async def cmd_unblock(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await auth_check(update):
         return
+    _clear_pending(context)
     if not context.args:
         await update.effective_message.reply_text(
             "格式错误，请使用：\n"
@@ -1752,6 +2199,7 @@ async def cmd_unblock(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 async def handle_opml_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await auth_check(update):
         return
+    _clear_pending(context)
     doc = update.effective_message.document
     if not doc:
         return
@@ -1873,7 +2321,15 @@ async def handle_opml_document(update: Update, context: ContextTypes.DEFAULT_TYP
                 f"\n<i>新订阅源的最新动态已进入待发池，今晚 {EVENING_DIGEST_HOUR:02d}:{EVENING_DIGEST_MINUTE:02d} 准时送达。</i>"
             )
 
-        await status_msg.edit_text("\n".join(report), parse_mode=ParseMode.HTML)
+        post_kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("查看订阅管理", callback_data="p:feeds:0"),
+                    InlineKeyboardButton("控制中心", callback_data="p:home"),
+                ]
+            ]
+        )
+        await status_msg.edit_text("\n".join(report), parse_mode=ParseMode.HTML, reply_markup=post_kb)
     except Exception as exc:
         logger.exception("处理 OPML 文件异常")
         await status_msg.edit_text(
@@ -1882,20 +2338,119 @@ async def handle_opml_document(update: Update, context: ContextTypes.DEFAULT_TYP
         )
 
 
-# ==================== 控制中心回调分发 ====================
-MENU_CALLBACK_DISPATCH = {
-    "menu_digest": lambda u, c: cmd_digest(u, c),
-    "menu_poll": lambda u, c: cmd_poll(u, c),
-    "menu_weekly": lambda u, c: cmd_weekly(u, c),
-    "menu_monthly": lambda u, c: cmd_monthly(u, c),
-    "menu_annual": lambda u, c: cmd_annual(u, c),
-    "menu_status": lambda u, c: cmd_status(u, c),
-    "menu_list": lambda u, c: cmd_list(u, c),
-    "menu_targets": lambda u, c: cmd_targets(u, c),
-    "menu_blocklist": lambda u, c: cmd_blocklist(u, c),
-    "menu_export": lambda u, c: cmd_export(u, c),
-    "menu_export_skill": lambda u, c: cmd_export_skill(u, c),
-    "menu_help": lambda u, c: cmd_help(u, c),
+# ==================== 引导式文字输入与控制中心回调分发 ====================
+async def handle_pending_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """承接控制中心发起的引导式添加操作（仅在有效待输入态响应，日常消息静默忽略）"""
+    user = update.effective_user
+    if not user or user.id != ADMIN_USER_ID or not update.effective_message:
+        return
+    pending = _get_pending(context)
+    if not pending:
+        return
+
+    raw_text = (update.effective_message.text or "").strip()
+    if not raw_text:
+        return
+
+    action_type = pending.get("type")
+    if action_type == "add_feed":
+        if not raw_text.startswith(("http://", "https://")):
+            cancel_kb = InlineKeyboardMarkup(
+                [[InlineKeyboardButton("取消并返回订阅管理", callback_data="i:cancel:feeds")]]
+            )
+            await update.effective_message.reply_text(
+                "链接需以 <code>http://</code> 或 <code>https://</code> 开头，请重新发送，或点击下方取消：",
+                parse_mode=ParseMode.HTML,
+                reply_markup=cancel_kb,
+            )
+            return
+        _clear_pending(context)
+        post_kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("继续添加", callback_data="i:add_feed"),
+                    InlineKeyboardButton("订阅管理", callback_data="p:feeds:0"),
+                ],
+                [InlineKeyboardButton("返回控制中心", callback_data="p:home")],
+            ]
+        )
+        await _execute_add_feed(update.effective_message, context, raw_text, post_kb=post_kb)
+        return
+
+    if action_type == "add_target":
+        parts = raw_text.split(None, 1)
+        if len(parts) < 2 or not parts[1].strip():
+            cancel_kb = InlineKeyboardMarkup(
+                [[InlineKeyboardButton("取消并返回日程看板", callback_data="i:cancel:targets")]]
+            )
+            await update.effective_message.reply_text(
+                "请按「<code>日期 事项名称</code>」格式发送，例如：\n<code>2026-12-20 期末考试</code>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=cancel_kb,
+            )
+            return
+        post_kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("继续添加", callback_data="i:add_target"),
+                    InlineKeyboardButton("查看日程看板", callback_data="p:targets"),
+                ],
+                [InlineKeyboardButton("返回控制中心", callback_data="p:home")],
+            ]
+        )
+        ok, err_msg = await _execute_add_target(
+            update.effective_message, parts[0].strip(), parts[1].strip(), post_kb=post_kb
+        )
+        if ok:
+            _clear_pending(context)
+        else:
+            cancel_kb = InlineKeyboardMarkup(
+                [[InlineKeyboardButton("取消并返回日程看板", callback_data="i:cancel:targets")]]
+            )
+            await update.effective_message.reply_text(
+                f"{html.escape(err_msg or '输入有误')}\n请重新输入，或点击下方取消：",
+                parse_mode=ParseMode.HTML,
+                reply_markup=cancel_kb,
+            )
+        return
+
+    if action_type == "add_block":
+        feed_id = int(pending.get("feed_id", 0))
+        keywords = [kw.strip() for kw in raw_text.split() if kw.strip()]
+        if not keywords:
+            return
+        _clear_pending(context)
+        post_kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("继续添加屏蔽词", callback_data="p:fpick:0"),
+                    InlineKeyboardButton("屏蔽过滤", callback_data="p:filters:0"),
+                ],
+                [InlineKeyboardButton("返回控制中心", callback_data="p:home")],
+            ]
+        )
+        await _execute_add_block(update.effective_message, feed_id, keywords, post_kb=post_kb)
+
+
+LEGACY_CALLBACK_MAP = {
+    "menu_digest": "a:dg:daily",
+    "menu_weekly": "a:dg:weekly",
+    "menu_monthly": "a:dg:monthly",
+    "menu_annual": "a:dg:annual",
+    "menu_poll": "a:poll",
+    "menu_status": "p:status",
+    "menu_list": "p:feeds:0",
+    "menu_targets": "p:targets",
+    "menu_blocklist": "p:filters:0",
+    "menu_export": "a:export",
+    "menu_help": "p:help",
+}
+
+DIGEST_PREVIEW_LABELS = {
+    "daily": "今日晚报",
+    "weekly": "周度特刊",
+    "monthly": "月度特刊",
+    "annual": "年度史册特刊",
 }
 
 
@@ -1906,11 +2461,258 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     if not await auth_check(update):
         await query.answer("未授权访问。", show_alert=True)
         return
-    await query.answer()
 
-    handler = MENU_CALLBACK_DISPATCH.get(query.data or "")
-    if handler:
-        await handler(update, context)
+    raw_data = query.data or ""
+    if raw_data == "noop":
+        await query.answer()
+        return
+
+    data = LEGACY_CALLBACK_MAP.get(raw_data, raw_data)
+    parts = data.split(":")
+
+    # ---- 一级/二级面板原地导航 ----
+    if data == "p:home":
+        _clear_pending(context)
+        text, kb = build_home_panel(context)
+        await _edit_panel(query, text, kb)
+        return
+
+    if data == "p:digests":
+        _clear_pending(context)
+        text, kb = build_digests_panel()
+        await _edit_panel(query, text, kb)
+        return
+
+    if data == "p:status":
+        _clear_pending(context)
+        text, kb = build_status_panel(context)
+        await _edit_panel(query, text, kb)
+        return
+
+    if data == "p:help":
+        _clear_pending(context)
+        text, kb = build_help_panel()
+        await _edit_panel(query, text, kb)
+        return
+
+    if data == "p:targets":
+        _clear_pending(context)
+        text, kb = build_targets_panel()
+        await _edit_panel(query, text, kb)
+        return
+
+    if data == "p:tdel":
+        _clear_pending(context)
+        text, kb = build_targets_del_panel()
+        await _edit_panel(query, text, kb)
+        return
+
+    if len(parts) == 3 and parts[0] == "p" and parts[1] == "tdel_cf" and parts[2].isdigit():
+        _clear_pending(context)
+        text, kb = build_target_del_confirm_panel(int(parts[2]))
+        await _edit_panel(query, text, kb)
+        return
+
+    if len(parts) == 3 and parts[0] == "p" and parts[1] == "tdel_ok" and parts[2].isdigit():
+        _clear_pending(context)
+        t_id = int(parts[2])
+        with get_db() as conn:
+            row = conn.execute("SELECT title FROM countdown_targets WHERE id = ?", (t_id,)).fetchone()
+            conn.execute("DELETE FROM countdown_targets WHERE id = ?", (t_id,))
+        toast = f"已删除日程：{row['title']}" if row else "日程已不存在"
+        text, kb = build_targets_panel()
+        await _edit_panel(query, text, kb, toast=toast)
+        return
+
+    if len(parts) == 3 and parts[0] == "p" and parts[1] == "feeds" and parts[2].isdigit():
+        _clear_pending(context)
+        text, kb = build_feeds_panel(int(parts[2]))
+        await _edit_panel(query, text, kb)
+        return
+
+    if len(parts) == 3 and parts[0] == "p" and parts[1] == "fdel" and parts[2].isdigit():
+        _clear_pending(context)
+        text, kb = build_feeds_del_panel(int(parts[2]))
+        await _edit_panel(query, text, kb)
+        return
+
+    if (
+        len(parts) == 4
+        and parts[0] == "p"
+        and parts[1] == "fdel_cf"
+        and parts[2].isdigit()
+        and parts[3].isdigit()
+    ):
+        _clear_pending(context)
+        text, kb = build_feed_del_confirm_panel(int(parts[2]), int(parts[3]))
+        await _edit_panel(query, text, kb)
+        return
+
+    if (
+        len(parts) == 4
+        and parts[0] == "p"
+        and parts[1] == "fdel_ok"
+        and parts[2].isdigit()
+        and parts[3].isdigit()
+    ):
+        _clear_pending(context)
+        fid = int(parts[2])
+        page = int(parts[3])
+        with get_db() as conn:
+            row = conn.execute("SELECT title FROM feeds WHERE id = ?", (fid,)).fetchone()
+            conn.execute("DELETE FROM feed_filters WHERE feed_id = ?", (fid,))
+            conn.execute("DELETE FROM articles WHERE feed_id = ?", (fid,))
+            conn.execute("DELETE FROM feeds WHERE id = ?", (fid,))
+        toast = f"已移除订阅：{row['title']}" if row else "订阅源已不存在"
+        text, kb = build_feeds_panel(page)
+        await _edit_panel(query, text, kb, toast=toast)
+        return
+
+    if len(parts) == 3 and parts[0] == "p" and parts[1] == "filters" and parts[2].isdigit():
+        _clear_pending(context)
+        text, kb = build_filters_panel(int(parts[2]))
+        await _edit_panel(query, text, kb)
+        return
+
+    if len(parts) == 3 and parts[0] == "p" and parts[1] == "fpick" and parts[2].isdigit():
+        _clear_pending(context)
+        text, kb = build_filter_pick_feed_panel(int(parts[2]))
+        await _edit_panel(query, text, kb)
+        return
+
+    if len(parts) == 3 and parts[0] == "p" and parts[1] == "frem" and parts[2].isdigit():
+        _clear_pending(context)
+        text, kb = build_filters_rem_panel(int(parts[2]))
+        await _edit_panel(query, text, kb)
+        return
+
+    if (
+        len(parts) == 4
+        and parts[0] == "p"
+        and parts[1] == "frem_ok"
+        and parts[2].isdigit()
+        and parts[3].isdigit()
+    ):
+        _clear_pending(context)
+        rid = int(parts[2])
+        page = int(parts[3])
+        with get_db() as conn:
+            row = conn.execute("SELECT keyword FROM feed_filters WHERE id = ?", (rid,)).fetchone()
+            conn.execute("DELETE FROM feed_filters WHERE id = ?", (rid,))
+        toast = f"已解除屏蔽：{row['keyword']}" if row else "该规则已移除"
+        text, kb = build_filters_rem_panel(page)
+        await _edit_panel(query, text, kb, toast=toast)
+        return
+
+    # ---- 引导式输入流程 ----
+    if data == "i:add_feed":
+        _set_pending(context, "add_feed")
+        text = (
+            "<b>添加订阅源</b>\n\n"
+            "请直接发送 RSS / Atom 链接（以 <code>http://</code> 或 <code>https://</code> 开头），\n"
+            "也可以直接把 <code>.opml</code> 文件拖入聊天批量导入。\n\n"
+            "<i>示例：<code>https://example.com/feed.xml</code>（5 分钟内有效）</i>"
+        )
+        kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("取消并返回订阅管理", callback_data="i:cancel:feeds")]]
+        )
+        await _edit_panel(query, text, kb)
+        return
+
+    if data == "i:add_target":
+        _set_pending(context, "add_target")
+        text = (
+            "<b>添加日程倒数</b>\n\n"
+            "请直接发送「<code>日期 事项名称</code>」：\n"
+            "• <code>2026-12-20 期末考试</code>\n"
+            "• <code>01-15 寒假开始</code>\n\n"
+            "<i>同名事项将自动更新日期（5 分钟内有效）。</i>"
+        )
+        kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("取消并返回日程看板", callback_data="i:cancel:targets")]]
+        )
+        await _edit_panel(query, text, kb)
+        return
+
+    if len(parts) == 3 and parts[0] == "i" and parts[1] == "add_block" and parts[2].isdigit():
+        fid = int(parts[2])
+        with get_db() as conn:
+            row = conn.execute("SELECT id, title FROM feeds WHERE id = ?", (fid,)).fetchone()
+        if not row:
+            text, kb = build_filters_panel(0)
+            await _edit_panel(query, text, kb, toast="该订阅源已不存在")
+            return
+        _set_pending(context, "add_block", feed_id=fid, feed_title=row["title"])
+        text = (
+            "<b>添加屏蔽词 · 第 2/2 步</b>\n\n"
+            f"已选择订阅源：<b>[{fid}] {html.escape(row['title'])}</b>\n\n"
+            "请直接发送要屏蔽的标题关键词（多个词用空格分隔），\n"
+            "保存后将同步追溯清理库中已收录的含词文章。\n\n"
+            "<i>示例：<code>招聘 相亲 广告</code>（5 分钟内有效）</i>"
+        )
+        kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("取消并返回屏蔽过滤", callback_data="i:cancel:filters")]]
+        )
+        await _edit_panel(query, text, kb)
+        return
+
+    if len(parts) == 3 and parts[0] == "i" and parts[1] == "cancel":
+        _clear_pending(context)
+        target = parts[2]
+        if target == "feeds":
+            text, kb = build_feeds_panel(0)
+        elif target == "targets":
+            text, kb = build_targets_panel()
+        elif target == "filters":
+            text, kb = build_filters_panel(0)
+        else:
+            text, kb = build_home_panel(context)
+        await _edit_panel(query, text, kb, toast="已取消输入")
+        return
+
+    # ---- 即时执行类动作 ----
+    if data == "a:poll":
+        _clear_pending(context)
+        await query.answer("正在抓取全部订阅源...")
+        try:
+            await query.edit_message_text(
+                "<b>订阅源即时抓取中...</b>\n\n<i>正在并发扫描全部订阅源，请稍候。</i>",
+                parse_mode=ParseMode.HTML,
+            )
+        except BadRequest:
+            pass
+        summary = await poll_all_feeds(client=get_http_client(context), force_refresh=False)
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("预览今日晚报", callback_data="a:dg:daily"),
+                    InlineKeyboardButton("系统状态详情", callback_data="p:status"),
+                ],
+                [InlineKeyboardButton("返回控制中心", callback_data="p:home")],
+            ]
+        )
+        await query.edit_message_text(
+            _format_poll_summary_html(summary),
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+        )
+        return
+
+    if data == "a:export":
+        _clear_pending(context)
+        await query.answer("正在生成 OPML 订阅文件...")
+        await cmd_export(update, context)
+        return
+
+    if len(parts) == 3 and parts[0] == "a" and parts[1] == "dg" and parts[2] in DIGEST_PREVIEW_LABELS:
+        _clear_pending(context)
+        rt = parts[2]
+        label = DIGEST_PREVIEW_LABELS[rt]
+        await query.answer(f"正在生成{label}预览...")
+        await _run_digest_preview(update, context, rt, label)
+        return
+
+    await query.answer("该按钮已过期，请发送 /menu 打开最新控制中心。", show_alert=True)
 
 
 # ==================== 自托管单页静态长报引擎（原生 WebApp · 零 Cocoon · 零分卷） ====================
@@ -3494,18 +4296,22 @@ async def _run_digest_preview(
 
 
 async def cmd_digest(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    _clear_pending(context)
     await _run_digest_preview(update, context, "daily", "今日晚报")
 
 
 async def cmd_weekly(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    _clear_pending(context)
     await _run_digest_preview(update, context, "weekly", "周度特刊")
 
 
 async def cmd_monthly(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    _clear_pending(context)
     await _run_digest_preview(update, context, "monthly", "月度特刊")
 
 
 async def cmd_annual(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    _clear_pending(context)
     await _run_digest_preview(update, context, "annual", "年度史册特刊")
 
 
@@ -3537,22 +4343,7 @@ async def post_init(application: Application) -> None:
     application.bot_data["http_client"] = create_http_client()
     application.bot_data["started_at"] = time.monotonic()
 
-    commands = [
-        BotCommand("menu", "控制中心面板"),
-        BotCommand("digest", "今日晚报预览"),
-        BotCommand("weekly", "周度特刊预览"),
-        BotCommand("monthly", "月度特刊预览"),
-        BotCommand("annual", "年度史册预览"),
-        BotCommand("poll", "立即抓取全部订阅"),
-        BotCommand("status", "系统运行与源健康状态"),
-        BotCommand("targets", "日程倒数看板"),
-        BotCommand("target", "添加日程: /target 日期 事项"),
-        BotCommand("list", "已订阅博客列表"),
-        BotCommand("blocklist", "关键词屏蔽列表"),
-        BotCommand("export", "导出 OPML 订阅文件"),
-        BotCommand("export_skill", "导出 1:1 复刻 Skill 包"),
-        BotCommand("help", "完整指令指南"),
-    ]
+    commands = get_bot_commands()
     try:
         await application.bot.set_my_commands(commands, scope=BotCommandScopeDefault())
         await application.bot.set_my_commands(
@@ -3612,7 +4403,6 @@ def main() -> None:
     app.add_handler(CommandHandler("list", cmd_list))
     app.add_handler(CommandHandler("del", cmd_del))
     app.add_handler(CommandHandler("export", cmd_export))
-    app.add_handler(CommandHandler("export_skill", cmd_export_skill))
 
     app.add_handler(CommandHandler("digest", cmd_digest))
     app.add_handler(CommandHandler("daily", cmd_digest))
@@ -3620,7 +4410,7 @@ def main() -> None:
     app.add_handler(CommandHandler("monthly", cmd_monthly))
     app.add_handler(CommandHandler("annual", cmd_annual))
 
-    # 倒数日与历程指令
+    # 日程倒数指令
     app.add_handler(CommandHandler("target", cmd_target))
     app.add_handler(CommandHandler("targets", cmd_targets))
     app.add_handler(CommandHandler("deltarget", cmd_deltarget))
@@ -3631,9 +4421,10 @@ def main() -> None:
     app.add_handler(CommandHandler("filters", cmd_blocklist))
     app.add_handler(CommandHandler("unblock", cmd_unblock))
 
-    # 按钮回调与 OPML 文档导入
+    # 按钮回调、OPML 文档导入与控制中心引导输入
     app.add_handler(CallbackQueryHandler(handle_callback_query))
     app.add_handler(MessageHandler(filters.Document.ALL & ~filters.COMMAND, handle_opml_document))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_pending_text_input))
 
     job_queue = app.job_queue
     job_queue.run_repeating(
