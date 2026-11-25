@@ -7,7 +7,7 @@ NewsFlash Telegram Bot
 - 33 套二次元伴侣人设无重复袋式轮换（纯净台词，绝无设定标签与自我标称）
 - 全局 100% 纯文本极简排版，严格零 Emoji，唯一称谓「主人」
 - 主人个人博客专享 ID = 1（列表置顶、专栏置顶、全周期写作活跃度陪伴）
-- 倒数日与历程双分区看板：支持完整年份 YYYY-MM-DD，到期自动沉淀为历程记事
+- 日程倒数看板：支持完整年份 YYYY-MM-DD，到期自动清理，与节假分区清晰展示
 - 智能时序晋级周期特刊：日报 / 周报 / 月报 / 年报，每晚 22:00 仅推最高层级 1 张精编卡片
 - Telegra.ph 全量收录与多卷防爆分卷引擎：零精选截断、零重复、等宽精确时间戳、卡片内直达阅读（关闭底部冗赘预览框）
 - 并发 RSS/Atom 静默轮询（支持 ETag / Last-Modified 条件请求、源健康度监控、自动清理过期缓存）
@@ -880,36 +880,43 @@ def get_next_holiday(today: date | None = None) -> tuple[str, int, str]:
     return "元旦", (next_new_year - now).days, next_new_year.strftime("%Y-%m-%d")
 
 
-def get_all_targets(today: date | None = None) -> tuple[list[dict], list[dict]]:
-    """获取所有倒数与历程：返回 (upcoming, passed)"""
+def prune_expired_targets(today: date | None = None) -> int:
+    """自动删除已过期（早于今日）的历史日程"""
+    today_str = (today or datetime.now(TIMEZONE).date()).strftime("%Y-%m-%d")
+    with get_db() as conn:
+        res = conn.execute("DELETE FROM countdown_targets WHERE target_date < ?", (today_str,))
+        deleted = res.rowcount or 0
+    if deleted > 0:
+        logger.info("已自动清理 %d 条已过期的日程记录", deleted)
+    return deleted
+
+
+def get_upcoming_targets(today: date | None = None) -> list[dict]:
+    """清理过期日程并返回按临近程度排序的未来日程列表"""
     now = today or datetime.now(TIMEZONE).date()
+    prune_expired_targets(now)
     with get_db() as conn:
         rows = conn.execute(
             "SELECT id, title, target_date FROM countdown_targets ORDER BY target_date ASC, id ASC"
         ).fetchall()
 
     upcoming: list[dict] = []
-    passed: list[dict] = []
     for r in rows:
         try:
             t_date = datetime.strptime(r["target_date"], "%Y-%m-%d").date()
         except ValueError:
             continue
         diff = (t_date - now).days
-        item = {
-            "id": r["id"],
-            "title": r["title"],
-            "target_date": r["target_date"],
-            "days": diff,
-        }
         if diff >= 0:
-            upcoming.append(item)
-        else:
-            item["passed_days"] = abs(diff)
-            passed.append(item)
-
-    passed.sort(key=lambda x: x["days"], reverse=True)
-    return upcoming, passed
+            upcoming.append(
+                {
+                    "id": r["id"],
+                    "title": r["title"],
+                    "target_date": r["target_date"],
+                    "days": diff,
+                }
+            )
+    return upcoming
 
 
 def parse_target_date(date_str: str, today: date | None = None) -> tuple[str | None, str | None]:
@@ -959,11 +966,11 @@ HELP_TEXT = (
     "<b>二、 采集与系统运维</b>\n"
     "• <code>/poll</code> - 立即并发抓取全部订阅源最新动态\n"
     "• <code>/status</code> - 查看运行状态、源健康度与下次推送倒计时\n\n"
-    "<b>三、 倒数日与历程看板</b>\n"
-    "• <code>/target &lt;日期&gt; &lt;事项&gt;</code> - 新增或更新目标（到期自动沉淀为历程）\n"
+    "<b>三、 日程倒数看板</b>\n"
+    "• <code>/target &lt;日期&gt; &lt;事项&gt;</code> - 新增或更新日程目标（过期后自动清理）\n"
     "  <i>例：<code>/target 2026-12-20 研究生初试</code></i>\n"
-    "• <code>/targets</code> - 查看【未来征途】与【历程记事】双分区看板\n"
-    "• <code>/deltarget &lt;编号&gt;</code> - 移除指定日程或历程记录\n\n"
+    "• <code>/targets</code> - 查看当前日程倒数列表\n"
+    "• <code>/deltarget &lt;编号&gt;</code> - 手动移除指定日程\n\n"
     "<b>四、 订阅管理</b>\n"
     "• <code>/add &lt;URL&gt;</code> - 添加 RSS/Atom 订阅源\n"
     "• <code>/list</code> - 查看订阅列表与健康状态（主人博客置顶第 1 位）\n"
@@ -1065,7 +1072,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         filter_count = conn.execute("SELECT COUNT(*) FROM feed_filters").fetchone()[0]
         last_poll_at = get_setting("last_poll_at", "尚未记录", conn)
 
-    upcoming, passed = get_all_targets(now.date())
+    upcoming = get_upcoming_targets(now.date())
 
     started_at = context.application.bot_data.get("started_at")
     uptime_str = format_duration_cn(time.monotonic() - started_at) if started_at else "未知"
@@ -1083,7 +1090,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         f"• 持续在线：{uptime_str}",
         f"• 订阅源数：<b>{feed_count}</b> 个（健康 {feed_count - len(unhealthy)} / 异常 {len(unhealthy)}）",
         f"• 过去 24h 待发池：<b>{art_24h}</b> 篇（库内累计 {art_total} 篇）",
-        f"• 日程看板：未来征途 {len(upcoming)} 项 · 历程记事 {len(passed)} 项",
+        f"• 进行中日程：{len(upcoming)} 项",
         f"• 关键词屏蔽规则：{filter_count} 条",
         f"• 最近轮询：{html.escape(last_poll_at or '尚未记录')}",
         f"• 下次晚报：{next_digest.strftime('%m-%d %H:%M')}（距今 {next_digest_delta}）",
@@ -1295,7 +1302,7 @@ async def cmd_export(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     )
 
 
-# ==================== 倒数日与历程记事指令 ====================
+# ==================== 日程倒数指令 ====================
 async def cmd_target(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await auth_check(update):
         return
@@ -1321,6 +1328,12 @@ async def cmd_target(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     now = datetime.now(TIMEZONE).date()
     t_date = datetime.strptime(target_date, "%Y-%m-%d").date()
     diff_days = (t_date - now).days
+    if diff_days < 0:
+        await update.effective_message.reply_text(
+            f"日期 <code>{target_date}</code> 已经过去，日程倒数仅支持今天及以后的日期。",
+            parse_mode=ParseMode.HTML,
+        )
+        return
 
     with get_db() as conn:
         cur = conn.cursor()
@@ -1335,7 +1348,7 @@ async def cmd_target(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 (target_date, new_id),
             )
             conn.commit()
-            action_desc = "已为主人更新日程看板中的记录"
+            action_desc = "已为主人更新日程倒数"
         else:
             cur.execute(
                 "INSERT INTO countdown_targets (title, target_date, remark) VALUES (?, ?, '')",
@@ -1343,17 +1356,11 @@ async def cmd_target(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             )
             conn.commit()
             new_id = cur.lastrowid
-            action_desc = "已为主人记入日程看板"
+            action_desc = "已为主人记入日程倒数"
 
-    if diff_days > 0:
-        desc = f"倒计时 <b>{diff_days}</b> 天"
-    elif diff_days == 0:
-        desc = "<b>就在今天</b>"
-    else:
-        desc = f"历程记事 · 距今已过 <b>{abs(diff_days)}</b> 天"
-
+    desc = "<b>就在今天</b>" if diff_days == 0 else f"<b>{diff_days}</b> 天后"
     await update.effective_message.reply_text(
-        f"{action_desc}：\n<b>[{new_id}] {html.escape(title)}</b> · <code>{target_date}</code>（{desc}）",
+        f"{action_desc}：\n<b>[{new_id}] {html.escape(title)}</b> · {desc}（<code>{target_date}</code>）",
         parse_mode=ParseMode.HTML,
     )
 
@@ -1361,35 +1368,23 @@ async def cmd_target(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 async def cmd_targets(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await auth_check(update):
         return
-    upcoming, passed = get_all_targets()
-    if not upcoming and not passed:
+    upcoming = get_upcoming_targets()
+    if not upcoming:
         await update.effective_message.reply_text(
-            "当前日程看板为空。\n"
+            "当前暂无进行中的日程。\n"
             "发送 <code>/target &lt;日期&gt; &lt;事项名称&gt;</code> 即可添加。",
             parse_mode=ParseMode.HTML,
         )
         return
 
-    lines = ["<b>日程与历程双分区看板</b>", ""]
-    if upcoming:
-        lines.append("<b>未来征途：</b>")
-        for t in upcoming:
-            day_label = "就在今天" if t["days"] == 0 else f"倒计时 <b>{t['days']}</b> 天"
-            lines.append(
-                f"• <b>[{t['id']}]</b> {html.escape(t['title'])} · <code>{t['target_date']}</code>（{day_label}）"
-            )
+    lines = ["<b>日程倒数看板</b>", ""]
+    for t in upcoming:
+        day_label = "<b>就在今天</b>" if t["days"] == 0 else f"<code>{t['days']}</code> 天后"
+        lines.append(
+            f"• <b>[{t['id']}]</b> {day_label} · {html.escape(t['title'])}（<code>{t['target_date']}</code>）"
+        )
 
-    if passed:
-        if upcoming:
-            lines.append("")
-        lines.append("<b>历程记事：</b>")
-        for t in passed:
-            lines.append(
-                f"• <b>[{t['id']}]</b> {html.escape(t['title'])} · <code>{t['target_date']}</code>"
-                f"（距今已过 <b>{t['passed_days']}</b> 天）"
-            )
-
-    lines.append("\n<i>彻底移除指令：<code>/deltarget &lt;编号&gt;</code></i>")
+    lines.append("\n<i>移除指令：<code>/deltarget &lt;编号&gt;</code>（过期日程会自动清理）</i>")
     await send_html_chunked(update.effective_message, lines, separator="\n")
 
 
@@ -1920,12 +1915,11 @@ def render_web_digest_html(
         src_key = f"s{idx}"
         name = group["name"]
         is_master = name == "主人专栏"
-        short_name = name if len(name) <= 18 else (name[:17] + "…")
         items = group["items"]
 
         filter_pills.append(
             f'<button type="button" class="pill{" pill-master" if is_master else ""}" data-src="{src_key}" aria-pressed="false">'
-            f'{check_svg}<span class="pill-lbl">{html.escape(short_name)}</span><span class="cnt">{len(items)}</span></button>'
+            f'{check_svg}<span class="pill-lbl">{html.escape(name)}</span><span class="cnt">{len(items)}</span></button>'
         )
 
         li_html_parts: list[str] = []
@@ -3039,13 +3033,6 @@ def _format_dashboard_blog_line(
     return "近日暂未检测到新文章"
 
 
-def _format_milestone_line(item: dict) -> str:
-    return (
-        f"• 历程 · {html.escape(item['title'])} · "
-        f"已过 <code>{item['passed_days']}</code> 天（<code>{item['target_date']}</code>）"
-    )
-
-
 def build_digest_card_html(
     report_type: str,
     header_date_label: str,
@@ -3054,7 +3041,6 @@ def build_digest_card_html(
     master_today_count: int,
     holiday_info: tuple[str, int, str],
     upcoming_targets: list[dict],
-    passed_targets: list[dict],
     article_count: int,
     feed_count: int,
     page_urls: list[str],
@@ -3063,9 +3049,9 @@ def build_digest_card_html(
     is_preview: bool = False,
 ) -> str:
     """
-    方案 A · 杂志双层卡片排版（无底部冗赘链接预览框）：
-    1. 顶部标题栏 + <blockquote> 速览仪表盘（博客动态 / 时间刻度 / 今日特刊直达链接）
-       当历程记事超过 3 条时自动收纳至 <blockquote expandable> 折叠卡片
+    方案 A · 杂志双层卡片排版：
+    1. 顶部标题栏 + <blockquote> 速览仪表盘（博客动态 / 日程倒数 / 下个节假 / 今日特刊）
+       个人日程与法定节假清晰分离，天数前置便于一眼扫清轻重缓急
     2. 底部伴侣私语（纯净开场 + 晚安收尾）
     """
     preview_badge = "  <i>[预览]</i>" if is_preview else ""
@@ -3077,24 +3063,18 @@ def build_digest_card_html(
         blog_line = _format_dashboard_blog_line(blog_stats, report_type, master_today_count)
         sections.append(f"<b>博客动态</b>\n{blog_line}")
 
+    if upcoming_targets:
+        sched_lines = ["<b>日程倒数</b>"]
+        for t in upcoming_targets:
+            day_tag = "<b>就在今天</b>" if t["days"] == 0 else f"<code>{t['days']}</code> 天后"
+            sched_lines.append(
+                f"• {day_tag} · {html.escape(t['title'])}（<code>{t['target_date']}</code>）"
+            )
+        sections.append("\n".join(sched_lines))
+
     h_name, h_days, h_date = holiday_info
-    h_status = "<b>就在今天</b>" if h_days == 0 else f"剩余 <code>{h_days}</code> 天"
-    time_lines = [
-        "<b>时间刻度</b>",
-        f"• 节假 · {html.escape(h_name)} · {h_status}（<code>{h_date}</code>）",
-    ]
-    for t in upcoming_targets:
-        t_status = "<b>就在今天</b>" if t["days"] == 0 else f"剩余 <code>{t['days']}</code> 天"
-        time_lines.append(
-            f"• 目标 · {html.escape(t['title'])} · {t_status}（<code>{t['target_date']}</code>）"
-        )
-
-    collapse_passed = len(passed_targets) > 3
-    if passed_targets and not collapse_passed:
-        for t in passed_targets:
-            time_lines.append(_format_milestone_line(t))
-
-    sections.append("\n".join(time_lines))
+    h_tag = "<b>就在今天</b>" if h_days == 0 else f"<code>{h_days}</code> 天后"
+    sections.append(f"<b>下个节假</b>\n{html.escape(h_name)} · {h_tag}（<code>{h_date}</code>）")
 
     if article_count > 0:
         digest_summary = f"过去 24h 共收录 <code>{article_count}</code> 篇（<code>{feed_count}</code> 源）"
@@ -3113,18 +3093,7 @@ def build_digest_card_html(
     sections.append(f"<b>今日特刊</b>\n{digest_summary}")
 
     dashboard_block = "<blockquote>" + "\n\n".join(sections) + "</blockquote>"
-
-    blocks = [header_line, dashboard_block]
-
-    if collapse_passed:
-        passed_lines = [f"<b>历程记事（共 {len(passed_targets)} 项）</b>"]
-        passed_lines.extend(_format_milestone_line(t) for t in passed_targets)
-        blocks.append("<blockquote expandable>" + "\n".join(passed_lines) + "</blockquote>")
-
-    blocks.append(opening_text)
-    blocks.append(closing_text)
-
-    return "\n\n".join(blocks)
+    return "\n\n".join([header_line, dashboard_block, opening_text, closing_text])
 
 
 # ==================== 晚报生成与推送调度引擎 ====================
@@ -3173,7 +3142,7 @@ async def send_digest_dispatch(
     http_client = get_http_client(context)
     blog_stats = await get_master_blog_stats(client=http_client)
     holiday_info = get_next_holiday(now.date())
-    upcoming_targets, passed_targets = get_all_targets(now.date())
+    upcoming_targets = get_upcoming_targets(now.date())
 
     opening_text = format_persona_blog_status(persona, blog_stats, report_type=rt, now=now)
     closing_tpl = persona.get(f"{rt}_closing", "夜深了，早些歇息吧，主人晚安。")
@@ -3273,7 +3242,6 @@ async def send_digest_dispatch(
         master_today_count=master_today_count,
         holiday_info=holiday_info,
         upcoming_targets=upcoming_targets,
-        passed_targets=passed_targets,
         article_count=len(valid_articles),
         feed_count=active_feed_count,
         page_urls=page_urls,
@@ -3382,7 +3350,7 @@ async def post_init(application: Application) -> None:
         BotCommand("annual", "年度史册预览"),
         BotCommand("poll", "立即抓取全部订阅"),
         BotCommand("status", "系统运行与源健康状态"),
-        BotCommand("targets", "日程与历程双分区看板"),
+        BotCommand("targets", "日程倒数看板"),
         BotCommand("target", "添加日程: /target 日期 事项"),
         BotCommand("list", "已订阅博客列表"),
         BotCommand("blocklist", "关键词屏蔽列表"),
