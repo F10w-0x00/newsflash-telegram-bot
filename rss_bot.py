@@ -4,84 +4,158 @@
 """
 NewsFlash Telegram Bot
 -----------------------
-- 33 种丰富二次元伴侣人设动态轮换（纯净台词，绝无设定标签与自我标称）
-- 全局 100% 纯净排版，严格零 Emoji，彻底去除任何彩色图标与特殊符号
-- 菜单按钮纯文字高质感排版（无 ℹ️ 蓝框，无特殊字符）
-- 主人博客（https://f10w-0x00.github.io/）专享 ID = 1（数字编号第一、排版第一、轮询第一）
-- 晚报开头根据人设与主人博客未更新天数进行阶梯式情感互动
-- 倒数与历程系统（A1）：支持 YYYY-MM-DD 完整年份，未来征途倒数 + 历程记事（已过 X 天）永久保留
-- 排版大瘦身与原生大卡片预加载（C1）：剔除精选高光、剔除冗余统计话术、剔除秒开括号，锁定 Telegra.ph LinkPreviewOptions
-- 周期报表体系（Direction 1 · 智能时序晋级）：支持日报/周报/月报/年报，Telegra.ph 恒定记录过去 24 小时资讯
-- 专属预览指令：/digest(日报), /weekly(周报), /monthly(月报), /annual(年报)
-- 全天静默后台轮询 RSS/Atom 订阅源（无弹窗干扰）
-- 每天 22:00（Asia/Shanghai）准时聚合推送 #News 精美晚报
-- 动态+追溯双重严格关键词屏蔽
-- 支持 OPML 文件直接拖拽发送并发导入
-- 支持 /export_skill 及菜单一键导出动态 1:1 复刻 Skill + 33人设 + 订阅包
+- 33 套二次元伴侣人设无重复袋式轮换（纯净台词，绝无设定标签与自我标称）
+- 全局 100% 纯文本极简排版，严格零 Emoji，唯一称谓「主人」
+- 主人个人博客专享 ID = 1（列表置顶、专栏置顶、全周期写作活跃度陪伴）
+- 倒数日与历程双分区看板：支持完整年份 YYYY-MM-DD，到期自动沉淀为历程记事
+- 智能时序晋级周期特刊：日报 / 周报 / 月报 / 年报，每晚 22:00 仅推最高层级 1 张精编卡片
+- Telegra.ph 全量收录与多卷防爆分卷引擎：零精选截断、零重复、无缝翻页、稳定触发原生即时预览
+- 并发 RSS/Atom 静默轮询（支持 ETag / Last-Modified 条件请求、源健康度监控、自动清理过期缓存）
+- 动态 + 追溯双重严格关键词屏蔽、OPML 拖拽并发导入导出、一键导出复刻 Skill 归档包
+- 原生零依赖 .env 环境变量加载，代码库与生产环境完全同源、零硬编码凭据
 """
 
 import asyncio
-import os
-import re
-import html
-import sqlite3
-import random
 import datetime as dt_module
-import xml.etree.ElementTree as ET
+import html
 import io
-import zipfile
 import json
-from datetime import datetime, timedelta
+import logging
+import os
+import random
+import re
+import sqlite3
+import sys
+import time
+import xml.etree.ElementTree as ET
+import zipfile
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from logging.handlers import RotatingFileHandler
 from zoneinfo import ZoneInfo
-from email.utils import parsedate_to_datetime
 
-import httpx
 import feedparser
-from bs4 import BeautifulSoup
+import httpx
 from telegram import (
-    Update,
+    BotCommand,
+    BotCommandScopeChat,
+    BotCommandScopeDefault,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    BotCommand,
     LinkPreviewOptions,
-    BotCommandScopeDefault,
-    BotCommandScopeChat,
     MenuButtonCommands,
-    KeyboardButton,
-    ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
+    Update,
 )
-from PIL import Image, ImageDraw
 from telegram.constants import ParseMode
+from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
 from telegram.ext import (
     Application,
-    CommandHandler,
-    MessageHandler,
     CallbackQueryHandler,
+    CommandHandler,
     ContextTypes,
+    MessageHandler,
     filters,
 )
 
-# ==================== 配置区 (支持环境变量无侵入注入) ====================
+# ==================== 环境变量加载与配置区 ====================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_TELEGRAM_BOT_TOKEN_HERE")
-ADMIN_USER_ID = int(os.getenv("ADMIN_USER_ID", "0"))
-MASTER_BLOG_URL = os.getenv("MASTER_BLOG_URL", "")
-MASTER_BLOG_RSS = os.getenv("MASTER_BLOG_RSS", "")
-TIMEZONE = ZoneInfo(os.getenv("TIMEZONE", "Asia/Shanghai"))
+
+def load_dotenv(env_path: str) -> None:
+    """零外部依赖的轻量 .env 加载器（已存在的系统环境变量优先生效）"""
+    if not os.path.isfile(env_path):
+        return
+    try:
+        with open(env_path, "r", encoding="utf-8") as f:
+            for raw_line in f:
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                if "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                key = key.strip()
+                value = value.strip()
+                if not key:
+                    continue
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                    value = value[1:-1]
+                os.environ.setdefault(key, value)
+    except Exception as exc:
+        sys.stderr.write(f"[Config Warning] Failed to load {env_path}: {exc}\n")
+
+
+load_dotenv(os.path.join(BASE_DIR, ".env"))
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+ADMIN_USER_ID = int(os.getenv("ADMIN_USER_ID", "0") or "0")
+MASTER_BLOG_URL = os.getenv("MASTER_BLOG_URL", "").strip()
+MASTER_BLOG_RSS = os.getenv("MASTER_BLOG_RSS", "").strip()
+TIMEZONE = ZoneInfo(os.getenv("TIMEZONE", "Asia/Shanghai").strip() or "Asia/Shanghai")
 DB_PATH = os.getenv("DB_PATH", os.path.join(BASE_DIR, "rss_bot.db"))
 PERSONAS_PATH = os.getenv("PERSONAS_PATH", os.path.join(BASE_DIR, "personas.json"))
-POLL_INTERVAL_MINUTES = int(os.getenv("POLL_INTERVAL_MINUTES", "30"))
-EVENING_DIGEST_HOUR = int(os.getenv("EVENING_DIGEST_HOUR", "22"))
-EVENING_DIGEST_MINUTE = int(os.getenv("EVENING_DIGEST_MINUTE", "0"))
+LOG_PATH = os.getenv("LOG_PATH", os.path.join(BASE_DIR, "run.log"))
+POLL_INTERVAL_MINUTES = max(5, int(os.getenv("POLL_INTERVAL_MINUTES", "30") or "30"))
+EVENING_DIGEST_HOUR = int(os.getenv("EVENING_DIGEST_HOUR", "22") or "22")
+EVENING_DIGEST_MINUTE = int(os.getenv("EVENING_DIGEST_MINUTE", "0") or "0")
+ARTICLE_RETENTION_DAYS = max(7, int(os.getenv("ARTICLE_RETENTION_DAYS", "35") or "35"))
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
-# ==========================================================================
 
-# ----------------- 33 个人设加载 -----------------
+MAX_TELEGRAPH_PAGE_BYTES = 36000
+TELEGRAPH_FEED_CHUNK_SIZE = 60
+POLL_CONCURRENCY = 5
+
+logger = logging.getLogger("newsflash")
+
+
+def setup_logging() -> None:
+    """配置带轮转的时间戳日志，避免 run.log 无限膨胀与重复写入"""
+    root_logger = logging.getLogger()
+    root_logger.setLevel(logging.INFO)
+    root_logger.handlers.clear()
+
+    fmt = logging.Formatter(
+        fmt="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    log_dir = os.path.dirname(os.path.abspath(LOG_PATH))
+    if log_dir:
+        os.makedirs(log_dir, exist_ok=True)
+    file_handler = RotatingFileHandler(
+        LOG_PATH, maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8"
+    )
+    file_handler.setFormatter(fmt)
+    root_logger.addHandler(file_handler)
+
+    if sys.stderr.isatty():
+        stream_handler = logging.StreamHandler(sys.stderr)
+        stream_handler.setFormatter(fmt)
+        root_logger.addHandler(stream_handler)
+
+    for noisy in ("httpx", "httpcore", "apscheduler.executors.default", "telegram.ext"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+
+def validate_config() -> None:
+    if not BOT_TOKEN or BOT_TOKEN == "YOUR_TELEGRAM_BOT_TOKEN_HERE":
+        raise SystemExit(
+            "配置错误：未设置有效 BOT_TOKEN。请复制 .env.example 为 .env 并填写凭证。"
+        )
+    if ADMIN_USER_ID <= 0:
+        raise SystemExit(
+            "配置错误：未设置有效 ADMIN_USER_ID。请在 .env 中配置主人的数字 Telegram ID。"
+        )
+
+
+# ==================== 33 套伴侣人设加载与袋式轮换 ====================
 DEFAULT_FALLBACK_PERSONA = {
     "id": 1,
     "archetype_flavor": "御姐宠溺",
@@ -108,217 +182,113 @@ DEFAULT_FALLBACK_PERSONA = {
     "annual_opening_quiet": "{year} 年的钟声马上就要敲响了。这一年里，主人或许没有在纸上留下太多痕迹，但扛过的风雨、熬过的深夜，我全都看在眼里。生活本身就是最厚重的书，主人已经写得足够精彩了。",
     "annual_countdown_remark": "旧岁将尽，新元初启。过去一整年的执着与等待都已沉淀为底气，而未来更辽阔的版图正等着主人去开启。无论岁月如何流转，我的目光永远只追随主人一人。",
     "annual_transition": "展开这一整年的长卷，过往的刻度与新岁的期许都为您整理妥当了：",
-    "annual_closing": "跨年的钟声就在耳畔了。靠在我怀里闭上眼吧，把一整年的风霜都留在旧岁里。主人，{year} 年辛苦了，新年安康，明天的黎明我们依然在一起。"
+    "annual_closing": "跨年的钟声就在耳畔了。靠在我怀里闭上眼吧，把一整年的风霜都留在旧岁里。主人，{year} 年辛苦了，新年安康，明天的黎明我们依然在一起。",
 }
+
+_PERSONAS_CACHE: dict = {"path": None, "mtime": None, "data": None}
+
 
 def load_personas() -> list[dict]:
     target_path = PERSONAS_PATH
     if not os.path.exists(target_path):
-        local_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "personas.json")
+        local_path = os.path.join(BASE_DIR, "personas.json")
         if os.path.exists(local_path):
             target_path = local_path
-            
+
     if os.path.exists(target_path):
         try:
+            mtime = os.path.getmtime(target_path)
+            if (
+                _PERSONAS_CACHE["path"] == target_path
+                and _PERSONAS_CACHE["mtime"] == mtime
+                and _PERSONAS_CACHE["data"]
+            ):
+                return _PERSONAS_CACHE["data"]
             with open(target_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                if isinstance(data, list) and len(data) > 0:
-                    return data
-        except Exception as e:
-            print(f"[Personas Load Error] {e}")
+            if isinstance(data, list) and data:
+                _PERSONAS_CACHE.update(path=target_path, mtime=mtime, data=data)
+                return data
+        except Exception as exc:
+            logger.warning("加载 personas.json 失败，回退默认人设: %s", exc)
     return [DEFAULT_FALLBACK_PERSONA]
 
-# ----------------- 数据库管理 -----------------
+
+# ==================== 数据库引擎与安全迁移 ====================
+@contextmanager
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
+    """带自动提交/回滚与确定性关闭的 SQLite 上下文管理器，杜绝文件描述符泄漏"""
+    conn = sqlite3.connect(DB_PATH, timeout=10.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
-    return conn
+    conn.execute("PRAGMA busy_timeout = 5000;")
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
-# 底部常驻单键打卡键盘（永久挂载，轻量自适应）
-MAIN_REPLY_KEYBOARD = ReplyKeyboardMarkup(
-    [[KeyboardButton("打卡")]],
-    resize_keyboard=True,
-    is_persistent=True
-)
 
-# ==================== 8套高质感随机热力图主题色盘 ====================
-PALETTES = {
-    "万圣南瓜紫": {
-        "bg": (27, 21, 35),
-        "en_name": "HALLOWEEN PUMPKIN",
-        "levels": [
-            (43, 33, 58),
-            (99, 28, 3),
-            (189, 86, 29),
-            (250, 122, 24),
-            (253, 223, 104)
-        ],
-        "hex": "fa7a18"
-    },
-    "GitHub经典绿": {
-        "bg": (22, 27, 34),
-        "en_name": "GITHUB GREEN",
-        "levels": [
-            (33, 38, 45),
-            (14, 68, 41),
-            (0, 109, 50),
-            (38, 166, 65),
-            (57, 211, 83)
-        ],
-        "hex": "26a641"
-    },
-    "赛博霓虹": {
-        "bg": (13, 2, 33),
-        "en_name": "CYBERPUNK NEON",
-        "levels": [
-            (31, 16, 53),
-            (79, 18, 113),
-            (159, 24, 122),
-            (230, 34, 114),
-            (0, 240, 255)
-        ],
-        "hex": "00f0ff"
-    },
-    "冬夜幽蓝": {
-        "bg": (11, 25, 44),
-        "en_name": "WINTER ICE BLUE",
-        "levels": [
-            (30, 62, 98),
-            (0, 80, 130),
-            (0, 123, 182),
-            (0, 168, 204),
-            (166, 227, 233)
-        ],
-        "hex": "00a8cc"
-    },
-    "落樱暗绯": {
-        "bg": (31, 20, 24),
-        "en_name": "SAKURA BLOSSOM",
-        "levels": [
-            (53, 32, 40),
-            (110, 33, 66),
-            (184, 59, 94),
-            (240, 138, 157),
-            (255, 211, 226)
-        ],
-        "hex": "f08a9d"
-    },
-    "落日琥珀": {
-        "bg": (28, 25, 23),
-        "en_name": "SOLARIZED AMBER",
-        "levels": [
-            (41, 37, 36),
-            (120, 53, 15),
-            (180, 83, 9),
-            (245, 158, 11),
-            (253, 230, 138)
-        ],
-        "hex": "f59e0b"
-    },
-    "极简墨银": {
-        "bg": (18, 18, 18),
-        "en_name": "MONOCHROME SLATE",
-        "levels": [
-            (36, 36, 36),
-            (72, 72, 72),
-            (122, 122, 122),
-            (176, 176, 176),
-            (255, 255, 255)
-        ],
-        "hex": "b0b0b0"
-    },
-    "幽谷竹青": {
-        "bg": (15, 29, 25),
-        "en_name": "DEEP BAMBOO FOREST",
-        "levels": [
-            (29, 51, 45),
-            (27, 67, 50),
-            (45, 106, 79),
-            (82, 183, 136),
-            (183, 228, 199)
-        ],
-        "hex": "52b788"
-    }
-}
+def get_setting(key: str, default: str | None = None, conn: sqlite3.Connection | None = None) -> str | None:
+    if conn is not None:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else default
+    with get_db() as managed_conn:
+        row = managed_conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else default
 
-def ratio_to_level(ratio: float) -> int:
-    if ratio <= 0.0:
-        return 0
-    elif ratio <= 0.25:
-        return 1
-    elif ratio <= 0.50:
-        return 2
-    elif ratio < 1.0:
-        return 3
-    else:
-        return 4
 
-def render_heatmap_image(history_data: dict[str, float], streak_days: int = 0, palette_name: str = None, save_path: str = None) -> str:
-    if not save_path:
-        save_path = os.path.join(BASE_DIR, "habit_heatmap.png")
-    if not palette_name or palette_name not in PALETTES:
-        palette_name = random.choice(list(PALETTES.keys()))
-    palette = PALETTES[palette_name]
-    
-    weeks = 13
-    days_per_week = 7
-    total_days = weeks * days_per_week
-    
-    today = datetime.now(TIMEZONE).date()
-    start_date = today - timedelta(days=(total_days - 1))
-    start_monday = start_date - timedelta(days=start_date.weekday())
-    
-    box_size = 14
-    box_gap = 4
-    left_padding = 30
-    right_padding = 30
-    top_padding = 60
-    bottom_padding = 35
-    
-    width = left_padding + weeks * (box_size + box_gap) + right_padding
-    height = top_padding + days_per_week * (box_size + box_gap) + bottom_padding
-    
-    img = Image.new("RGB", (width, height), palette["bg"])
-    draw = ImageDraw.Draw(img)
-    
-    header_title = "HABIT TRACKER"
-    sub_title = f"THEME: {palette.get('en_name', palette_name).upper()} | STREAK: {streak_days} DAYS"
-    draw.text((left_padding, 18), header_title, fill=(240, 240, 240))
-    draw.text((left_padding, 36), sub_title, fill=(160, 160, 160))
-    
-    curr = start_monday
-    for col in range(weeks + 1):
-        for row in range(days_per_week):
-            d_str = curr.strftime("%Y-%m-%d")
-            x = left_padding + col * (box_size + box_gap)
-            y = top_padding + row * (box_size + box_gap)
-            
-            if curr > today:
-                curr += timedelta(days=1)
-                continue
-                
-            ratio = history_data.get(d_str, 0.0)
-            lvl = ratio_to_level(ratio)
-            color = palette["levels"][lvl]
-            draw.rounded_rectangle([x, y, x + box_size, y + box_size], radius=2, fill=color)
-            curr += timedelta(days=1)
-            
-    img.save(save_path)
-    return save_path
+def set_setting(key: str, value: str, conn: sqlite3.Connection | None = None) -> None:
+    sql = (
+        "INSERT INTO settings (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+    )
+    if conn is not None:
+        conn.execute(sql, (key, value))
+        return
+    with get_db() as managed_conn:
+        managed_conn.execute(sql, (key, value))
 
-def init_db():
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
+    existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in existing:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
+def init_db() -> None:
+    db_dir = os.path.dirname(os.path.abspath(DB_PATH))
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
     with get_db() as conn:
-        conn.execute("""
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS feeds (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 title TEXT NOT NULL,
                 url TEXT UNIQUE NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                etag TEXT DEFAULT '',
+                last_modified TEXT DEFAULT '',
+                last_fetched_at TEXT DEFAULT '',
+                last_error TEXT DEFAULT '',
+                consecutive_failures INTEGER DEFAULT 0
             );
-        """)
-        conn.execute("""
+            """
+        )
+        _ensure_column(conn, "feeds", "etag", "TEXT DEFAULT ''")
+        _ensure_column(conn, "feeds", "last_modified", "TEXT DEFAULT ''")
+        _ensure_column(conn, "feeds", "last_fetched_at", "TEXT DEFAULT ''")
+        _ensure_column(conn, "feeds", "last_error", "TEXT DEFAULT ''")
+        _ensure_column(conn, "feeds", "consecutive_failures", "INTEGER DEFAULT 0")
+
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS articles (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 feed_id INTEGER,
@@ -330,8 +300,17 @@ def init_db():
                 is_in_digest INTEGER DEFAULT 0,
                 FOREIGN KEY(feed_id) REFERENCES feeds(id) ON DELETE CASCADE
             );
-        """)
-        conn.execute("""
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_articles_published_at ON articles(published_at);"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_articles_feed_pub ON articles(feed_id, published_at);"
+        )
+
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS feed_filters (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 feed_id INTEGER NOT NULL,
@@ -340,8 +319,10 @@ def init_db():
                 UNIQUE(feed_id, keyword),
                 FOREIGN KEY(feed_id) REFERENCES feeds(id) ON DELETE CASCADE
             );
-        """)
-        conn.execute("""
+            """
+        )
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS countdown_targets (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 title TEXT NOT NULL,
@@ -349,228 +330,241 @@ def init_db():
                 remark TEXT DEFAULT '',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
-        """)
-        cursor = conn.execute("PRAGMA table_info(countdown_targets)")
-        existing_cols = [row[1] for row in cursor.fetchall()]
-        if "remark" not in existing_cols:
-            conn.execute("ALTER TABLE countdown_targets ADD COLUMN remark TEXT DEFAULT ''")
-        conn.execute("""
+            """
+        )
+        _ensure_column(conn, "countdown_targets", "remark", "TEXT DEFAULT ''")
+
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT
             );
-        """)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS habits (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL UNIQUE,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                is_active INTEGER DEFAULT 1
-            );
-        """)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS habit_logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                habit_id INTEGER NOT NULL,
-                check_date TEXT NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE(habit_id, check_date),
-                FOREIGN KEY(habit_id) REFERENCES habits(id) ON DELETE CASCADE
-            );
-        """)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS daily_habit_snapshots (
-                check_date TEXT PRIMARY KEY,
-                completed_count INTEGER NOT NULL,
-                total_count INTEGER NOT NULL,
-                ratio REAL NOT NULL,
-                streak_count INTEGER DEFAULT 0,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
-        """)
+            """
+        )
         conn.commit()
 
 
-# ----------------- 习惯系统业务与打卡看板引擎 -----------------
-def get_active_habits(conn: sqlite3.Connection = None) -> list[dict]:
-    close_after = False
-    if conn is None:
-        conn = get_db()
-        close_after = True
-    try:
-        rows = conn.execute("SELECT id, name, created_at FROM habits WHERE is_active = 1 ORDER BY id ASC").fetchall()
-        return [dict(r) for r in rows]
-    finally:
-        if close_after:
-            conn.close()
-
-def calculate_habit_streak(conn: sqlite3.Connection = None) -> int:
-    close_after = False
-    if conn is None:
-        conn = get_db()
-        close_after = True
-    try:
-        now_date = datetime.now(TIMEZONE).date()
-        today_str = now_date.strftime("%Y-%m-%d")
-        today_has = conn.execute("SELECT 1 FROM habit_logs WHERE check_date = ? LIMIT 1", (today_str,)).fetchone()
-        
-        check_start = now_date if today_has else (now_date - timedelta(days=1))
-        streak = 0
-        curr = check_start
-        while True:
-            d_str = curr.strftime("%Y-%m-%d")
-            row = conn.execute("SELECT 1 FROM habit_logs WHERE check_date = ? LIMIT 1", (d_str,)).fetchone()
-            if row:
-                streak += 1
-                curr -= timedelta(days=1)
-            else:
-                break
-        return streak
-    finally:
-        if close_after:
-            conn.close()
-
-def get_today_habit_status(today_str: str = None) -> dict:
-    if not today_str:
-        today_str = datetime.now(TIMEZONE).strftime("%Y-%m-%d")
+def prune_old_articles(retention_days: int = ARTICLE_RETENTION_DAYS) -> int:
+    """清理超出保留天数的历史文章，防止 SQLite 长期运行后无限膨胀"""
+    cutoff = (datetime.now(TIMEZONE) - timedelta(days=retention_days)).strftime("%Y-%m-%d %H:%M:%S")
     with get_db() as conn:
-        active_habits = get_active_habits(conn)
-        logged_rows = conn.execute("SELECT habit_id FROM habit_logs WHERE check_date = ?", (today_str,)).fetchall()
-        checked_ids = {r["habit_id"] for r in logged_rows}
-        
-        streak = calculate_habit_streak(conn)
-        total = len(active_habits)
-        completed = sum(1 for h in active_habits if h["id"] in checked_ids)
-        ratio = (completed / total) if total > 0 else 0.0
-        
-        conn.execute("""
-            INSERT INTO daily_habit_snapshots (check_date, completed_count, total_count, ratio, streak_count, updated_at)
-            VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-            ON CONFLICT(check_date) DO UPDATE SET
-                completed_count = excluded.completed_count,
-                total_count = excluded.total_count,
-                ratio = excluded.ratio,
-                streak_count = excluded.streak_count,
-                updated_at = CURRENT_TIMESTAMP
-        """, (today_str, completed, total, ratio, streak))
+        res = conn.execute("DELETE FROM articles WHERE published_at < ?", (cutoff,))
         conn.commit()
-        
-        return {
-            "date": today_str,
-            "habits": active_habits,
-            "checked_ids": checked_ids,
-            "completed": completed,
-            "total": total,
-            "ratio": ratio,
-            "streak": streak
-        }
+        deleted = res.rowcount or 0
+        if deleted > 0:
+            conn.execute("PRAGMA optimize;")
+            logger.info("已清理 %d 篇超过 %d 天的历史缓存文章", deleted, retention_days)
+        return deleted
 
-def toggle_habit_log(habit_id: int, today_str: str = None) -> tuple[bool, dict]:
-    if not today_str:
-        today_str = datetime.now(TIMEZONE).strftime("%Y-%m-%d")
-    with get_db() as conn:
-        row = conn.execute("SELECT id FROM habit_logs WHERE habit_id = ? AND check_date = ?", (habit_id, today_str)).fetchone()
-        if row:
-            conn.execute("DELETE FROM habit_logs WHERE id = ?", (row["id"],))
+
+def pick_next_persona() -> dict:
+    """袋式无重复轮换：确保 33 套伴侣人设均匀登场，不连续重复"""
+    personas = load_personas()
+    if len(personas) <= 1:
+        return personas[0] if personas else DEFAULT_FALLBACK_PERSONA
+
+    persona_by_id = {p.get("id", idx + 1): p for idx, p in enumerate(personas)}
+    valid_ids = list(persona_by_id.keys())
+
+    try:
+        with get_db() as conn:
+            raw_bag = get_setting("persona_bag", "[]", conn)
+            last_id_raw = get_setting("last_persona_id", "", conn)
+            try:
+                bag = [pid for pid in json.loads(raw_bag or "[]") if pid in persona_by_id]
+            except Exception:
+                bag = []
+
+            if not bag:
+                bag = list(valid_ids)
+                random.shuffle(bag)
+                if last_id_raw and str(bag[0]) == last_id_raw and len(bag) > 1:
+                    bag[0], bag[-1] = bag[-1], bag[0]
+
+            chosen_id = bag.pop(0)
+            set_setting("persona_bag", json.dumps(bag), conn)
+            set_setting("last_persona_id", str(chosen_id), conn)
             conn.commit()
-            is_checked = False
-        else:
-            conn.execute("INSERT OR IGNORE INTO habit_logs (habit_id, check_date) VALUES (?, ?)", (habit_id, today_str))
-            conn.commit()
-            is_checked = True
-            
-    status = get_today_habit_status(today_str)
-    return is_checked, status
-
-def build_habit_markup(status: dict) -> InlineKeyboardMarkup:
-    habits = status["habits"]
-    checked_ids = status["checked_ids"]
-    
-    keyboard = []
-    row = []
-    for h in habits:
-        h_id = h["id"]
-        h_name = h["name"]
-        if h_id in checked_ids:
-            btn_text = f"[达成] {h_name}"
-        else:
-            btn_text = f"{h_name}"
-        row.append(InlineKeyboardButton(btn_text, callback_data=f"habit:toggle:{h_id}"))
-        if len(row) == 2:
-            keyboard.append(row)
-            row = []
-    if row:
-        keyboard.append(row)
-        
-    keyboard.append([
-        InlineKeyboardButton("+ 添加新习惯", callback_data="habit:add_guide"),
-        InlineKeyboardButton("习惯热力图", callback_data="habit:heatmap")
-    ])
-    return InlineKeyboardMarkup(keyboard)
-
-def format_habit_card(status: dict) -> str:
-    total = status["total"]
-    completed = status["completed"]
-    streak = status["streak"]
-    date_str = status["date"]
-    
-    if total == 0:
-        pct = 0
-    else:
-        pct = int((completed / total) * 100)
-        
-    lines = [
-        f"<b>今日习惯打卡清单 · {date_str}</b>",
-        f"今日进度：<b>{completed} / {total}</b> 项 · 达成率 <b>{pct}%</b>",
-        f"自律长跑：连续打卡 <b>{streak}</b> 天"
-    ]
-    
-    if total > 0 and completed == total:
-        lines.append("")
-        lines.append("<i>今日大满贯达成！所有自律项全清，热力图峰值高光已点亮！</i>")
-    elif total == 0:
-        lines.append("")
-        lines.append("<i>当前暂未添加任何习惯，点击下方「+ 添加新习惯」或发送 <code>/addhabit &lt;名称&gt;</code> 开始记录。</i>")
-        
-    return "\n".join(lines)
+            return persona_by_id[chosen_id]
+    except Exception as exc:
+        logger.warning("人设袋式轮换读写异常，回退随机抽取: %s", exc)
+        return random.choice(personas)
 
 
-# ----------------- 关键词过滤逻辑 -----------------
-def is_title_blocked(feed_id: int, title: str, conn: sqlite3.Connection) -> bool:
-    if not title:
-        return False
-    filters_list = conn.execute(
-        "SELECT keyword FROM feed_filters WHERE feed_id = ?", (feed_id,)
-    ).fetchall()
-    title_lower = title.lower()
-    for row in filters_list:
-        kw = row["keyword"].strip().lower()
-        if kw and kw in title_lower:
+# ==================== 工具函数：博客判定、关键词屏蔽、消息分片 ====================
+def is_master_feed(feed_id: int, feed_url: str) -> bool:
+    if feed_id == 1:
+        return True
+    if MASTER_BLOG_URL and feed_url:
+        norm_master = MASTER_BLOG_URL.rstrip("/").lower()
+        if norm_master and norm_master in feed_url.lower():
             return True
     return False
 
-# ----------------- 网络拉取与解析 -----------------
-async def fetch_feed(url: str, timeout: float = 12.0):
+
+def load_filters_map(conn: sqlite3.Connection) -> dict[int, list[str]]:
+    rows = conn.execute("SELECT feed_id, keyword FROM feed_filters").fetchall()
+    mapping: dict[int, list[str]] = {}
+    for row in rows:
+        kw = (row["keyword"] or "").strip().lower()
+        if kw:
+            mapping.setdefault(row["feed_id"], []).append(kw)
+    return mapping
+
+
+def is_title_blocked_in_map(feed_id: int, title: str, filters_map: dict[int, list[str]]) -> bool:
+    if not title:
+        return False
+    kws = filters_map.get(feed_id)
+    if not kws:
+        return False
+    title_lower = title.lower()
+    return any(kw in title_lower for kw in kws)
+
+
+def escape_sql_like(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def format_duration_cn(seconds: float) -> str:
+    total = max(0, int(seconds))
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, _ = divmod(rem, 60)
+    parts = []
+    if days:
+        parts.append(f"{days} 天")
+    if hours:
+        parts.append(f"{hours} 小时")
+    if minutes or not parts:
+        parts.append(f"{minutes} 分钟")
+    return " ".join(parts)
+
+
+def get_time_greeting(now: datetime | None = None) -> str:
+    hour = (now or datetime.now(TIMEZONE)).hour
+    if 5 <= hour < 11:
+        return "主人早安"
+    if 11 <= hour < 14:
+        return "主人午安"
+    if 14 <= hour < 18:
+        return "主人下午好"
+    if 18 <= hour < 23:
+        return "主人晚上好"
+    return "夜深了，主人"
+
+
+async def send_html_chunked(
+    message,
+    blocks: list[str],
+    separator: str = "\n\n",
+    disable_web_page_preview: bool = True,
+    max_len: int = 3900,
+) -> None:
+    """按段落安全分片发送 HTML 长消息，避免触发 Telegram 4096 字符上限"""
+    current: list[str] = []
+    current_len = 0
+    sep_len = len(separator)
+
+    for block in blocks:
+        add_len = len(block) + (sep_len if current else 0)
+        if current and current_len + add_len > max_len:
+            await message.reply_text(
+                separator.join(current),
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=disable_web_page_preview,
+            )
+            current = [block]
+            current_len = len(block)
+        else:
+            current.append(block)
+            current_len += add_len
+
+    if current:
+        await message.reply_text(
+            separator.join(current),
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=disable_web_page_preview,
+        )
+
+
+# ==================== 网络客户端与 RSS/Atom 并发抓取 ====================
+@dataclass
+class FeedFetchResult:
+    status: str  # "ok" | "not_modified" | "error"
+    feed: object | None = None
+    etag: str = ""
+    last_modified: str = ""
+    error: str | None = None
+
+
+def create_http_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        timeout=httpx.Timeout(12.0, connect=6.0),
+        follow_redirects=True,
+        limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+        headers={"User-Agent": DEFAULT_USER_AGENT},
+    )
+
+
+def get_http_client(context: ContextTypes.DEFAULT_TYPE | None) -> httpx.AsyncClient | None:
+    if context and context.application:
+        return context.application.bot_data.get("http_client")
+    return None
+
+
+async def fetch_feed(
+    url: str,
+    client: httpx.AsyncClient | None = None,
+    etag: str = "",
+    last_modified: str = "",
+    timeout: float = 12.0,
+) -> FeedFetchResult:
     headers = {
         "User-Agent": DEFAULT_USER_AGENT,
-        "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, */*"
+        "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, */*",
     }
+    if etag:
+        headers["If-None-Match"] = etag
+    if last_modified:
+        headers["If-Modified-Since"] = last_modified
+
+    owns_client = client is None
+    active_client = client or create_http_client()
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, headers=headers) as client:
-            resp = await client.get(url)
-            if resp.status_code != 200:
-                if resp.status_code == 403:
-                    return None, "HTTP 403 Forbidden（被目标防爬拦截）"
-                return None, f"HTTP {resp.status_code} ({resp.reason_phrase})"
-            
-            feed = await asyncio.to_thread(feedparser.parse, resp.content)
-            if not feed.entries and not getattr(feed.feed, "title", None):
-                return None, "返回内容不是标准的 RSS/Atom XML 结构。"
-            return feed, None
+        resp = await active_client.get(url, headers=headers, timeout=timeout)
+        if resp.status_code == 304:
+            return FeedFetchResult(
+                status="not_modified",
+                etag=resp.headers.get("etag", etag),
+                last_modified=resp.headers.get("last-modified", last_modified),
+            )
+        if resp.status_code != 200:
+            if resp.status_code == 403:
+                return FeedFetchResult(status="error", error="HTTP 403 Forbidden（被目标防爬拦截）")
+            return FeedFetchResult(
+                status="error",
+                error=f"HTTP {resp.status_code} ({resp.reason_phrase})",
+            )
+
+        feed = await asyncio.to_thread(feedparser.parse, resp.content)
+        if not feed.entries and not getattr(feed.feed, "title", None):
+            return FeedFetchResult(status="error", error="返回内容不是标准的 RSS/Atom XML 结构")
+        return FeedFetchResult(
+            status="ok",
+            feed=feed,
+            etag=resp.headers.get("etag", ""),
+            last_modified=resp.headers.get("last-modified", ""),
+        )
     except httpx.TimeoutException:
-        return None, "请求超时，目标服务器未能在限时内响应。"
-    except Exception as e:
-        return None, f"网络请求异常: {str(e)}"
+        return FeedFetchResult(status="error", error="请求超时，目标服务器未能在限时内响应")
+    except Exception as exc:
+        return FeedFetchResult(status="error", error=f"网络请求异常: {exc}")
+    finally:
+        if owns_client:
+            await active_client.aclose()
+
 
 def parse_entry_datetime(entry, fallback_now: datetime) -> tuple[datetime, bool]:
     for attr in ("published_parsed", "updated_parsed", "created_parsed"):
@@ -580,145 +574,370 @@ def parse_entry_datetime(entry, fallback_now: datetime) -> tuple[datetime, bool]
                 dt = datetime(*t_struct[:6], tzinfo=ZoneInfo("UTC")).astimezone(TIMEZONE)
                 return dt, True
             except Exception:
-                pass
+                continue
     return fallback_now, False
 
-# ----------------- 主人博客状态侦测 -----------------
-async def get_master_blog_stats() -> dict:
+
+def _save_feed_entries(
+    conn: sqlite3.Connection,
+    feed_id: int,
+    entries,
+    now: datetime,
+    since_24h: datetime,
+    filters_map: dict[int, list[str]],
+) -> int:
+    rows_to_insert = []
+    for entry in entries:
+        link = (getattr(entry, "link", "") or "").strip()
+        art_title = (getattr(entry, "title", "") or "无标题").strip()
+        guid = (getattr(entry, "id", "") or link).strip()
+        if not link or not guid:
+            continue
+        pub_dt, _ = parse_entry_datetime(entry, now)
+        if pub_dt < since_24h:
+            continue
+        if is_title_blocked_in_map(feed_id, art_title, filters_map):
+            continue
+        rows_to_insert.append(
+            (feed_id, art_title, link, guid, pub_dt.strftime("%Y-%m-%d %H:%M:%S"))
+        )
+
+    if not rows_to_insert:
+        return 0
+
+    before = conn.total_changes
+    conn.executemany(
+        """
+        INSERT OR IGNORE INTO articles
+            (feed_id, title, link, guid, published_at, is_pushed, is_in_digest)
+        VALUES (?, ?, ?, ?, ?, 0, 0)
+        """,
+        rows_to_insert,
+    )
+    return conn.total_changes - before
+
+
+async def poll_all_feeds(
+    client: httpx.AsyncClient | None = None,
+    force_refresh: bool = False,
+) -> dict:
+    """并发轮询所有订阅源，支持条件请求缓存与源健康状态记录"""
+    started = time.monotonic()
+    with get_db() as conn:
+        feeds = conn.execute(
+            "SELECT id, title, url, etag, last_modified FROM feeds ORDER BY id ASC"
+        ).fetchall()
+        filters_map = load_filters_map(conn)
+
+    if not feeds:
+        return {
+            "total_feeds": 0,
+            "updated_feeds": 0,
+            "not_modified_feeds": 0,
+            "failed_feeds": [],
+            "new_articles": 0,
+            "elapsed_sec": 0.0,
+        }
+
+    owns_client = client is None
+    active_client = client or create_http_client()
+    sem = asyncio.Semaphore(POLL_CONCURRENCY)
+
+    async def _worker(f_row):
+        async with sem:
+            res = await fetch_feed(
+                f_row["url"],
+                client=active_client,
+                etag="" if force_refresh else (f_row["etag"] or ""),
+                last_modified="" if force_refresh else (f_row["last_modified"] or ""),
+            )
+            return f_row, res
+
+    try:
+        results = await asyncio.gather(*(_worker(f) for f in feeds))
+    finally:
+        if owns_client:
+            await active_client.aclose()
+
     now = datetime.now(TIMEZONE)
+    now_str = now.strftime("%Y-%m-%d %H:%M:%S")
+    since_24h = now - timedelta(days=1)
+
+    updated_feeds = 0
+    not_modified_feeds = 0
+    failed_feeds: list[tuple[int, str, str]] = []
+    new_articles = 0
+
+    with get_db() as conn:
+        for f_row, res in results:
+            fid = f_row["id"]
+            if res.status == "ok" and res.feed is not None:
+                updated_feeds += 1
+                inserted = _save_feed_entries(
+                    conn, fid, res.feed.entries, now, since_24h, filters_map
+                )
+                new_articles += inserted
+                conn.execute(
+                    """
+                    UPDATE feeds
+                    SET etag = ?, last_modified = ?, last_fetched_at = ?,
+                        last_error = '', consecutive_failures = 0
+                    WHERE id = ?
+                    """,
+                    (res.etag, res.last_modified, now_str, fid),
+                )
+            elif res.status == "not_modified":
+                not_modified_feeds += 1
+                conn.execute(
+                    """
+                    UPDATE feeds
+                    SET etag = ?, last_modified = ?, last_fetched_at = ?,
+                        last_error = '', consecutive_failures = 0
+                    WHERE id = ?
+                    """,
+                    (res.etag, res.last_modified, now_str, fid),
+                )
+            else:
+                err_msg = res.error or "未知错误"
+                failed_feeds.append((fid, f_row["title"], err_msg))
+                conn.execute(
+                    """
+                    UPDATE feeds
+                    SET last_fetched_at = ?, last_error = ?,
+                        consecutive_failures = COALESCE(consecutive_failures, 0) + 1
+                    WHERE id = ?
+                    """,
+                    (now_str, err_msg[:200], fid),
+                )
+        set_setting("last_poll_at", now_str, conn)
+        conn.commit()
+
+    elapsed = time.monotonic() - started
+    logger.info(
+        "轮询完成：共 %d 源（更新 %d / 304未变更 %d / 异常 %d），新增 %d 篇，耗时 %.2fs",
+        len(feeds),
+        updated_feeds,
+        not_modified_feeds,
+        len(failed_feeds),
+        new_articles,
+        elapsed,
+    )
+    return {
+        "total_feeds": len(feeds),
+        "updated_feeds": updated_feeds,
+        "not_modified_feeds": not_modified_feeds,
+        "failed_feeds": failed_feeds,
+        "new_articles": new_articles,
+        "elapsed_sec": elapsed,
+    }
+
+
+# ==================== 主人博客状态侦测 ====================
+async def get_master_blog_stats(client: httpx.AsyncClient | None = None) -> dict:
+    """支持 RSS 与 Atom，统一按配置时区核算主人博客写作活跃度（网络异常时降级至本地库）"""
+    now = datetime.now(TIMEZONE)
+    today = now.date()
     stats = {
         "days": -1,
         "latest_title": "",
         "week_count": 0,
         "month_count": 0,
-        "year_count": 0
+        "year_count": 0,
     }
     if not MASTER_BLOG_RSS:
         return stats
-    try:
-        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, headers={"User-Agent": DEFAULT_USER_AGENT}) as client:
-            resp = await client.get(MASTER_BLOG_RSS)
-            if resp.status_code == 200:
-                root = ET.fromstring(resp.content)
-                items = root.findall(".//item")
-                if items:
-                    first = items[0]
-                    title_elem = first.find("title")
-                    pubdate_elem = first.find("pubDate")
-                    if title_elem is not None and title_elem.text:
-                        stats["latest_title"] = title_elem.text.strip()
-                    if pubdate_elem is not None and pubdate_elem.text:
-                        pub_dt = parsedate_to_datetime(pubdate_elem.text.strip())
-                        now_utc = datetime.now(dt_module.timezone.utc)
-                        stats["days"] = max(0, (now_utc.date() - pub_dt.date()).days)
-                for it in items:
-                    p_elem = it.find("pubDate")
-                    if p_elem is not None and p_elem.text:
-                        try:
-                            p_dt = parsedate_to_datetime(p_elem.text.strip())
-                            delta_days = (now.date() - p_dt.date()).days
-                            if 0 <= delta_days <= 7:
-                                stats["week_count"] += 1
-                            if p_dt.year == now.year and p_dt.month == now.month:
-                                stats["month_count"] += 1
-                            if p_dt.year == now.year:
-                                stats["year_count"] += 1
-                        except Exception:
-                            pass
-    except Exception as e:
-        print(f"[Master Blog Stats Error] {e}")
+
+    parsed_items: list[tuple[datetime, str]] = []
+    res = await fetch_feed(MASTER_BLOG_RSS, client=client, timeout=8.0)
+    if res.status == "ok" and res.feed is not None:
+        for entry in res.feed.entries:
+            pub_dt, has_dt = parse_entry_datetime(entry, now)
+            if not has_dt:
+                continue
+            title = (getattr(entry, "title", "") or "").strip()
+            parsed_items.append((pub_dt, title))
+    else:
+        logger.warning("拉取主人博客 RSS 失败（%s），降级使用本地缓存核算", res.error)
+        try:
+            with get_db() as conn:
+                rows = conn.execute(
+                    "SELECT title, published_at FROM articles WHERE feed_id = 1 ORDER BY published_at DESC"
+                ).fetchall()
+            for r in rows:
+                try:
+                    dt = datetime.strptime(r["published_at"], "%Y-%m-%d %H:%M:%S").replace(
+                        tzinfo=TIMEZONE
+                    )
+                    parsed_items.append((dt, r["title"]))
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+    if not parsed_items:
+        return stats
+
+    parsed_items.sort(key=lambda item: item[0], reverse=True)
+    latest_dt, latest_title = parsed_items[0]
+    stats["latest_title"] = latest_title
+    stats["days"] = max(0, (today - latest_dt.date()).days)
+
+    week_cutoff = today - timedelta(days=6)
+    for pub_dt, _ in parsed_items:
+        p_date = pub_dt.date()
+        if p_date >= week_cutoff:
+            stats["week_count"] += 1
+        if p_date.year == today.year and p_date.month == today.month:
+            stats["month_count"] += 1
+        if p_date.year == today.year:
+            stats["year_count"] += 1
+
     return stats
 
-# ----------------- 节假日与倒数/历程系统 (A1) -----------------
-async def get_next_holiday() -> tuple[str, int]:
-    now = datetime.now(TIMEZONE).date()
-    try:
-        async with httpx.AsyncClient(timeout=6.0, follow_redirects=True) as client:
-            resp = await client.get("https://timor.tech/api/holiday/next")
-            if resp.status_code == 200:
-                data = resp.json()
-                if data.get("code") == 0 and data.get("holiday"):
-                    name = data["holiday"].get("name", "节假日")
-                    h_date_str = data["holiday"].get("date")
-                    if h_date_str:
-                        h_date = datetime.strptime(h_date_str, "%Y-%m-%d").date()
-                        days = (h_date - now).days
-                        if days >= 0:
-                            return name, days
-    except Exception as e:
-        print(f"[Holiday API Error] {e}")
-        
-    curr_year = now.year
-    fixed_holidays = [
-        ("元旦", f"{curr_year}-01-01"),
-        ("春节", f"{curr_year}-02-10"),
-        ("清明节", f"{curr_year}-04-04"),
-        ("劳动节", f"{curr_year}-05-01"),
-        ("端午节", f"{curr_year}-06-19"),
-        ("中秋节", f"{curr_year}-09-25"),
-        ("国庆节", f"{curr_year}-10-01"),
-        ("元旦", f"{curr_year + 1}-01-01"),
-        ("春节", f"{curr_year + 1}-01-29"),
-    ]
-    for name, date_str in fixed_holidays:
-        try:
-            h_date = datetime.strptime(date_str, "%Y-%m-%d").date()
-            if h_date >= now:
-                return name, (h_date - now).days
-        except Exception:
-            continue
-    return "元旦", (datetime(curr_year + 1, 1, 1).date() - now).days
 
-def get_all_targets() -> tuple[list[dict], list[dict]]:
+# ==================== 内置中国法定节假日表与倒数/历程系统 ====================
+CN_HOLIDAYS_BY_YEAR: dict[int, list[tuple[str, str]]] = {
+    2025: [
+        ("元旦", "2025-01-01"),
+        ("春节", "2025-01-29"),
+        ("清明节", "2025-04-04"),
+        ("劳动节", "2025-05-01"),
+        ("端午节", "2025-05-31"),
+        ("国庆节", "2025-10-01"),
+        ("中秋节", "2025-10-06"),
+    ],
+    2026: [
+        ("元旦", "2026-01-01"),
+        ("春节", "2026-02-17"),
+        ("清明节", "2026-04-05"),
+        ("劳动节", "2026-05-01"),
+        ("端午节", "2026-06-19"),
+        ("中秋节", "2026-09-25"),
+        ("国庆节", "2026-10-01"),
+    ],
+    2027: [
+        ("元旦", "2027-01-01"),
+        ("春节", "2027-02-06"),
+        ("清明节", "2027-04-05"),
+        ("劳动节", "2027-05-01"),
+        ("端午节", "2027-06-09"),
+        ("中秋节", "2027-09-15"),
+        ("国庆节", "2027-10-01"),
+    ],
+    2028: [
+        ("元旦", "2028-01-01"),
+        ("春节", "2028-01-26"),
+        ("清明节", "2028-04-04"),
+        ("劳动节", "2028-05-01"),
+        ("端午节", "2028-05-28"),
+        ("国庆节", "2028-10-01"),
+        ("中秋节", "2028-10-03"),
+    ],
+    2029: [
+        ("元旦", "2029-01-01"),
+        ("春节", "2029-02-13"),
+        ("清明节", "2029-04-04"),
+        ("劳动节", "2029-05-01"),
+        ("端午节", "2029-06-16"),
+        ("中秋节", "2029-09-22"),
+        ("国庆节", "2029-10-01"),
+    ],
+    2030: [
+        ("元旦", "2030-01-01"),
+        ("春节", "2030-02-03"),
+        ("清明节", "2030-04-05"),
+        ("劳动节", "2030-05-01"),
+        ("端午节", "2030-06-05"),
+        ("中秋节", "2030-09-12"),
+        ("国庆节", "2030-10-01"),
+    ],
+}
+
+
+def get_next_holiday(today: date | None = None) -> tuple[str, int]:
+    """零网络延迟的精确中国法定节假日计算（涵盖 2025-2030 精确农历与公历节假日）"""
+    now = today or datetime.now(TIMEZONE).date()
+    candidates: list[tuple[date, str]] = []
+
+    for yr in (now.year, now.year + 1):
+        entries = CN_HOLIDAYS_BY_YEAR.get(yr)
+        if entries:
+            for name, d_str in entries:
+                candidates.append((datetime.strptime(d_str, "%Y-%m-%d").date(), name))
+        else:
+            for name, md in (("元旦", "01-01"), ("清明节", "04-05"), ("劳动节", "05-01"), ("国庆节", "10-01")):
+                candidates.append((datetime.strptime(f"{yr}-{md}", "%Y-%m-%d").date(), name))
+
+    candidates.sort(key=lambda item: item[0])
+    for h_date, name in candidates:
+        if h_date >= now:
+            return name, (h_date - now).days
+
+    next_new_year = date(now.year + 1, 1, 1)
+    return "元旦", (next_new_year - now).days
+
+
+def get_all_targets(today: date | None = None) -> tuple[list[dict], list[dict]]:
     """获取所有倒数与历程：返回 (upcoming, passed)"""
-    now = datetime.now(TIMEZONE).date()
+    now = today or datetime.now(TIMEZONE).date()
     with get_db() as conn:
-        rows = conn.execute("SELECT id, title, target_date, COALESCE(remark, '') AS remark FROM countdown_targets ORDER BY target_date ASC").fetchall()
-    
-    upcoming = []
-    passed = []
+        rows = conn.execute(
+            "SELECT id, title, target_date, COALESCE(remark, '') AS remark "
+            "FROM countdown_targets ORDER BY target_date ASC, id ASC"
+        ).fetchall()
+
+    upcoming: list[dict] = []
+    passed: list[dict] = []
     for r in rows:
         try:
             t_date = datetime.strptime(r["target_date"], "%Y-%m-%d").date()
-            diff = (t_date - now).days
-            item = {
-                "id": r["id"],
-                "title": r["title"],
-                "target_date": r["target_date"],
-                "remark": r["remark"],
-                "days": diff
-            }
-            if diff >= 0:
-                upcoming.append(item)
-            else:
-                item["passed_days"] = abs(diff)
-                passed.append(item)
-        except Exception:
+        except ValueError:
             continue
-            
-    # 过期历程按最近过去的排在前面
+        diff = (t_date - now).days
+        item = {
+            "id": r["id"],
+            "title": r["title"],
+            "target_date": r["target_date"],
+            "remark": (r["remark"] or "").strip(),
+            "days": diff,
+        }
+        if diff >= 0:
+            upcoming.append(item)
+        else:
+            item["passed_days"] = abs(diff)
+            passed.append(item)
+
     passed.sort(key=lambda x: x["days"], reverse=True)
     return upcoming, passed
 
-def parse_target_date(date_str: str) -> tuple[str | None, str | None]:
-    now = datetime.now(TIMEZONE).date()
-    s = date_str.replace("月", "-").replace("日", "").replace(".", "-").replace("/", "-").strip()
-    parts = s.split("-")
+
+def parse_target_date(date_str: str, today: date | None = None) -> tuple[str | None, str | None]:
+    now = today or datetime.now(TIMEZONE).date()
+    s = (
+        date_str.replace("年", "-")
+        .replace("月", "-")
+        .replace("日", "")
+        .replace(".", "-")
+        .replace("/", "-")
+        .strip()
+    )
+    parts = [p for p in s.split("-") if p]
     try:
         if len(parts) == 3:
             y, m, d = int(parts[0]), int(parts[1]), int(parts[2])
         elif len(parts) == 2:
             m, d = int(parts[0]), int(parts[1])
-            target_this_year = datetime(now.year, m, d).date()
+            target_this_year = date(now.year, m, d)
             y = now.year + 1 if target_this_year < now else now.year
         else:
             return None, "日期格式不支持，请使用如 2026-11-14 或 11-14"
-        target_date = datetime(y, m, d).date()
+        target_date = date(y, m, d)
         return target_date.strftime("%Y-%m-%d"), None
-    except Exception as e:
-        return None, f"日期解析失败: {e}"
+    except ValueError as exc:
+        return None, f"日期解析失败：{exc}"
 
-# ----------------- 鉴权校验 -----------------
+
+# ==================== 鉴权校验 ====================
 async def auth_check(update: Update) -> bool:
     user = update.effective_user
     if not user or user.id != ADMIN_USER_ID:
@@ -727,400 +946,539 @@ async def auth_check(update: Update) -> bool:
         return False
     return True
 
-# ----------------- 菜单与帮助 -----------------
+
+# ==================== 菜单与指令文案 ====================
 HELP_TEXT = (
-    "<b>NewsFlash 指令与功能完整指南</b>\n\n"
+    "<b>NewsFlash 指令与功能指南</b>\n\n"
     "<b>一、 晚报与周期特刊</b>\n"
-    "• <code>/digest</code>（或 <code>/daily</code>）\n"
-    "  随时手动生成今日晚报预览。\n\n"
-    "• <code>/weekly</code>\n"
-    "  预览周度特刊（每周日晚 22:00 自动触发）。\n\n"
-    "• <code>/monthly</code>\n"
-    "  预览月度特刊（每月最后一天晚 22:00 自动触发）。\n\n"
-    "• <code>/annual</code>\n"
-    "  预览年度史册特刊（每年 12 月 31 日晚 22:00 自动触发）。\n\n"
-    "<b>二、 倒数日与历程管理（A1）</b>\n"
-    "• <code>/target &lt;日期&gt; &lt;事项名称&gt;</code>\n"
-    "  添加一个重要日子目标（支持完整年份，到期后自动沉淀为历程记事）。\n"
-    "  <i>例：<code>/target 2026-11-14 计算机考试</code> 或 <code>/target 12-12 英语四级</code></i>\n\n"
-    "• <code>/targets</code>\n"
-    "  查看进行中的【未来征途】与已度过的【历程记事】双分区看板。\n\n"
-    "• <code>/deltarget &lt;编号&gt;</code>\n"
-    "  从数据库中彻底移除指定的日程或历程记录。\n\n"
-    "<b>三、 订阅管理</b>\n"
-    "• <code>/add &lt;URL&gt;</code> - 添加 RSS/Atom 源\n"
-    "• <code>/list</code> - 查看订阅列表（主人博客永远排第 1 位）\n"
+    "• <code>/digest</code>（或 <code>/daily</code>）- 手动预览今日晚报\n"
+    "• <code>/weekly</code> - 预览周度特刊（每周日晚 22:00 自动推送）\n"
+    "• <code>/monthly</code> - 预览月度特刊（每月末晚 22:00 自动推送）\n"
+    "• <code>/annual</code> - 预览年度史册（每年 12 月 31 日晚自动推送）\n\n"
+    "<b>二、 采集与系统运维</b>\n"
+    "• <code>/poll</code> - 立即并发抓取全部订阅源最新动态\n"
+    "• <code>/status</code> - 查看运行状态、源健康度与下次推送倒计时\n\n"
+    "<b>三、 倒数日与历程看板</b>\n"
+    "• <code>/target &lt;日期&gt; &lt;事项&gt; [| 备注]</code> - 新增或更新目标（到期自动沉淀为历程）\n"
+    "  <i>例：<code>/target 2026-12-20 研究生初试 | 核对准考证与考场</code></i>\n"
+    "• <code>/targets</code> - 查看【未来征途】与【历程记事】双分区看板\n"
+    "• <code>/deltarget &lt;编号&gt;</code> - 移除指定日程或历程记录\n\n"
+    "<b>四、 订阅管理</b>\n"
+    "• <code>/add &lt;URL&gt;</code> - 添加 RSS/Atom 订阅源\n"
+    "• <code>/list</code> - 查看订阅列表与健康状态（主人博客置顶第 1 位）\n"
     "• <code>/del &lt;编号&gt;</code> - 取消指定订阅\n"
     "• <b>直接发送 .opml 文件</b> - 并发探测连通性并批量导入\n"
-    "• <code>/export</code> - 导出标准 .opml 文件\n"
-    "• <code>/export_skill</code> - 一键打包导出包含当前订阅、33人设与屏蔽词的复刻 Skill 压缩包\n\n"
-    "<b>四、 关键词屏蔽</b>\n"
-    "• <code>/block &lt;源编号&gt; &lt;关键词...&gt;</code> - 添加标题屏蔽词\n"
-    "• <code>/blocklist</code> - 查看屏蔽词列表\n"
-    "• <code>/unblock &lt;规则ID&gt;</code> - 解除屏蔽词\n\n"
-    "<i>全天静默后台轮询采集；每晚 22:00 准时聚合推送精编长报。</i>"
+    "• <code>/export</code> - 导出标准 .opml 订阅文件\n"
+    "• <code>/export_skill</code> - 一键导出含订阅、33 人设与屏蔽规则的复刻 Skill 压缩包\n\n"
+    "<b>五、 关键词屏蔽</b>\n"
+    "• <code>/block &lt;源编号&gt; &lt;关键词...&gt;</code> - 添加标题屏蔽词并追溯清理历史缓存\n"
+    "• <code>/blocklist</code> - 查看当前屏蔽规则列表\n"
+    "• <code>/unblock &lt;规则ID&gt;</code> 或 <code>/unblock &lt;源编号&gt; &lt;关键词&gt;</code> - 解除屏蔽\n\n"
+    "<i>全天后台静默轮询采集；每晚 22:00 准时为主人送达精编晚报。</i>"
 )
 
-def build_menu_keyboard():
-    """纯文字高质感按钮，无任何特殊符号或 Emoji"""
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("习惯打卡", callback_data="menu_checkin"),
-            InlineKeyboardButton("习惯热力图", callback_data="menu_heatmap"),
-        ],
-        [
-            InlineKeyboardButton("订阅列表", callback_data="menu_list"),
-            InlineKeyboardButton("预览日报", callback_data="menu_digest"),
-        ],
-        [
-            InlineKeyboardButton("预览周报", callback_data="menu_weekly"),
-            InlineKeyboardButton("预览月报", callback_data="menu_monthly"),
-        ],
-        [
-            InlineKeyboardButton("预览年报", callback_data="menu_annual"),
-            InlineKeyboardButton("倒数管理", callback_data="menu_targets"),
-        ],
-        [
-            InlineKeyboardButton("屏蔽过滤", callback_data="menu_blocklist"),
-            InlineKeyboardButton("导出 OPML", callback_data="menu_export"),
-        ],
-        [
-            InlineKeyboardButton("导出 Skill", callback_data="menu_export_skill"),
-            InlineKeyboardButton("指令指南", callback_data="menu_help"),
-        ]
-    ])
 
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await auth_check(update): return
+def build_menu_keyboard() -> InlineKeyboardMarkup:
+    """纯文字对称双列控制面板，严格零 Emoji"""
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("预览日报", callback_data="menu_digest"),
+                InlineKeyboardButton("立即抓取", callback_data="menu_poll"),
+            ],
+            [
+                InlineKeyboardButton("预览周报", callback_data="menu_weekly"),
+                InlineKeyboardButton("预览月报", callback_data="menu_monthly"),
+            ],
+            [
+                InlineKeyboardButton("预览年报", callback_data="menu_annual"),
+                InlineKeyboardButton("系统状态", callback_data="menu_status"),
+            ],
+            [
+                InlineKeyboardButton("订阅列表", callback_data="menu_list"),
+                InlineKeyboardButton("日程看板", callback_data="menu_targets"),
+            ],
+            [
+                InlineKeyboardButton("屏蔽过滤", callback_data="menu_blocklist"),
+                InlineKeyboardButton("导出 OPML", callback_data="menu_export"),
+            ],
+            [
+                InlineKeyboardButton("导出 Skill", callback_data="menu_export_skill"),
+                InlineKeyboardButton("指令指南", callback_data="menu_help"),
+            ],
+        ]
+    )
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
+    greeting = get_time_greeting()
     await update.effective_message.reply_text(
-        "NewsFlash 系统已就绪，已为主人常驻底部「打卡」快捷键。",
-        reply_markup=MAIN_REPLY_KEYBOARD
+        f"{greeting}，NewsFlash 已就绪。",
+        reply_markup=ReplyKeyboardRemove(),
     )
     welcome = (
         "<b>NewsFlash 控制中心</b>\n\n"
-        "主人晚上好！系统正在全天静默采集中，每晚 22:00 会准时为主人送达精编晚报。\n\n"
-        "点击下方按钮进行快捷操作，或点击左下角 <code>Menu</code> 查看指令列表："
+        f"后台每 {POLL_INTERVAL_MINUTES} 分钟静默采集一次订阅动态，"
+        f"每晚 {EVENING_DIGEST_HOUR:02d}:{EVENING_DIGEST_MINUTE:02d} 准时为主人送达精编晚报。\n\n"
+        "请从下方选择快捷操作，或点击左下角 <code>Menu</code> 浏览全部指令："
     )
-    await update.effective_message.reply_text(welcome, parse_mode=ParseMode.HTML, reply_markup=build_menu_keyboard())
-
-async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await auth_check(update): return
     await update.effective_message.reply_text(
-        "控制中心就绪，底部已常驻「打卡」按键。",
-        reply_markup=MAIN_REPLY_KEYBOARD
+        welcome, parse_mode=ParseMode.HTML, reply_markup=build_menu_keyboard()
     )
-    await update.effective_message.reply_text("<b>NewsFlash 控制中心</b>", parse_mode=ParseMode.HTML, reply_markup=build_menu_keyboard())
 
-async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await auth_check(update): return
+
+async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
+    await update.effective_message.reply_text(
+        "<b>NewsFlash 控制中心</b>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=build_menu_keyboard(),
+    )
+
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
     await update.effective_message.reply_text(HELP_TEXT, parse_mode=ParseMode.HTML)
 
-# ----------------- 订阅基础指令 -----------------
-async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await auth_check(update): return
+
+async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
+    now = datetime.now(TIMEZONE)
+    since_24h_str = (now - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+
+    with get_db() as conn:
+        feed_count = conn.execute("SELECT COUNT(*) FROM feeds").fetchone()[0]
+        unhealthy = conn.execute(
+            "SELECT id, title, consecutive_failures, last_error "
+            "FROM feeds WHERE consecutive_failures >= 2 ORDER BY id ASC"
+        ).fetchall()
+        art_total = conn.execute("SELECT COUNT(*) FROM articles").fetchone()[0]
+        art_24h = conn.execute(
+            "SELECT COUNT(*) FROM articles WHERE published_at >= ?", (since_24h_str,)
+        ).fetchone()[0]
+        filter_count = conn.execute("SELECT COUNT(*) FROM feed_filters").fetchone()[0]
+        last_poll_at = get_setting("last_poll_at", "尚未记录", conn)
+
+    upcoming, passed = get_all_targets(now.date())
+
+    started_at = context.application.bot_data.get("started_at")
+    uptime_str = format_duration_cn(time.monotonic() - started_at) if started_at else "未知"
+
+    next_digest = now.replace(
+        hour=EVENING_DIGEST_HOUR, minute=EVENING_DIGEST_MINUTE, second=0, microsecond=0
+    )
+    if next_digest <= now:
+        next_digest += timedelta(days=1)
+    next_digest_delta = format_duration_cn((next_digest - now).total_seconds())
+
+    lines = [
+        "<b>NewsFlash 系统运转简报</b>",
+        "",
+        f"• 持续在线：{uptime_str}",
+        f"• 订阅源数：<b>{feed_count}</b> 个（健康 {feed_count - len(unhealthy)} / 异常 {len(unhealthy)}）",
+        f"• 过去 24h 待发池：<b>{art_24h}</b> 篇（库内累计 {art_total} 篇）",
+        f"• 日程看板：未来征途 {len(upcoming)} 项 · 历程记事 {len(passed)} 项",
+        f"• 关键词屏蔽规则：{filter_count} 条",
+        f"• 最近轮询：{html.escape(last_poll_at or '尚未记录')}",
+        f"• 下次晚报：{next_digest.strftime('%m-%d %H:%M')}（距今 {next_digest_delta}）",
+    ]
+
+    if unhealthy:
+        lines.append("")
+        lines.append("<b>近期连续拉取异常的订阅源：</b>")
+        for row in unhealthy:
+            lines.append(
+                f"• [{row['id']}] {html.escape(row['title'])} "
+                f"（连续失败 {row['consecutive_failures']} 次：{html.escape(row['last_error'] or '未知异常')}）"
+            )
+
+    await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+async def cmd_poll(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
+    status_msg = await update.effective_message.reply_text("正在为主人并发刷新全部订阅源...")
+    summary = await poll_all_feeds(client=get_http_client(context), force_refresh=False)
+
+    lines = [
+        "<b>订阅源即时抓取完成</b>",
+        f"• 扫描订阅源：{summary['total_feeds']} 个（更新 {summary['updated_feeds']} / 无变更 {summary['not_modified_feeds']} / 异常 {len(summary['failed_feeds'])}）",
+        f"• 新收录文章：<b>{summary['new_articles']}</b> 篇",
+        f"• 总耗时：{summary['elapsed_sec']:.2f} 秒",
+    ]
+    if summary["failed_feeds"]:
+        lines.append("")
+        lines.append("<b>拉取异常列表：</b>")
+        for fid, title, err in summary["failed_feeds"][:8]:
+            lines.append(f"• [{fid}] {html.escape(title)}：<code>{html.escape(err)}</code>")
+
+    await status_msg.edit_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+# ==================== 订阅管理指令 ====================
+async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
     if not context.args:
-        await update.effective_message.reply_text("格式错误，请使用：<code>/add https://example.com/feed.xml</code>", parse_mode=ParseMode.HTML)
+        await update.effective_message.reply_text(
+            "格式错误，请使用：<code>/add https://example.com/feed.xml</code>",
+            parse_mode=ParseMode.HTML,
+        )
         return
     url = context.args[0].strip()
-    msg = await update.effective_message.reply_text("正在探测订阅源...")
-    
-    feed, err = await fetch_feed(url)
-    if err:
-        await msg.edit_text(f"无法添加该订阅源喵\n\n原因：<code>{html.escape(err)}</code>", parse_mode=ParseMode.HTML)
+    if not url.startswith(("http://", "https://")):
+        await update.effective_message.reply_text(
+            "链接格式无效，请输入以 <code>http://</code> 或 <code>https://</code> 开头的订阅地址。",
+            parse_mode=ParseMode.HTML,
+        )
         return
-    
-    title = getattr(feed.feed, "title", url).strip()
+
+    msg = await update.effective_message.reply_text("正在探测订阅源连通性...")
+    res = await fetch_feed(url, client=get_http_client(context))
+    if res.status != "ok" or res.feed is None:
+        await msg.edit_text(
+            f"无法添加该订阅源。\n\n原因：<code>{html.escape(res.error or '未知错误')}</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    title = (getattr(res.feed.feed, "title", None) or url).strip()
     now = datetime.now(TIMEZONE)
+    now_str = now.strftime("%Y-%m-%d %H:%M:%S")
     since_24h = now - timedelta(days=1)
 
     try:
         with get_db() as conn:
             cur = conn.cursor()
-            cur.execute("INSERT INTO feeds (title, url) VALUES (?, ?)", (title, url))
+            cur.execute(
+                """
+                INSERT INTO feeds (title, url, etag, last_modified, last_fetched_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (title, url, res.etag, res.last_modified, now_str),
+            )
             feed_id = cur.lastrowid
-            
-            inserted_count = 0
-            for entry in feed.entries:
-                link = getattr(entry, "link", "").strip()
-                art_title = getattr(entry, "title", "无标题").strip()
-                guid = getattr(entry, "id", link) or link
-                if not link or not guid:
-                    continue
-                pub_dt, _ = parse_entry_datetime(entry, now)
-                if pub_dt >= since_24h:
-                    if is_title_blocked(feed_id, art_title, conn):
-                        continue
-                    try:
-                        cur.execute("""
-                            INSERT OR IGNORE INTO articles (feed_id, title, link, guid, published_at, is_pushed, is_in_digest)
-                            VALUES (?, ?, ?, ?, ?, 0, 0)
-                        """, (feed_id, art_title, link, guid, pub_dt.strftime("%Y-%m-%d %H:%M:%S")))
-                        if cur.rowcount > 0:
-                            inserted_count += 1
-                    except Exception:
-                        pass
+            filters_map = load_filters_map(conn)
+            inserted_count = _save_feed_entries(
+                conn, feed_id, res.feed.entries, now, since_24h, filters_map
+            )
             conn.commit()
 
         await msg.edit_text(
-            f"成功添加订阅源喵！\n\n"
+            f"已为主人添加订阅源：\n\n"
             f"<b>[{feed_id}]</b> {html.escape(title)}\n"
-            f"<code>{url}</code>\n\n"
-            f"<i>已同步存入过去 24 小时内的 {inserted_count} 篇最新文章，将在今晚 22:00 晚报中送达。</i>",
-            parse_mode=ParseMode.HTML
+            f"<code>{html.escape(url)}</code>\n\n"
+            f"<i>已同步收录过去 24 小时内的 {inserted_count} 篇最新文章，将在今晚 {EVENING_DIGEST_HOUR:02d}:{EVENING_DIGEST_MINUTE:02d} 晚报中呈现。</i>",
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
         )
     except sqlite3.IntegrityError:
-        await msg.edit_text("该订阅源已经存在于列表中，无需重复添加喵。")
+        await msg.edit_text("该订阅源已在列表中，无需重复添加。")
 
-async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await auth_check(update): return
+
+async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
     with get_db() as conn:
-        feeds = conn.execute("SELECT id, title, url FROM feeds ORDER BY id ASC").fetchall()
-        
+        feeds = conn.execute(
+            "SELECT id, title, url, consecutive_failures, last_error FROM feeds ORDER BY id ASC"
+        ).fetchall()
+
     if not feeds:
-        await update.effective_message.reply_text("当前暂无任何订阅，发送 <code>/add &lt;URL&gt;</code> 或直接发送 <code>.opml</code> 文件开始添加喵。", parse_mode=ParseMode.HTML)
+        await update.effective_message.reply_text(
+            "当前暂无任何订阅，请发送 <code>/add &lt;URL&gt;</code> 或直接发送 <code>.opml</code> 文件导入。",
+            parse_mode=ParseMode.HTML,
+        )
         return
-    
-    lines = ["<b>已订阅博客列表：</b>\n"]
-    for f in feeds:
-        if f["id"] == 1 or (MASTER_BLOG_URL and MASTER_BLOG_URL.lower() in f["url"].lower()):
-            lines.append(f"<b>[{f['id']}]</b> {html.escape(f['title'])} <i>(主人博客)</i>\n<code>{f['url']}</code>")
-        else:
-            lines.append(f"<b>[{f['id']}]</b> {html.escape(f['title'])}\n<code>{f['url']}</code>")
-            
-    await update.effective_message.reply_text("\n\n".join(lines), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
 
-async def cmd_del(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await auth_check(update): return
-    if not context.args:
-        await update.effective_message.reply_text("格式错误，请使用：<code>/del &lt;编号&gt;</code>（编号可通过 /list 查看）", parse_mode=ParseMode.HTML)
+    blocks = [f"<b>已订阅博客列表（共 {len(feeds)} 源）：</b>"]
+    for f in feeds:
+        badges = []
+        if is_master_feed(f["id"], f["url"]):
+            badges.append("主人博客")
+        if (f["consecutive_failures"] or 0) >= 2:
+            badges.append(f"连续异常 {f['consecutive_failures']} 次")
+        badge_str = f" <i>({' · '.join(badges)})</i>" if badges else ""
+        entry_text = (
+            f"<b>[{f['id']}]</b> {html.escape(f['title'])}{badge_str}\n"
+            f"<code>{html.escape(f['url'])}</code>"
+        )
+        if (f["consecutive_failures"] or 0) >= 2 and f["last_error"]:
+            entry_text += f"\n<i>最近错误：{html.escape(f['last_error'])}</i>"
+        blocks.append(entry_text)
+
+    await send_html_chunked(update.effective_message, blocks)
+
+
+async def cmd_del(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
         return
-    feed_id = context.args[0].strip()
+    if not context.args:
+        await update.effective_message.reply_text(
+            "格式错误，请使用：<code>/del &lt;编号&gt;</code>（编号可通过 /list 查看）",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    raw_id = context.args[0].strip()
+    if not raw_id.isdigit():
+        await update.effective_message.reply_text("订阅编号必须为纯数字，请发送 <code>/list</code> 核对。", parse_mode=ParseMode.HTML)
+        return
+    feed_id = int(raw_id)
+
     with get_db() as conn:
+        row = conn.execute("SELECT id, title FROM feeds WHERE id = ?", (feed_id,)).fetchone()
+        if not row:
+            await update.effective_message.reply_text(
+                f"未找到编号为 <code>{feed_id}</code> 的订阅源，请发送 <code>/list</code> 核对。",
+                parse_mode=ParseMode.HTML,
+            )
+            return
         conn.execute("DELETE FROM feed_filters WHERE feed_id = ?", (feed_id,))
         conn.execute("DELETE FROM articles WHERE feed_id = ?", (feed_id,))
-        res = conn.execute("DELETE FROM feeds WHERE id = ?", (feed_id,))
+        conn.execute("DELETE FROM feeds WHERE id = ?", (feed_id,))
         conn.commit()
-        if res.rowcount > 0:
-            await update.effective_message.reply_text(f"已移除编号为 <code>{feed_id}</code> 的订阅源及其过滤规则喵。", parse_mode=ParseMode.HTML)
-        else:
-            await update.effective_message.reply_text("未找到该编号的订阅源，请发送 <code>/list</code> 核对编号喵。", parse_mode=ParseMode.HTML)
 
-async def cmd_export(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await auth_check(update): return
-    with get_db() as conn:
-        feeds = conn.execute("SELECT title, url FROM feeds ORDER BY id ASC").fetchall()
-    
-    if not feeds:
-        await update.effective_message.reply_text("当前没有订阅，无需导出喵。")
-        return
-    
+    await update.effective_message.reply_text(
+        f"已移除订阅源 <b>[{feed_id}] {html.escape(row['title'])}</b> 及其关联屏蔽规则。",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+def build_opml_xml(feeds, doc_title: str = "NewsFlash RSS Subscriptions") -> str:
     root = ET.Element("opml", version="2.0")
     head = ET.SubElement(root, "head")
     title_elem = ET.SubElement(head, "title")
-    title_elem.text = "NewsFlash RSS Subscriptions"
+    title_elem.text = doc_title
     date_elem = ET.SubElement(head, "dateCreated")
     date_elem.text = datetime.now(TIMEZONE).strftime("%a, %d %b %Y %H:%M:%S %z")
-    
+
     body = ET.SubElement(root, "body")
     outline_group = ET.SubElement(body, "outline", text="Feeds", title="Feeds")
-    
     for f in feeds:
         ET.SubElement(
-            outline_group, "outline",
+            outline_group,
+            "outline",
             type="rss",
             text=f["title"],
             title=f["title"],
             xmlUrl=f["url"],
-            htmlUrl=""
+            htmlUrl="",
         )
-    
-    opml_bytes = io.BytesIO(ET.tostring(root, encoding="utf-8", xml_declaration=True))
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True).decode("utf-8")
+
+
+async def cmd_export(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
+    with get_db() as conn:
+        feeds = conn.execute("SELECT title, url FROM feeds ORDER BY id ASC").fetchall()
+
+    if not feeds:
+        await update.effective_message.reply_text("当前没有订阅源，暂无内容可导出。")
+        return
+
+    opml_bytes = io.BytesIO(build_opml_xml(feeds).encode("utf-8"))
     filename = f"subscriptions_{datetime.now(TIMEZONE).strftime('%Y%m%d_%H%M%S')}.opml"
-    
+
     await update.effective_message.reply_document(
         document=opml_bytes,
         filename=filename,
-        caption="这是导出的标准 .opml 订阅文件，可导入任意第三方 RSS 阅读器喵。",
-        parse_mode=ParseMode.HTML
+        caption=f"已导出全部 {len(feeds)} 个订阅源的标准 .opml 文件，可导入任意 RSS 阅读器。",
+        parse_mode=ParseMode.HTML,
     )
 
-# ----------------- 倒数日与历程记事指令 (A1) -----------------
-async def cmd_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await auth_check(update): return
+
+# ==================== 倒数日与历程记事指令 ====================
+def parse_target_title_and_remark(raw_rest: str) -> tuple[str, str]:
+    for sep in ("|", "备注:", "备注：", "附:", "附："):
+        if sep in raw_rest:
+            title, remark = raw_rest.split(sep, 1)
+            return title.strip(), remark.strip()
+    return raw_rest.strip(), ""
+
+
+async def cmd_target(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
     if not context.args or len(context.args) < 2:
         await update.effective_message.reply_text(
             "格式错误，请使用：<code>/target &lt;日期&gt; &lt;事项名称&gt; [| 备注内容]</code>\n"
-            "<i>示例：<code>/target 2026-11-14 计算机考试 | 提前打印准考证</code></i>\n"
-            "<i>提示：再次发送同日期事项可直接替换覆盖备注内容喵。</i>",
-            parse_mode=ParseMode.HTML
+            "<i>示例：<code>/target 2026-12-20 期末考试 | 提前打印准考证</code></i>\n"
+            "<i>提示：再次发送同日期同名事项可直接覆盖更新备注内容。</i>",
+            parse_mode=ParseMode.HTML,
         )
         return
-        
+
     date_str = context.args[0].strip()
     raw_rest = " ".join(context.args[1:]).strip()
-    
-    remark = ""
-    if "|" in raw_rest:
-        parts = raw_rest.split("|", 1)
-        title = parts[0].strip()
-        remark = parts[1].strip()
-    elif "备注:" in raw_rest:
-        parts = raw_rest.split("备注:", 1)
-        title = parts[0].strip()
-        remark = parts[1].strip()
-    elif "备注：" in raw_rest:
-        parts = raw_rest.split("备注：", 1)
-        title = parts[0].strip()
-        remark = parts[1].strip()
-    elif "附:" in raw_rest or "附：" in raw_rest:
-        sep = "附:" if "附:" in raw_rest else "附："
-        parts = raw_rest.split(sep, 1)
-        title = parts[0].strip()
-        remark = parts[1].strip()
-    else:
-        title = raw_rest
-        
-    target_date, err = parse_target_date(date_str)
-    if err:
-        await update.effective_message.reply_text(err, parse_mode=ParseMode.HTML)
+    title, remark = parse_target_title_and_remark(raw_rest)
+    if not title:
+        await update.effective_message.reply_text("事项名称不能为空，请补充后重试。")
         return
-        
+
+    target_date, err = parse_target_date(date_str)
+    if err or not target_date:
+        await update.effective_message.reply_text(html.escape(err or "日期格式无效"), parse_mode=ParseMode.HTML)
+        return
+
     now = datetime.now(TIMEZONE).date()
     t_date = datetime.strptime(target_date, "%Y-%m-%d").date()
     diff_days = (t_date - now).days
-    
+
     with get_db() as conn:
         cur = conn.cursor()
-        existing = cur.execute("SELECT id FROM countdown_targets WHERE title = ? AND target_date = ?", (title, target_date)).fetchone()
+        existing = cur.execute(
+            "SELECT id FROM countdown_targets WHERE title = ? AND target_date = ?",
+            (title, target_date),
+        ).fetchone()
         if existing:
             new_id = existing["id"]
             cur.execute("UPDATE countdown_targets SET remark = ? WHERE id = ?", (remark, new_id))
             conn.commit()
             action_desc = "已为主人更新日程看板中的记录"
         else:
-            cur.execute("INSERT INTO countdown_targets (title, target_date, remark) VALUES (?, ?, ?)", (title, target_date, remark))
+            cur.execute(
+                "INSERT INTO countdown_targets (title, target_date, remark) VALUES (?, ?, ?)",
+                (title, target_date, remark),
+            )
             conn.commit()
             new_id = cur.lastrowid
-            action_desc = "已成功为主人记入日程看板"
-        
-    if diff_days >= 0:
+            action_desc = "已为主人记入日程看板"
+
+    if diff_days > 0:
         desc = f"倒计时 <b>{diff_days}</b> 天"
+    elif diff_days == 0:
+        desc = "<b>就在今天</b>"
     else:
-        desc = f"历程记事 · 距今已过 <b>{abs_val}</b> 天".replace("abs_val", str(abs(diff_days)))
-        
+        desc = f"历程记事 · 距今已过 <b>{abs(diff_days)}</b> 天"
+
     msg_lines = [
         f"{action_desc}：",
-        f"<b>[{new_id}] {html.escape(title)}</b> · <code>{target_date}</code>（{desc}）"
+        f"<b>[{new_id}] {html.escape(title)}</b> · <code>{target_date}</code>（{desc}）",
     ]
     if remark:
         msg_lines.append(f"<b>备注：</b>{html.escape(remark)}")
-    msg_lines.append("喵~")
-    
+
     await update.effective_message.reply_text("\n".join(msg_lines), parse_mode=ParseMode.HTML)
 
-async def cmd_targets(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await auth_check(update): return
+
+async def cmd_targets(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
     upcoming, passed = get_all_targets()
     if not upcoming and not passed:
         await update.effective_message.reply_text(
-            "当前日程看板空空如也喵。\n"
-            "发送 <code>/target &lt;日期&gt; &lt;事项名称&gt;</code> 即可添加（如 <code>/target 2026-11-14 计算机考试</code>）。",
-            parse_mode=ParseMode.HTML
+            "当前日程看板为空。\n"
+            "发送 <code>/target &lt;日期&gt; &lt;事项名称&gt; [| 备注]</code> 即可添加。",
+            parse_mode=ParseMode.HTML,
         )
         return
-        
-    lines = ["<b>日程与历程双分区看板：</b>\n"]
+
+    lines = ["<b>日程与历程双分区看板</b>", ""]
     if upcoming:
         lines.append("<b>未来征途：</b>")
         for t in upcoming:
-            t_line = f"• <b>[{t['id']}]</b> {html.escape(t['title'])} · <code>{t['target_date']}</code>（倒计时 <b>{t['days']}</b> 天）"
-            if t.get("remark") and t["remark"].strip():
-                t_line += f"\n  <i>备注: {html.escape(t['remark'].strip())}</i>"
+            day_label = "就在今天" if t["days"] == 0 else f"倒计时 <b>{t['days']}</b> 天"
+            t_line = f"• <b>[{t['id']}]</b> {html.escape(t['title'])} · <code>{t['target_date']}</code>（{day_label}）"
+            if t["remark"]:
+                t_line += f"\n  <i>备注：{html.escape(t['remark'])}</i>"
             lines.append(t_line)
-            
+
     if passed:
         if upcoming:
             lines.append("")
         lines.append("<b>历程记事：</b>")
         for t in passed:
-            t_line = f"• <b>[{t['id']}]</b> {html.escape(t['title'])} · <code>{t['target_date']}</code>（距今已过 <b>{t['passed_days']}</b> 天）"
-            if t.get("remark") and t["remark"].strip():
-                t_line += f"\n  <i>备注: {html.escape(t['remark'].strip())}</i>"
+            t_line = (
+                f"• <b>[{t['id']}]</b> {html.escape(t['title'])} · <code>{t['target_date']}</code>"
+                f"（距今已过 <b>{t['passed_days']}</b> 天）"
+            )
+            if t["remark"]:
+                t_line += f"\n  <i>备注：{html.escape(t['remark'])}</i>"
             lines.append(t_line)
-        
+
     lines.append("\n<i>彻底移除指令：<code>/deltarget &lt;编号&gt;</code></i>")
-    await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+    await send_html_chunked(update.effective_message, lines, separator="\n")
 
-async def cmd_deltarget(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await auth_check(update): return
-    if not context.args:
-        await update.effective_message.reply_text("格式错误，请使用：<code>/deltarget &lt;编号&gt;</code>（编号可通过 /targets 查看）", parse_mode=ParseMode.HTML)
+
+async def cmd_deltarget(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
         return
-    t_id = context.args[0].strip()
-    with get_db() as conn:
-        res = conn.execute("DELETE FROM countdown_targets WHERE id = ?", (t_id,))
-        conn.commit()
-        if res.rowcount > 0:
-            await update.effective_message.reply_text(f"已从看板中移除编号为 <code>{t_id}</code> 的记录喵。", parse_mode=ParseMode.HTML)
-        else:
-            await update.effective_message.reply_text("未找到该编号的记录，请发送 <code>/targets</code> 核对编号喵。", parse_mode=ParseMode.HTML)
+    if not context.args:
+        await update.effective_message.reply_text(
+            "格式错误，请使用：<code>/deltarget &lt;编号&gt;</code>（编号可通过 /targets 查看）",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    raw_id = context.args[0].strip()
+    if not raw_id.isdigit():
+        await update.effective_message.reply_text("记录编号必须为纯数字，请发送 <code>/targets</code> 核对。", parse_mode=ParseMode.HTML)
+        return
+    t_id = int(raw_id)
 
-# ----------------- 动态导出 1:1 复刻 Skill 压缩包 -----------------
-async def cmd_export_skill(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await auth_check(update): return
-    status_msg = await update.effective_message.reply_text("正在为主人实时打包最新 Skill 归档包...")
-    
+    with get_db() as conn:
+        row = conn.execute("SELECT title, target_date FROM countdown_targets WHERE id = ?", (t_id,)).fetchone()
+        if not row:
+            await update.effective_message.reply_text(
+                f"未找到编号为 <code>{t_id}</code> 的记录，请发送 <code>/targets</code> 核对。",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        conn.execute("DELETE FROM countdown_targets WHERE id = ?", (t_id,))
+        conn.commit()
+
+    await update.effective_message.reply_text(
+        f"已从看板中移除 <b>[{t_id}] {html.escape(row['title'])}</b>（<code>{row['target_date']}</code>）。",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+# ==================== 动态导出 1:1 复刻 Skill 压缩包 ====================
+async def cmd_export_skill(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
+    status_msg = await update.effective_message.reply_text("正在为主人打包最新 Skill 复刻归档...")
+
     with get_db() as conn:
         feeds = conn.execute("SELECT id, title, url FROM feeds ORDER BY id ASC").fetchall()
-        filters_rows = conn.execute("""
-            SELECT ff.id, ff.feed_id, f.title AS feed_title, ff.keyword 
-            FROM feed_filters ff 
+        filters_rows = conn.execute(
+            """
+            SELECT ff.id, ff.feed_id, f.title AS feed_title, ff.keyword
+            FROM feed_filters ff
             JOIN feeds f ON ff.feed_id = f.id
             ORDER BY ff.feed_id ASC, ff.id ASC
-        """).fetchall()
-    
-    root = ET.Element("opml", version="2.0")
-    head = ET.SubElement(root, "head")
-    title_elem = ET.SubElement(head, "title")
-    title_elem.text = "NewsFlash Subscriptions Baseline"
-    date_elem = ET.SubElement(head, "dateCreated")
-    date_elem.text = datetime.now(TIMEZONE).strftime("%a, %d %b %Y %H:%M:%S %z")
-    body = ET.SubElement(root, "body")
-    outline_group = ET.SubElement(body, "outline", text="Feeds", title="Feeds")
-    for f in feeds:
-        ET.SubElement(
-            outline_group, "outline",
-            type="rss",
-            text=f["title"],
-            title=f["title"],
-            xmlUrl=f["url"],
-            htmlUrl=""
-        )
-    opml_str = ET.tostring(root, encoding="utf-8", xml_declaration=True).decode("utf-8")
-    
-    filters_data = []
-    for r in filters_rows:
-        filters_data.append({
+            """
+        ).fetchall()
+
+    opml_str = build_opml_xml(feeds, doc_title="NewsFlash Subscriptions Baseline")
+    filters_data = [
+        {
             "feed_id": r["feed_id"],
             "feed_title": r["feed_title"],
-            "keyword": r["keyword"]
-        })
+            "keyword": r["keyword"],
+        }
+        for r in filters_rows
+    ]
     filters_json_str = json.dumps(filters_data, ensure_ascii=False, indent=2)
-    
-    filter_lines = []
-    grouped_filters = {}
+
+    grouped_filters: dict[str, list[str]] = {}
     for r in filters_rows:
-        f_title = r["feed_title"]
-        if f_title not in grouped_filters:
-            grouped_filters[f_title] = []
-        grouped_filters[f_title].append(r["keyword"])
-    for f_title, kws in grouped_filters.items():
-        filter_lines.append(f"- Target Feed: `{f_title}`\n  Blocked Keywords: `{', '.join(kws)}`")
+        grouped_filters.setdefault(r["feed_title"], []).append(r["keyword"])
+    filter_lines = [
+        f"- Target Feed: `{f_title}`\n  Blocked Keywords: `{', '.join(kws)}`"
+        for f_title, kws in grouped_filters.items()
+    ]
     filters_md_block = "\n".join(filter_lines) if filter_lines else "- 当前未设置任何屏蔽词"
 
     skill_md = f"""---
 name: tg-rss-digest-bot
-description: Build, deploy, and maintain an automated Telegram RSS evening digest bot with daytime silence, Master-companion tone, 7-day adaptive blog status tracking, retroactive title keyword filtering, 33 personas, countdown and milestone engine, Telegra.ph Instant View, and Master blog ID=1 top priority.
+description: Build, deploy, and maintain an automated Telegram RSS evening digest bot with daytime silence, Master-companion tone, 33 no-repeat personas, countdown and milestone board, Telegra.ph multi-volume Instant View, ETag concurrent polling, retroactive title keyword filtering, and Master blog ID=1 top priority.
 ---
 
 # Telegram RSS Digest Bot Builder
@@ -1130,27 +1488,24 @@ A comprehensive engineering guide for an AI Agent to build, deploy, and configur
 ## 1. System Architecture & Prerequisites
 - **OS**: FreeBSD 14+ / Linux / Docker
 - **Runtime**: Python 3.11+
-- **Database**: SQLite3
-- **Dependencies**: `python-telegram-bot[job-queue]>=20.0`, `httpx>=0.24.0`, `feedparser>=6.0.0`, `beautifulsoup4>=4.12.0`, `tzdata`
+- **Database**: SQLite3 (WAL mode)
+- **Configuration**: `.env` file loaded natively without hardcoded secrets
+- **Dependencies**: `python-telegram-bot[job-queue]>=20.8`, `httpx>=0.27.0`, `feedparser>=6.0.11`, `tzdata>=2024.1`
 
 ## 2. Core Business Rules & Constraints
 1. **Master's Blog Dedicated ID = 1 & Absolute Top Priority**:
-   - Master's blog MUST strictly be registered as `id = 1` in the database `feeds` table.
-   - All other external feeds follow sequentially from `id = 2, 3, 4...`.
-2. **Strict Daytime Silence**:
-   - Background polling every 30 minutes without sending daytime popups.
+   - Master's blog MUST be registered as `id = 1` in `feeds`, displayed once at the top of Telegra.ph under Master Column without duplication.
+2. **Strict Daytime Silence & Concurrent Conditional Polling**:
+   - Background concurrent polling every {POLL_INTERVAL_MINUTES} minutes with ETag/Last-Modified support and feed health monitoring; zero daytime popups.
 3. **Master Personalization & 33 Companion Personas**:
-   - MUST address user exclusively as "主人" (Master). NEVER use real names or "蒸蛋".
-   - 33 distinct companion personas rotate dynamically for greetings, countdowns, and bedtime whispers.
-4. **Countdown & Milestone Engine (A1)**:
-   - Full dates formatted with year (`YYYY-MM-DD`).
-   - Upcoming targets count down; passed milestones are permanently retained ("距今已过 X 天").
-5. **Telegra.ph Instant View + Telegram Single Card (C1)**:
-   - Full daily digest is automatically formatted and published to Telegra.ph via official API.
-   - Telegra.ph content strictly holds past 24 hours of RSS articles.
-   - Telegram in-chat digest stays strictly within 1 single, elegant card without highlights or statistics clutter.
+   - MUST address user exclusively as "主人" (Master).
+   - 33 distinct companion personas rotate via persistent shuffled bag (no back-to-back repeats) across daily, weekly, monthly, and annual digests.
+4. **Countdown & Milestone Board**:
+   - Supports full `YYYY-MM-DD` dates; passed items automatically remain under Milestones ("距今已过 X 天").
+5. **Telegra.ph Multi-Volume Instant View**:
+   - 100% full article inclusion with automatic volume chunking (36KB safe budget) and reverse-linked next-volume anchors; native Instant View card preserved.
 6. **Strict Zero-Emoji UI & Typography**:
-   - 100% pure plain text across all buttons and messages.
+   - 100% pure plain text across all buttons, messages, logs, and commits.
 
 ## 3. Subscriptions Baseline
 ```xml
@@ -1166,236 +1521,293 @@ A comprehensive engineering guide for an AI Agent to build, deploy, and configur
         zip_file.writestr("SKILL.md", skill_md.encode("utf-8"))
         zip_file.writestr("subscriptions.opml", opml_str.encode("utf-8"))
         zip_file.writestr("feed_filters.json", filters_json_str.encode("utf-8"))
-        
-        personas = load_personas()
-        zip_file.writestr("personas.json", json.dumps(personas, ensure_ascii=False, indent=2).encode("utf-8"))
+        zip_file.writestr(
+            "personas.json",
+            json.dumps(load_personas(), ensure_ascii=False, indent=2).encode("utf-8"),
+        )
 
     zip_buffer.seek(0)
-    now_str = datetime.now(TIMEZONE).strftime("%Y%m%d_%H%M%S")
-    filename = f"tg_rss_bot_skill_{now_str}.zip"
-    
-    await status_msg.delete()
+    filename = f"tg_rss_bot_skill_{datetime.now(TIMEZONE).strftime('%Y%m%d_%H%M%S')}.zip"
+
+    try:
+        await status_msg.delete()
+    except Exception:
+        pass
+
     await update.effective_message.reply_document(
         document=zip_buffer,
         filename=filename,
         caption=(
-            "已为主人完成 1:1 完整复刻包打包喵！\n\n"
-            "压缩包内包含：\n"
-            "• <code>SKILL.md</code>（核心系统构建指令与工程约束）\n"
+            "已为主人完成 1:1 复刻归档打包，内含：\n"
+            "• <code>SKILL.md</code>（核心架构与约束规范）\n"
             "• <code>subscriptions.opml</code>（当前全部订阅基准）\n"
-            "• <code>feed_filters.json</code>（已生效的关键词过滤规则）\n"
-            "• <code>personas.json</code>（33 种精编伴侣人设库）\n\n"
-            "直接发给任意 Agent 即可 1:1 原样复刻所有功能与状态喵~"
+            "• <code>feed_filters.json</code>（当前生效的屏蔽词规则）\n"
+            "• <code>personas.json</code>（33 套精编伴侣人设库）"
         ),
-        parse_mode=ParseMode.HTML
+        parse_mode=ParseMode.HTML,
     )
 
-# ----------------- 关键词过滤指令 -----------------
-async def cmd_block(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await auth_check(update): return
+
+# ==================== 关键词过滤指令 ====================
+async def cmd_block(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
     if not context.args or len(context.args) < 2:
         await update.effective_message.reply_text(
             "格式错误，请使用：<code>/block &lt;源编号&gt; &lt;关键词1&gt; [关键词2...]</code>\n"
-            "<i>(编号可通过 /list 查看，可一次输入多个关键词，用空格隔开)</i>",
-            parse_mode=ParseMode.HTML
+            "<i>（编号可通过 /list 查看，多个关键词以空格分隔）</i>",
+            parse_mode=ParseMode.HTML,
         )
         return
-    feed_id_str = context.args[0].strip()
+    raw_feed_id = context.args[0].strip()
+    if not raw_feed_id.isdigit():
+        await update.effective_message.reply_text("源编号必须为纯数字，请发送 <code>/list</code> 核对。", parse_mode=ParseMode.HTML)
+        return
+    feed_id = int(raw_feed_id)
     keywords = [kw.strip() for kw in context.args[1:] if kw.strip()]
     if not keywords:
-        await update.effective_message.reply_text("请输入至少一个有效的屏蔽关键词喵。")
+        await update.effective_message.reply_text("请至少输入一个有效的屏蔽关键词。")
         return
 
     with get_db() as conn:
-        feed = conn.execute("SELECT id, title FROM feeds WHERE id = ?", (feed_id_str,)).fetchone()
+        feed = conn.execute("SELECT id, title FROM feeds WHERE id = ?", (feed_id,)).fetchone()
         if not feed:
-            await update.effective_message.reply_text(f"未找到编号为 <code>{feed_id_str}</code> 的订阅源，请发送 <code>/list</code> 核对编号喵。", parse_mode=ParseMode.HTML)
+            await update.effective_message.reply_text(
+                f"未找到编号为 <code>{feed_id}</code> 的订阅源，请发送 <code>/list</code> 核对。",
+                parse_mode=ParseMode.HTML,
+            )
             return
+
+        existing_lower = {
+            row["keyword"].strip().lower()
+            for row in conn.execute(
+                "SELECT keyword FROM feed_filters WHERE feed_id = ?", (feed["id"],)
+            ).fetchall()
+        }
 
         added, existed = [], []
         for kw in keywords:
+            if kw.lower() in existing_lower:
+                existed.append(kw)
+                continue
             try:
-                conn.execute("INSERT INTO feed_filters (feed_id, keyword) VALUES (?, ?)", (feed["id"], kw))
+                conn.execute(
+                    "INSERT INTO feed_filters (feed_id, keyword) VALUES (?, ?)", (feed["id"], kw)
+                )
                 added.append(kw)
+                existing_lower.add(kw.lower())
             except sqlite3.IntegrityError:
                 existed.append(kw)
-                
+
         purged_count = 0
-        if added:
-            for kw in added:
-                res = conn.execute(
-                    "DELETE FROM articles WHERE feed_id = ? AND lower(title) LIKE lower(?)",
-                    (feed["id"], f"%{kw}%")
-                )
-                purged_count += res.rowcount
+        for kw in added:
+            escaped_kw = escape_sql_like(kw.lower())
+            res = conn.execute(
+                "DELETE FROM articles WHERE feed_id = ? AND lower(title) LIKE ? ESCAPE '\\'",
+                (feed["id"], f"%{escaped_kw}%"),
+            )
+            purged_count += res.rowcount or 0
         conn.commit()
 
-    reply_parts = [f"针对「<b>{html.escape(feed['title'])}</b>」的屏蔽规则更新结果："]
+    reply_parts = [f"针对「<b>{html.escape(feed['title'])}</b>」的屏蔽规则已更新："]
     if added:
-        reply_parts.append(f"• 成功添加屏蔽词：<code>{html.escape(', '.join(added))}</code>")
+        reply_parts.append(f"• 新增屏蔽词：<code>{html.escape(', '.join(added))}</code>")
     if existed:
         reply_parts.append(f"• 已存在跳过：<code>{html.escape(', '.join(existed))}</code>")
     if purged_count > 0:
-        reply_parts.append(f"<i>(已追溯清理数据库中已缓存的 {purged_count} 篇历史包含屏蔽词文章)</i>")
+        reply_parts.append(f"<i>（已追溯清理库中 {purged_count} 篇含屏蔽词的历史文章）</i>")
     await update.effective_message.reply_text("\n".join(reply_parts), parse_mode=ParseMode.HTML)
 
-async def cmd_blocklist(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await auth_check(update): return
+
+async def cmd_blocklist(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
     with get_db() as conn:
         feeds = conn.execute("SELECT id, title FROM feeds ORDER BY id ASC").fetchall()
-        rows = conn.execute("SELECT id, feed_id, keyword FROM feed_filters ORDER BY feed_id ASC, id ASC").fetchall()
-        
-    feed_map = {f["id"]: f["title"] for f in feeds}
-    grouped = {}
-    total_rules = 0
-    for r in rows:
-        fid = r["feed_id"]
-        if fid not in grouped:
-            grouped[fid] = []
-        grouped[fid].append((r["id"], r["keyword"]))
-        total_rules += 1
+        rows = conn.execute(
+            "SELECT id, feed_id, keyword FROM feed_filters ORDER BY feed_id ASC, id ASC"
+        ).fetchall()
 
-    sections = []
-    for fid in sorted(grouped.keys()):
-        f_title = feed_map.get(fid, f"未知源 (ID {fid})")
-        kw_items = [f"<code>{html.escape(kw)}</code>(ID:{rid})" for rid, kw in grouped[fid]]
-        sections.append(f"<b>[{fid}] {html.escape(f_title)}</b>\n  " + "，".join(kw_items))
-    
-    if total_rules == 0:
+    if not rows:
         await update.effective_message.reply_text(
-            "当前未对任何订阅源设置屏蔽词喵。\n使用 <code>/block &lt;源编号&gt; &lt;关键词&gt;</code> 即可添加。",
-            parse_mode=ParseMode.HTML
+            "当前未对任何订阅源设置屏蔽词。\n使用 <code>/block &lt;源编号&gt; &lt;关键词&gt;</code> 即可添加。",
+            parse_mode=ParseMode.HTML,
         )
         return
-    
-    msg_body = "<b>标题关键词屏蔽列表：</b>\n\n" + "\n\n".join(sections)
-    msg_body += "\n\n<i>删除规则：<code>/unblock &lt;规则ID&gt;</code> 或 <code>/unblock &lt;源编号&gt; &lt;关键词&gt;</code></i>"
-    await update.effective_message.reply_text(msg_body, parse_mode=ParseMode.HTML)
 
-async def cmd_unblock(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await auth_check(update): return
+    feed_map = {f["id"]: f["title"] for f in feeds}
+    grouped: dict[int, list[tuple[int, str]]] = {}
+    for r in rows:
+        grouped.setdefault(r["feed_id"], []).append((r["id"], r["keyword"]))
+
+    blocks = ["<b>标题关键词屏蔽列表：</b>"]
+    for fid in sorted(grouped.keys()):
+        f_title = feed_map.get(fid, f"未知源 (ID {fid})")
+        kw_items = [f"<code>{html.escape(kw)}</code> (ID:{rid})" for rid, kw in grouped[fid]]
+        blocks.append(f"<b>[{fid}] {html.escape(f_title)}</b>\n  " + "，".join(kw_items))
+    blocks.append(
+        "<i>删除规则：<code>/unblock &lt;规则ID&gt;</code> 或 <code>/unblock &lt;源编号&gt; &lt;关键词&gt;</code></i>"
+    )
+    await send_html_chunked(update.effective_message, blocks)
+
+
+async def cmd_unblock(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
     if not context.args:
         await update.effective_message.reply_text(
             "格式错误，请使用：\n"
             "• <code>/unblock &lt;规则ID&gt;</code>\n"
             "• <code>/unblock &lt;源编号&gt; &lt;关键词&gt;</code>\n"
-            "<i>(规则 ID 可通过 <code>/blocklist</code> 查看)</i>",
-            parse_mode=ParseMode.HTML
+            "<i>（规则 ID 可通过 <code>/blocklist</code> 查看）</i>",
+            parse_mode=ParseMode.HTML,
         )
         return
-    
+
     with get_db() as conn:
         if len(context.args) == 1 and context.args[0].isdigit():
             rule_id = int(context.args[0])
-            row = conn.execute("""
-                SELECT ff.keyword, f.title 
-                FROM feed_filters ff 
-                JOIN feeds f ON ff.feed_id = f.id 
+            row = conn.execute(
+                """
+                SELECT ff.keyword, f.title
+                FROM feed_filters ff
+                JOIN feeds f ON ff.feed_id = f.id
                 WHERE ff.id = ?
-            """, (rule_id,)).fetchone()
+                """,
+                (rule_id,),
+            ).fetchone()
             if not row:
-                await update.effective_message.reply_text(f"未找到 ID 为 <code>{rule_id}</code> 的屏蔽规则喵。", parse_mode=ParseMode.HTML)
+                await update.effective_message.reply_text(
+                    f"未找到 ID 为 <code>{rule_id}</code> 的屏蔽规则。",
+                    parse_mode=ParseMode.HTML,
+                )
                 return
             conn.execute("DELETE FROM feed_filters WHERE id = ?", (rule_id,))
             conn.commit()
             await update.effective_message.reply_text(
-                f"已解除「<b>{html.escape(row['title'])}</b>」的屏蔽词：<code>{html.escape(row['keyword'])}</code> 喵~",
-                parse_mode=ParseMode.HTML
+                f"已解除「<b>{html.escape(row['title'])}</b>」的屏蔽词：<code>{html.escape(row['keyword'])}</code>。",
+                parse_mode=ParseMode.HTML,
             )
-        elif len(context.args) >= 2:
-            feed_id_str = context.args[0]
-            kw = context.args[1].strip()
-            res = conn.execute("DELETE FROM feed_filters WHERE feed_id = ? AND keyword = ?", (feed_id_str, kw))
+        elif len(context.args) >= 2 and context.args[0].isdigit():
+            feed_id = int(context.args[0])
+            kw = " ".join(context.args[1:]).strip()
+            res = conn.execute(
+                "DELETE FROM feed_filters WHERE feed_id = ? AND lower(keyword) = lower(?)",
+                (feed_id, kw),
+            )
             conn.commit()
             if res.rowcount > 0:
-                await update.effective_message.reply_text(f"已成功移除该源的屏蔽词 <code>{html.escape(kw)}</code> 喵~", parse_mode=ParseMode.HTML)
+                await update.effective_message.reply_text(
+                    f"已移除该源的屏蔽词 <code>{html.escape(kw)}</code>。",
+                    parse_mode=ParseMode.HTML,
+                )
             else:
-                await update.effective_message.reply_text("未找到匹配的屏蔽词，请主人核对编号与关键词喵。", parse_mode=ParseMode.HTML)
+                await update.effective_message.reply_text(
+                    "未找到匹配的屏蔽词，请主人核对源编号与关键词。",
+                    parse_mode=ParseMode.HTML,
+                )
         else:
-            await update.effective_message.reply_text("参数解析失败，请输入规则 ID 或源编号与关键词喵。")
+            await update.effective_message.reply_text("参数格式有误，请输入规则 ID 或「源编号 关键词」。")
 
-# ----------------- OPML 文件并发导入 -----------------
-async def handle_opml_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await auth_check(update): return
-    doc = update.effective_message.document
-    if not doc: return
-    filename = doc.file_name or ""
-    if not (filename.endswith(".opml") or filename.endswith(".xml") or doc.mime_type == "text/x-opml"):
+
+# ==================== OPML 文件并发导入 ====================
+async def handle_opml_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
         return
-        
-    status_msg = await update.effective_message.reply_text(f"检测到 OPML 文件「{html.escape(filename)}」，正在下载并解析喵...")
+    doc = update.effective_message.document
+    if not doc:
+        return
+    filename = doc.file_name or ""
+    if not (
+        filename.lower().endswith((".opml", ".xml"))
+        or doc.mime_type in ("text/x-opml", "application/xml", "text/xml")
+    ):
+        return
+
+    status_msg = await update.effective_message.reply_text(
+        f"检测到 OPML 文件「{html.escape(filename)}」，正在解析...",
+        parse_mode=ParseMode.HTML,
+    )
     try:
-        file = await context.bot.get_file(doc.file_id)
-        content_bytes = await file.download_as_bytearray()
-        root = ET.fromstring(content_bytes)
-        
+        tg_file = await context.bot.get_file(doc.file_id)
+        content_bytes = await tg_file.download_as_bytearray()
+        root = ET.fromstring(bytes(content_bytes))
+
         extracted_feeds = []
+        seen_urls = set()
         for outline in root.iter("outline"):
-            xml_url = outline.get("xmlUrl") or outline.get("xmlurl") or outline.get("url")
-            if xml_url and xml_url.startswith(("http://", "https://")):
-                title = outline.get("title") or outline.get("text") or xml_url
-                extracted_feeds.append({"title": title.strip(), "url": xml_url.strip()})
-                
+            xml_url = (
+                outline.get("xmlUrl") or outline.get("xmlurl") or outline.get("url") or ""
+            ).strip()
+            if xml_url.startswith(("http://", "https://")) and xml_url not in seen_urls:
+                seen_urls.add(xml_url)
+                title = (outline.get("title") or outline.get("text") or xml_url).strip()
+                extracted_feeds.append({"title": title, "url": xml_url})
+
         if not extracted_feeds:
-            await status_msg.edit_text("未能在该文件中找到任何有效的 RSS/Atom 订阅节点喵。")
+            await status_msg.edit_text("未能在该文件中找到有效的 RSS/Atom 订阅节点。")
             return
 
         with get_db() as conn:
             existing_urls = {row["url"] for row in conn.execute("SELECT url FROM feeds").fetchall()}
 
-        to_probe = []
-        already_in_db = 0
-        for f in extracted_feeds:
-            if f["url"] in existing_urls:
-                already_in_db += 1
-            else:
-                to_probe.append(f)
+        to_probe = [f for f in extracted_feeds if f["url"] not in existing_urls]
+        already_in_db = len(extracted_feeds) - len(to_probe)
 
         await status_msg.edit_text(
-            f"共解析出 {len(extracted_feeds)} 个源。\n"
+            f"共解析出 {len(extracted_feeds)} 个订阅源。\n"
             f"• 已在库中：{already_in_db} 个\n"
-            f"• 正在并发探测连通性：{len(to_probe)} 个，请主人稍候片刻喵..."
+            f"• 正在并发探测连通性：{len(to_probe)} 个，请主人稍候..."
         )
 
-        sem = asyncio.Semaphore(5)
-        async def probe_single(item):
-            async with sem:
-                feed, err = await fetch_feed(item["url"], timeout=10.0)
-                if feed and not err:
-                    real_title = getattr(feed.feed, "title", item["title"]).strip()
-                    return {"url": item["url"], "title": real_title, "valid": True, "feed_obj": feed}
-                else:
-                    return {"url": item["url"], "title": item["title"], "valid": False, "err": err}
+        http_client = get_http_client(context)
+        sem = asyncio.Semaphore(POLL_CONCURRENCY)
 
-        probe_results = await asyncio.gather(*(probe_single(item) for item in to_probe))
-        
-        success_list = []
-        failed_list = []
+        async def _probe_single(item: dict):
+            async with sem:
+                res = await fetch_feed(item["url"], client=http_client, timeout=10.0)
+                if res.status == "ok" and res.feed is not None:
+                    real_title = (getattr(res.feed.feed, "title", None) or item["title"]).strip()
+                    return {
+                        "url": item["url"],
+                        "title": real_title,
+                        "valid": True,
+                        "res": res,
+                    }
+                return {
+                    "url": item["url"],
+                    "title": item["title"],
+                    "valid": False,
+                    "err": res.error or "未知错误",
+                }
+
+        probe_results = await asyncio.gather(*(_probe_single(item) for item in to_probe))
+
+        success_list: list[str] = []
+        failed_list: list[tuple[str, str]] = []
         now = datetime.now(TIMEZONE)
+        now_str = now.strftime("%Y-%m-%d %H:%M:%S")
         since_24h = now - timedelta(days=1)
 
         with get_db() as conn:
             cur = conn.cursor()
+            filters_map = load_filters_map(conn)
             for r in probe_results:
                 if r["valid"]:
                     try:
-                        cur.execute("INSERT INTO feeds (title, url) VALUES (?, ?)", (r["title"], r["url"]))
+                        res = r["res"]
+                        cur.execute(
+                            """
+                            INSERT INTO feeds (title, url, etag, last_modified, last_fetched_at)
+                            VALUES (?, ?, ?, ?, ?)
+                            """,
+                            (r["title"], r["url"], res.etag, res.last_modified, now_str),
+                        )
                         feed_id = cur.lastrowid
                         success_list.append(r["title"])
-                        feed_obj = r["feed_obj"]
-                        for entry in feed_obj.entries:
-                            link = getattr(entry, "link", "").strip()
-                            art_title = getattr(entry, "title", "无标题").strip()
-                            guid = getattr(entry, "id", link) or link
-                            if not link or not guid: continue
-                            pub_dt, _ = parse_entry_datetime(entry, now)
-                            if pub_dt >= since_24h:
-                                try:
-                                    cur.execute("""
-                                        INSERT OR IGNORE INTO articles (feed_id, title, link, guid, published_at, is_pushed, is_in_digest)
-                                        VALUES (?, ?, ?, ?, ?, 0, 0)
-                                    """, (feed_id, art_title, link, guid, pub_dt.strftime("%Y-%m-%d %H:%M:%S")))
-                                except Exception: pass
+                        _save_feed_entries(
+                            conn, feed_id, res.feed.entries, now, since_24h, filters_map
+                        )
                     except sqlite3.IntegrityError:
                         pass
                 else:
@@ -1403,520 +1815,588 @@ async def handle_opml_document(update: Update, context: ContextTypes.DEFAULT_TYP
             conn.commit()
 
         report = [
-            f"<b>OPML 批量导入结果报告：</b>",
+            "<b>OPML 批量导入结果</b>",
             f"• 成功入库：<b>{len(success_list)}</b> 个源",
             f"• 已在库中跳过：{already_in_db} 个源",
-            f"• 探测失败：{len(failed_list)} 个源"
+            f"• 探测失败：{len(failed_list)} 个源",
         ]
         if failed_list:
-            report.append("\n<b>探测失败清单前 5 项：</b>")
+            report.append("\n<b>探测失败清单（前 5 项）：</b>")
             for t, e in failed_list[:5]:
-                report.append(f"- {html.escape(t)}: <code>{html.escape(str(e))}</code>")
+                report.append(f"- {html.escape(t)}：<code>{html.escape(str(e))}</code>")
         if success_list:
-            report.append("\n<i>新订阅源的最新动态已进入待发池，今晚 22:00 准时送达。</i>")
-                
+            report.append(
+                f"\n<i>新订阅源的最新动态已进入待发池，今晚 {EVENING_DIGEST_HOUR:02d}:{EVENING_DIGEST_MINUTE:02d} 准时送达。</i>"
+            )
+
         await status_msg.edit_text("\n".join(report), parse_mode=ParseMode.HTML)
-    except Exception as e:
-        await status_msg.edit_text(f"处理文件时发生意外错误: <code>{html.escape(str(e))}</code>", parse_mode=ParseMode.HTML)
+    except Exception as exc:
+        logger.exception("处理 OPML 文件异常")
+        await status_msg.edit_text(
+            f"处理 OPML 文件时发生异常：<code>{html.escape(str(exc))}</code>",
+            parse_mode=ParseMode.HTML,
+        )
 
-# ----------------- 交互面板回调分发 -----------------
-async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+# ==================== 控制中心回调分发 ====================
+MENU_CALLBACK_DISPATCH = {
+    "menu_digest": lambda u, c: cmd_digest(u, c),
+    "menu_poll": lambda u, c: cmd_poll(u, c),
+    "menu_weekly": lambda u, c: cmd_weekly(u, c),
+    "menu_monthly": lambda u, c: cmd_monthly(u, c),
+    "menu_annual": lambda u, c: cmd_annual(u, c),
+    "menu_status": lambda u, c: cmd_status(u, c),
+    "menu_list": lambda u, c: cmd_list(u, c),
+    "menu_targets": lambda u, c: cmd_targets(u, c),
+    "menu_blocklist": lambda u, c: cmd_blocklist(u, c),
+    "menu_export": lambda u, c: cmd_export(u, c),
+    "menu_export_skill": lambda u, c: cmd_export_skill(u, c),
+    "menu_help": lambda u, c: cmd_help(u, c),
+}
+
+
+async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    if not await auth_check(update): return
+    if not query:
+        return
+    if not await auth_check(update):
+        await query.answer("未授权访问。", show_alert=True)
+        return
     await query.answer()
-    
-    data = query.data
-    if data == "menu_checkin":
-        await cmd_checkin(update, context)
-    elif data == "menu_heatmap":
-        await cmd_heatmap(update, context)
-    elif data == "menu_list":
-        await cmd_list(update, context)
-    elif data == "menu_digest":
-        await cmd_digest(update, context)
-    elif data == "menu_weekly":
-        await cmd_weekly(update, context)
-    elif data == "menu_monthly":
-        await cmd_monthly(update, context)
-    elif data == "menu_annual":
-        await cmd_annual(update, context)
-    elif data == "menu_targets":
-        await cmd_targets(update, context)
-    elif data == "menu_blocklist":
-        await cmd_blocklist(update, context)
-    elif data == "menu_export":
-        await cmd_export(update, context)
-    elif data == "menu_export_skill":
-        await cmd_export_skill(update, context)
-    elif data == "menu_help":
-        await cmd_help(update, context)
 
-# ----------------- 30 分钟后台静默轮询 -----------------
-async def job_poll_feeds(context: ContextTypes.DEFAULT_TYPE):
-    with get_db() as conn:
-        feeds = conn.execute("SELECT id, title, url FROM feeds ORDER BY id ASC").fetchall()
-    
-    now = datetime.now(TIMEZONE)
-    since_24h = now - timedelta(days=1)
-    
-    for f in feeds:
-        try:
-            feed, err = await fetch_feed(f["url"])
-            if err or not feed:
-                continue
-                
-            with get_db() as conn:
-                cur = conn.cursor()
-                for entry in feed.entries:
-                    link = getattr(entry, "link", "").strip()
-                    art_title = getattr(entry, "title", "无标题").strip()
-                    guid = getattr(entry, "id", link) or link
-                    if not link or not guid:
-                        continue
-                    pub_dt, _ = parse_entry_datetime(entry, now)
-                    if pub_dt >= since_24h:
-                        if is_title_blocked(f["id"], art_title, conn):
-                            continue
-                        try:
-                            cur.execute("""
-                                INSERT OR IGNORE INTO articles (feed_id, title, link, guid, published_at, is_pushed, is_in_digest)
-                                VALUES (?, ?, ?, ?, ?, 0, 0)
-                            """, (f["id"], art_title, link, guid, pub_dt.strftime("%Y-%m-%d %H:%M:%S")))
-                        except Exception:
-                            pass
-                conn.commit()
-        except Exception as e:
-            print(f"[Polling Error] Feed {f['id']} - {f['title']}: {e}")
+    handler = MENU_CALLBACK_DISPATCH.get(query.data or "")
+    if handler:
+        await handler(update, context)
 
-# ----------------- Telegra.ph 原生排版发布 -----------------
-async def publish_telegraph_page(title: str, content_nodes: list[dict]) -> str | None:
-    token = None
+
+# ==================== Telegra.ph 分卷排版与可靠发布 ====================
+def _build_article_paragraph(articles: list[dict]) -> dict:
+    children = []
+    for idx, art in enumerate(articles):
+        title = (art["art_title"] or "无标题").strip()
+        children.append({"tag": "a", "attrs": {"href": art["link"]}, "children": [title]})
+        if idx < len(articles) - 1:
+            children.append({"tag": "br"})
+    return {"tag": "p", "children": children}
+
+
+def _section_json_bytes(nodes: list[dict]) -> int:
+    return len(json.dumps(nodes, ensure_ascii=False).encode("utf-8"))
+
+
+def _build_feed_sections_bounded(
+    heading_builder,
+    items: list[dict],
+    max_section_bytes: int = MAX_TELEGRAPH_PAGE_BYTES - 1024,
+) -> list[list[dict]]:
+    """确保任何单源分区块严格低于单页容量上限，永不触发截断丢文"""
+    sections: list[list[dict]] = []
+
+    def _emit_slice(start_idx: int, sub_items: list[dict]) -> None:
+        heading = heading_builder(start_idx, len(sub_items), len(items))
+        sec = [
+            {"tag": "h3", "children": [heading]},
+            _build_article_paragraph(sub_items),
+            {"tag": "hr"},
+        ]
+        if _section_json_bytes(sec) <= max_section_bytes or len(sub_items) <= 1:
+            sections.append(sec)
+            return
+        mid = len(sub_items) // 2
+        _emit_slice(start_idx, sub_items[:mid])
+        _emit_slice(start_idx + mid, sub_items[mid:])
+
+    for i in range(0, len(items), TELEGRAPH_FEED_CHUNK_SIZE):
+        _emit_slice(i, items[i : i + TELEGRAPH_FEED_CHUNK_SIZE])
+    return sections
+
+
+def build_telegraph_pages(
+    valid_articles: list[dict],
+    max_page_bytes: int = MAX_TELEGRAPH_PAGE_BYTES,
+) -> list[list[dict]]:
+    """
+    组装纯净全量 Telegra.ph 分卷节点列表：
+    - 主人博客单独置顶一次（不与常规列表重复）
+    - 100% 全量收录，按安全容量自动分卷，永不静默截断
+    - 每卷末尾清理多余分隔线
+    """
+    master_articles: list[dict] = []
+    grouped: dict[int, dict] = {}
+
+    for art in valid_articles:
+        f_id = art["feed_id"]
+        if is_master_feed(f_id, art["feed_url"]):
+            master_articles.append(art)
+            continue
+        if f_id not in grouped:
+            grouped[f_id] = {"title": art["feed_title"], "items": []}
+        grouped[f_id]["items"].append(art)
+
+    feed_sections: list[list[dict]] = []
+
+    if master_articles:
+        def _master_heading(start_i: int, chunk_len: int, total: int) -> str:
+            if chunk_len < total:
+                return f"▍ 主人专栏 · 今日动态 (共 {total} 篇 · 第 {start_i + 1}-{start_i + chunk_len} 篇)"
+            return f"▍ 主人专栏 · 今日动态 (共 {total} 篇)"
+
+        feed_sections.extend(
+            _build_feed_sections_bounded(_master_heading, master_articles, max_page_bytes - 1024)
+        )
+
+    for f_id, data in sorted(grouped.items(), key=lambda kv: kv[0]):
+        feed_title = data["title"]
+
+        def _feed_heading(start_i: int, chunk_len: int, total: int, _fid=f_id, _ft=feed_title) -> str:
+            if chunk_len < total:
+                return f"▍ [{_fid}] {_ft} (共 {total} 篇 · 第 {start_i + 1}-{start_i + chunk_len} 篇)"
+            return f"▍ [{_fid}] {_ft} (共 {total} 篇)"
+
+        feed_sections.extend(
+            _build_feed_sections_bounded(_feed_heading, data["items"], max_page_bytes - 1024)
+        )
+
+    pages: list[list[dict]] = []
+    curr_nodes: list[dict] = []
+    curr_size = 0
+
+    for sec in feed_sections:
+        sec_bytes = _section_json_bytes(sec)
+        if curr_nodes and curr_size + sec_bytes > max_page_bytes:
+            if curr_nodes and curr_nodes[-1].get("tag") == "hr":
+                curr_nodes.pop()
+            pages.append(curr_nodes)
+            curr_nodes = []
+            curr_size = 0
+        curr_nodes.extend(sec)
+        curr_size += sec_bytes
+
+    if curr_nodes:
+        if curr_nodes[-1].get("tag") == "hr":
+            curr_nodes.pop()
+        pages.append(curr_nodes)
+
+    return pages
+
+
+async def _create_telegraph_account(client: httpx.AsyncClient) -> str | None:
     try:
-        with get_db() as conn:
-            row = conn.execute("SELECT value FROM settings WHERE key = 'telegraph_token'").fetchone()
-            if row:
-                token = row["value"]
-    except Exception:
-        pass
-        
-    async with httpx.AsyncClient(timeout=15.0) as client:
+        params = {"short_name": "NewsFlash", "author_name": "NewsFlash"}
+        if MASTER_BLOG_URL:
+            params["author_url"] = MASTER_BLOG_URL
+        acc_resp = await client.get("https://api.telegra.ph/createAccount", params=params, timeout=12.0)
+        if acc_resp.status_code == 200:
+            acc_data = acc_resp.json()
+            if acc_data.get("ok"):
+                token = acc_data["result"]["access_token"]
+                set_setting("telegraph_token", token)
+                return token
+    except Exception as exc:
+        logger.warning("Telegra.ph 创建账号异常: %s", exc)
+    return None
+
+
+async def publish_telegraph_page(
+    title: str,
+    content_nodes: list[dict],
+    client: httpx.AsyncClient | None = None,
+) -> str | None:
+    token = get_setting("telegraph_token")
+    owns_client = client is None
+    active_client = client or create_http_client()
+
+    try:
         if not token:
-            try:
-                acc_resp = await client.get(
-                    "https://api.telegra.ph/createAccount",
-                    params={
-                        "short_name": "NewsFlash",
-                        "author_name": "NewsFlash",
-                        "author_url": MASTER_BLOG_URL
-                    }
-                )
-                if acc_resp.status_code == 200:
-                    acc_data = acc_resp.json()
-                    if acc_data.get("ok"):
-                        token = acc_data["result"]["access_token"]
-                        with get_db() as conn:
-                            conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('telegraph_token', ?)", (token,))
-                            conn.commit()
-            except Exception as e:
-                print(f"[Telegraph CreateAccount Error] {e}")
-                return None
-                
+            token = await _create_telegraph_account(active_client)
         if not token:
             return None
-            
-        try:
-            # 严格去除 author_name 和 author_url，杜绝低信息量署名栏
+
+        for attempt in range(3):
             payload = {
                 "access_token": token,
                 "title": title,
                 "content": content_nodes,
-                "return_content": False
+                "return_content": False,
             }
             body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            page_resp = await client.post(
-                "https://api.telegra.ph/createPage",
-                content=body_bytes,
-                headers={"Content-Type": "application/json"}
-            )
-            if page_resp.status_code == 200:
-                page_data = page_resp.json()
-                if page_data.get("ok"):
-                    return page_data["result"]["url"]
+            try:
+                page_resp = await active_client.post(
+                    "https://api.telegra.ph/createPage",
+                    content=body_bytes,
+                    headers={"Content-Type": "application/json"},
+                    timeout=15.0,
+                )
+                if page_resp.status_code == 200:
+                    page_data = page_resp.json()
+                    if page_data.get("ok"):
+                        return page_data["result"]["url"]
+                    err_code = str(page_data.get("error", ""))
+                    logger.warning("Telegra.ph createPage 失败 (第 %d 次): %s", attempt + 1, err_code)
+                    if "ACCESS_TOKEN_INVALID" in err_code:
+                        token = await _create_telegraph_account(active_client)
+                        if not token:
+                            return None
+                        continue
+                    if "CONTENT_TOO_BIG" in err_code:
+                        return None
                 else:
-                    print(f"[Telegraph CreatePage Error] {page_data.get('error')}")
-            else:
-                print(f"[Telegraph CreatePage HTTP {page_resp.status_code}] {page_resp.text}")
-        except Exception as e:
-            print(f"[Telegraph CreatePage Exception] {e}")
-            return None
+                    logger.warning(
+                        "Telegra.ph createPage HTTP %d (第 %d 次)",
+                        page_resp.status_code,
+                        attempt + 1,
+                    )
+            except Exception as exc:
+                logger.warning("Telegra.ph createPage 网络异常 (第 %d 次): %s", attempt + 1, exc)
+
+            if attempt < 2:
+                await asyncio.sleep(1.0 * (attempt + 1))
+    finally:
+        if owns_client:
+            await active_client.aclose()
+
     return None
 
-# ----------------- 晚报生成与推送调度引擎 -----------------
-def format_persona_blog_status(persona: dict, stats: dict, report_type: str = "daily") -> str:
-    rt = report_type
+
+# ==================== 伴侣文案排版引擎 ====================
+def strip_custom_target_clause(template: str) -> str:
+    """无未来日程时，优雅剥离模板中涉及 custom_name/custom_days 的分句，保留人设原声"""
+    sentences = re.split(r"([。！？])", template)
+    out: list[str] = []
+    for sent in sentences:
+        if "{custom_name}" in sent or "{custom_days}" in sent:
+            clauses = re.split(r"([，、；])", sent)
+            kept: list[str] = []
+            for part in clauses:
+                if "{custom_name}" in part or "{custom_days}" in part:
+                    if kept and kept[-1] in ("，", "、", "；"):
+                        kept.pop()
+                    continue
+                kept.append(part)
+            sent = "".join(kept).strip("，、；")
+        out.append(sent)
+    return "".join(out)
+
+
+def polish_zero_day_phrasing(text: str) -> str:
+    """将“离 X 还有 0 天 / 距「Y」也只有 0 天了”等机械表述润色为自然的“就在今天”"""
+    verbs = r"(?:就只剩|也仅余|也只余|也只剩|也只有|也还剩|也还有|仅余|只余|亦余|亦剩|剩余|只剩|只有|尚余|尚有|还有|还剩)"
+    text = re.sub(
+        rf"(?:距离|离|距)\s*([^，。！？：]+?)\s*{verbs}\s*0\s*[天日](?:了吗|了吧|了|啦|呢)?",
+        lambda m: f"{m.group(1).strip()} 就在今天",
+        text,
+    )
+    return re.sub(
+        rf"{verbs}\s*0\s*[天日](?:了吗|了吧|了|啦|呢)?",
+        "就在今天",
+        text,
+    )
+
+
+def format_persona_blog_status(
+    persona: dict,
+    stats: dict,
+    report_type: str = "daily",
+    now: datetime | None = None,
+) -> str:
+    now = now or datetime.now(TIMEZONE)
     blog_days = stats.get("days", -1)
-    latest_title = stats.get("latest_title", "最新文章")
+    latest_title = stats.get("latest_title") or "最新文章"
     week_count = stats.get("week_count", 0)
     month_count = stats.get("month_count", 0)
     year_count = stats.get("year_count", 0)
-    now = datetime.now(TIMEZONE)
-    
-    if rt == "weekly":
+
+    if report_type == "weekly":
         if week_count > 0:
-            tpl = persona.get("weekly_opening_active", "周日晚风轻柔，本周主人完成 {master_week_count} 篇佳作，思维真让人着迷。")
-            text = tpl.format(master_week_count=week_count)
-        else:
-            text = persona.get("weekly_opening_quiet", "转眼又是周日夜里，本周主人把精力留给了生活，卸下一周的疲惫吧。")
-    elif rt == "monthly":
+            tpl = persona.get(
+                "weekly_opening_active",
+                "周日晚风轻柔，本周主人完成 {master_week_count} 篇佳作，思维真让人着迷。",
+            )
+            return tpl.format(master_week_count=week_count)
+        return persona.get(
+            "weekly_opening_quiet",
+            "转眼又是周日夜里，本周主人把精力留给了生活，卸下一周的疲惫吧。",
+        )
+
+    if report_type == "monthly":
         if month_count > 0:
-            tpl = persona.get("monthly_opening_active", "{month} 月末，整整一个月主人留下了 {master_month_count} 篇力作。")
-            text = tpl.format(month=now.month, master_month_count=month_count)
-        else:
-            tpl = persona.get("monthly_opening_quiet", "{month} 月走到尾声，虽然少有动笔，但每一天都是踏实的沉淀。")
-            text = tpl.format(month=now.month)
-    elif rt == "annual":
+            tpl = persona.get(
+                "monthly_opening_active",
+                "{month} 月末，整整一个月主人留下了 {master_month_count} 篇力作。",
+            )
+            return tpl.format(month=now.month, master_month_count=month_count)
+        tpl = persona.get(
+            "monthly_opening_quiet",
+            "{month} 月走到尾声，虽然少有动笔，但每一天都是踏实的沉淀。",
+        )
+        return tpl.format(month=now.month)
+
+    if report_type == "annual":
         if year_count > 0:
-            tpl = persona.get("annual_opening_active", "岁末长夜，{year} 年主人一共写下了 {master_year_count} 篇心血之作。")
-            text = tpl.format(year=now.year, master_year_count=year_count)
-        else:
-            tpl = persona.get("annual_opening_quiet", "{year} 年马上画上句号，一年的坚持我全看在眼里，生活本身就是最厚重的书。")
-            text = tpl.format(year=now.year)
-    else: # daily
-        if blog_days == 0:
-            tpl = persona.get("daily_opening_active", "夜色深了，方才看见主人博客上新落下的字句（{blog_status_text}）。")
-            text = tpl.format(blog_status_text=f"今日发表了《{html.escape(latest_title)}》")
-        else:
-            tpl = persona.get("daily_opening_quiet", "{blog_status_text}，今夜什么都不必多想，安心享受这份清静就好。")
-            if blog_days > 0:
-                status_desc = f"整整 {blog_days} 天未见片语"
-            else:
-                status_desc = "近日博客未见更新"
-            text = tpl.format(blog_status_text=status_desc)
+            tpl = persona.get(
+                "annual_opening_active",
+                "岁末长夜，{year} 年主人一共写下了 {master_year_count} 篇心血之作。",
+            )
+            return tpl.format(year=now.year, master_year_count=year_count)
+        tpl = persona.get(
+            "annual_opening_quiet",
+            "{year} 年马上画上句号，一年的坚持我全看在眼里，生活本身就是最厚重的书。",
+        )
+        return tpl.format(year=now.year)
 
-    return text
+    if blog_days == 0:
+        tpl = persona.get(
+            "daily_opening_active",
+            "夜色深了，方才看见主人博客上新落下的字句（{blog_status_text}）。",
+        )
+        return tpl.format(blog_status_text=f"今日发表了《{html.escape(latest_title)}》")
 
-def format_persona_countdown_a1(persona: dict, holiday_name: str, holiday_days: int, upcoming: list[dict], passed: list[dict], report_type: str = "daily") -> str:
-    """双分区看板流 (A1)：支持同日多任务自然融合与各周期独立台词"""
-    rt = report_type
-    now = datetime.now(TIMEZONE)
-    
+    tpl = persona.get(
+        "daily_opening_quiet",
+        "{blog_status_text}，今夜什么都不必多想，安心享受这份清静就好。",
+    )
+    status_desc = f"整整 {blog_days} 天未见片语" if blog_days > 0 else "近日博客未见更新"
+    return tpl.format(blog_status_text=status_desc)
+
+
+def _format_target_groups(items: list[dict], is_passed: bool) -> list[str]:
+    grouped: dict[tuple[str, int], list[dict]] = {}
+    for t in items:
+        d_val = t["passed_days"] if is_passed else t["days"]
+        grouped.setdefault((t["target_date"], d_val), []).append(t)
+
+    lines: list[str] = []
+    for (t_date, d_val), group_items in grouped.items():
+        if is_passed:
+            day_tag = f"距今已过 {d_val} 天"
+        elif d_val == 0:
+            day_tag = "就在今天"
+        else:
+            day_tag = f"倒计时 {d_val} 天"
+
+        if len(group_items) == 1:
+            it = group_items[0]
+            lines.append(f"• {t_date} ({day_tag}): {html.escape(it['title'])}")
+            if it.get("remark"):
+                lines.append(f"  备注：{html.escape(it['remark'])}")
+        else:
+            titles_str = " · ".join(html.escape(it["title"]) for it in group_items)
+            lines.append(f"• {t_date} ({day_tag}): {titles_str}")
+            for it in group_items:
+                if it.get("remark"):
+                    lines.append(f"  - {html.escape(it['title'])} 备注：{html.escape(it['remark'])}")
+    return lines
+
+
+def format_persona_countdown_a1(
+    persona: dict,
+    holiday_name: str,
+    holiday_days: int,
+    upcoming: list[dict],
+    passed: list[dict],
+    report_type: str = "daily",
+    now: datetime | None = None,
+) -> str:
+    """双分区看板流：完整 HTML 转义、支持无未来日程优雅降级、正确渲染全周期占位符"""
+    now = now or datetime.now(TIMEZONE)
+    tpl = persona.get(f"{report_type}_countdown_remark", "")
+    safe_holiday = html.escape(holiday_name)
+
     if upcoming:
         min_days = upcoming[0]["days"]
         same_day_items = [t for t in upcoming if t["days"] == min_days]
         custom_days = min_days
         if len(same_day_items) == 1:
-            custom_name = same_day_items[0]["title"]
+            custom_name = html.escape(same_day_items[0]["title"])
         elif len(same_day_items) == 2:
-            custom_name = f"{same_day_items[0]['title']}」与「{same_day_items[1]['title']}"
+            custom_name = (
+                f"{html.escape(same_day_items[0]['title'])}」与「"
+                f"{html.escape(same_day_items[1]['title'])}"
+            )
         else:
-            custom_name = f"{same_day_items[0]['title']}」等 {len(same_day_items)} 项要务"
+            custom_name = (
+                f"{html.escape(same_day_items[0]['title'])}」等 {len(same_day_items)} 项要务"
+            )
+        active_tpl = tpl
     else:
-        custom_name = "眼下要务"
+        custom_name = ""
         custom_days = 0
+        active_tpl = strip_custom_target_clause(tpl)
 
-    tpl = persona.get(f"{rt}_countdown_remark", "")
     try:
-        main_quote = tpl.format(
-            holiday_name=holiday_name,
+        main_quote = active_tpl.format(
+            holiday_name=safe_holiday,
             holiday_days=holiday_days,
             custom_name=custom_name,
             custom_days=custom_days,
             month=now.month,
-            year=now.year
+            year=now.year,
         )
     except Exception:
-        main_quote = tpl
-        
+        main_quote = active_tpl
+
+    main_quote = polish_zero_day_phrasing(main_quote)
     lines = [main_quote]
-    
+
     if upcoming or passed:
         lines.append("")
-        transition_text = persona.get(f"{rt}_transition", persona.get("transition_intro", "翻开手边的随身备忘，我替主人把近期的重要事项理一理："))
+        raw_transition = persona.get(
+            f"{report_type}_transition",
+            "翻开手边的随身备忘，我替主人把近期的重要事项理一理：",
+        )
+        try:
+            transition_text = raw_transition.format(month=now.month, year=now.year)
+        except Exception:
+            transition_text = raw_transition
         lines.append(transition_text)
-        
-        # 晚报看板完整展示备注（支持同日多任务紧凑与每项备注完整展开）
+
         if upcoming:
             lines.append("未来征途：")
-            grouped_upcoming = {}
-            for t in upcoming:
-                d_key = (t["target_date"], t["days"])
-                if d_key not in grouped_upcoming:
-                    grouped_upcoming[d_key] = []
-                grouped_upcoming[d_key].append(t)
-                
-            for (t_date, days), items in grouped_upcoming.items():
-                if len(items) == 1:
-                    it = items[0]
-                    lines.append(f"• {t_date} (倒计时 {days} 天): {html.escape(it['title'])}")
-                    if it.get("remark") and it["remark"].strip():
-                        lines.append(f"  备注: {html.escape(it['remark'].strip())}")
-                else:
-                    titles_str = " · ".join(html.escape(it["title"]) for it in items)
-                    lines.append(f"• {t_date} (倒计时 {days} 天): {titles_str}")
-                    for it in items:
-                        if it.get("remark") and it["remark"].strip():
-                            lines.append(f"  - {html.escape(it['title'])} 备注: {html.escape(it['remark'].strip())}")
-                
+            lines.extend(_format_target_groups(upcoming, is_passed=False))
+
         if passed:
             if upcoming:
                 lines.append("")
             lines.append("历程记事：")
-            grouped_passed = {}
-            for t in passed:
-                d_key = (t["target_date"], t["passed_days"])
-                if d_key not in grouped_passed:
-                    grouped_passed[d_key] = []
-                grouped_passed[d_key].append(t)
-                
-            for (t_date, p_days), items in grouped_passed.items():
-                if len(items) == 1:
-                    it = items[0]
-                    lines.append(f"• {t_date} (距今已过 {p_days} 天): {html.escape(it['title'])}")
-                    if it.get("remark") and it["remark"].strip():
-                        lines.append(f"  备注: {html.escape(it['remark'].strip())}")
-                else:
-                    titles_str = " · ".join(html.escape(it["title"]) for it in items)
-                    lines.append(f"• {t_date} (距今已过 {p_days} 天): {titles_str}")
-                    for it in items:
-                        if it.get("remark") and it["remark"].strip():
-                            lines.append(f"  - {html.escape(it['title'])} 备注: {html.escape(it['remark'].strip())}")
-                
+            lines.extend(_format_target_groups(passed, is_passed=True))
+
     return "\n".join(lines)
 
-async def send_digest_dispatch(context: ContextTypes.DEFAULT_TYPE, report_type: str = "auto", is_preview: bool = False):
+
+# ==================== 晚报生成与推送调度引擎 ====================
+def resolve_report_type(now: datetime, report_type: str = "auto") -> str:
+    if report_type != "auto":
+        return report_type
+    if now.month == 12 and now.day == 31:
+        return "annual"
+    if (now + timedelta(days=1)).month != now.month:
+        return "monthly"
+    if now.weekday() == 6:
+        return "weekly"
+    return "daily"
+
+
+async def send_digest_dispatch(
+    context: ContextTypes.DEFAULT_TYPE,
+    report_type: str = "auto",
+    is_preview: bool = False,
+) -> None:
     now = datetime.now(TIMEZONE)
     since_24h = now - timedelta(days=1)
-    
-    # 1. 自动时序判定（晋级吸收）
-    if report_type == "auto":
-        is_dec_31 = (now.month == 12 and now.day == 31)
-        next_day = now + timedelta(days=1)
-        is_last_day_of_month = (next_day.month != now.month)
-        is_sunday = (now.weekday() == 6)
-        
-        if is_dec_31:
-            rt = "annual"
-        elif is_last_day_of_month:
-            rt = "monthly"
-        elif is_sunday:
-            rt = "weekly"
-        else:
-            rt = "daily"
-    else:
-        rt = report_type
+    rt = resolve_report_type(now, report_type)
 
-    # 2. 标题与特刊类型配置
     if rt == "weekly":
         week_num = now.isocalendar()[1]
-        w_start = (now - timedelta(days=now.weekday())).strftime('%m.%d')
-        w_end = (now + timedelta(days=6 - now.weekday())).strftime('%m.%d')
+        w_start = (now - timedelta(days=now.weekday())).strftime("%m.%d")
+        w_end = (now + timedelta(days=6 - now.weekday())).strftime("%m.%d")
         title_date = f"{now.year}年第{week_num}周 ({w_start} - {w_end})"
         default_title = "NewsFlash 周度特刊 · {title_date}"
-        link_prompt = "本周排版长报："
         period_name = "周报"
     elif rt == "monthly":
         title_date = f"{now.year}年{now.month}月"
         default_title = "NewsFlash 月度特刊 · {title_date}"
-        link_prompt = "本月排版长报："
         period_name = "月报"
     elif rt == "annual":
         title_date = f"{now.year}年度全景"
         default_title = "NewsFlash 年度史册 · {title_date}"
-        link_prompt = "年度排版长报："
         period_name = "年报"
     else:
-        title_date = now.strftime('%Y年%m月%d日')
+        title_date = now.strftime("%Y年%m月%d日")
         default_title = "NewsFlash 晚间精编 · {title_date}"
-        link_prompt = "今日排版长报："
         period_name = "晚报"
 
-    # 3. 抽取 33 套人设中的一套
-    personas = load_personas()
-    persona = random.choice(personas) if personas else DEFAULT_FALLBACK_PERSONA
-    
+    persona = pick_next_persona()
     title_fmt = persona.get(f"title_{rt}", default_title)
-    header_title = f"<b>{title_fmt.format(title_date=title_date)}</b>"
+    header_title = f"<b>{html.escape(title_fmt.format(title_date=title_date))}</b>"
 
-    # 4. 获取博客状态与双分区倒数数据 (A1)
-    blog_stats = await get_master_blog_stats()
-    holiday_name, holiday_days = await get_next_holiday()
-    upcoming_targets, passed_targets = get_all_targets()
-    
-    blog_status_text = format_persona_blog_status(persona, blog_stats, report_type=rt)
-    countdown_text = format_persona_countdown_a1(persona, holiday_name, holiday_days, upcoming_targets, passed_targets, report_type=rt)
-    
-    closing_tpl = persona.get(f"{rt}_closing", persona.get("goodnight_closing", "夜深了，早些歇息吧，主人晚安。"))
+    http_client = get_http_client(context)
+    blog_stats = await get_master_blog_stats(client=http_client)
+    holiday_name, holiday_days = get_next_holiday(now.date())
+    upcoming_targets, passed_targets = get_all_targets(now.date())
+
+    blog_status_text = format_persona_blog_status(persona, blog_stats, report_type=rt, now=now)
+    countdown_text = format_persona_countdown_a1(
+        persona, holiday_name, holiday_days, upcoming_targets, passed_targets, report_type=rt, now=now
+    )
+
+    closing_tpl = persona.get(f"{rt}_closing", "夜深了，早些歇息吧，主人晚安。")
     try:
         goodnight_closing = closing_tpl.format(year=now.year, month=now.month)
     except Exception:
         goodnight_closing = closing_tpl
 
-    # 5. 提取过去 24 小时内的有效文章（恒定不变）
     with get_db() as conn:
-        articles = conn.execute("""
+        raw_articles = conn.execute(
+            """
             SELECT a.id, a.feed_id, a.title AS art_title, a.link, a.published_at,
                    f.title AS feed_title, f.url AS feed_url
             FROM articles a
             JOIN feeds f ON a.feed_id = f.id
             WHERE a.published_at >= ?
             ORDER BY a.feed_id ASC, a.published_at DESC
-        """, (since_24h.strftime("%Y-%m-%d %H:%M:%S"),)).fetchall()
-        
-        valid_articles = [art for art in articles if not is_title_blocked(art["feed_id"], art["art_title"], conn)]
-        
+            """,
+            (since_24h.strftime("%Y-%m-%d %H:%M:%S"),),
+        ).fetchall()
+        filters_map = load_filters_map(conn)
+        valid_articles = [
+            dict(art)
+            for art in raw_articles
+            if not is_title_blocked_in_map(art["feed_id"], art["art_title"], filters_map)
+        ]
+
         if not is_preview and valid_articles:
-            art_ids = [str(art["id"]) for art in valid_articles]
-            conn.execute(f"UPDATE articles SET is_in_digest = 1 WHERE id IN ({','.join(art_ids)})")
+            art_ids = [art["id"] for art in valid_articles]
+            placeholders = ",".join("?" for _ in art_ids)
+            conn.execute(f"UPDATE articles SET is_in_digest = 1 WHERE id IN ({placeholders})", art_ids)
             conn.commit()
 
-    # 6. 生成 Telegra.ph 原生排版特刊（纯粹资讯，全量完整展现，杜绝精选，零低信息量套话）
     page_title = f"NewsFlash {period_name} · {title_date}"
+    page_urls: list[str] = []
 
-    # 无文章时的空报卡片
     if not valid_articles:
         empty_nodes = [
-            {"tag": "p", "children": ["今天关注的各博客源均很安静，没有新的公开动态。难得清闲一晚，请主人安心歇息。"]}
-        ]
-        telegraph_url = await publish_telegraph_page(page_title, empty_nodes)
-        
-        card_parts = [
-            header_title,
-            "",
-            blog_status_text,
-            "",
-            "<b>倒数备忘：</b>",
-            countdown_text,
-            "",
-            goodnight_closing
-        ]
-        night_empty_msg = "\n".join(card_parts)
-        if is_preview:
-            night_empty_msg = f"<i>[{rt.upper()} 预览]</i>\n\n" + night_empty_msg
-            
-        if telegraph_url:
-            night_empty_msg += f"<a href=\"{telegraph_url}\">&#x200b;</a>"
-            preview_opts = LinkPreviewOptions(
-                url=telegraph_url,
-                is_disabled=False,
-                prefer_large_media=False,
-                show_above_text=False
-            )
-            await context.bot.send_message(
-                chat_id=ADMIN_USER_ID,
-                text=night_empty_msg,
-                parse_mode=ParseMode.HTML,
-                link_preview_options=preview_opts,
-                reply_markup=MAIN_REPLY_KEYBOARD
-            )
-        else:
-            await context.bot.send_message(
-                chat_id=ADMIN_USER_ID,
-                text=night_empty_msg,
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
-                reply_markup=MAIN_REPLY_KEYBOARD
-            )
-        return
-
-    # 按源分组
-    grouped = {}
-    master_articles = []
-    for art in valid_articles:
-        f_id = art["feed_id"]
-        if f_id == 1 or (MASTER_BLOG_URL and MASTER_BLOG_URL.lower() in art["feed_url"].lower()):
-            master_articles.append(art)
-        if f_id not in grouped:
-            grouped[f_id] = {
-                "title": art["feed_title"],
-                "url": art["feed_url"],
-                "items": []
+            {
+                "tag": "p",
+                "children": ["今天关注的各博客源均很安静，没有新的公开动态。难得清闲一晚，请主人安心歇息。"],
             }
-        grouped[f_id]["items"].append(art)
+        ]
+        url = await publish_telegraph_page(page_title, empty_nodes, client=http_client)
+        if url:
+            page_urls.append(url)
+    else:
+        pages_nodes = build_telegraph_pages(valid_articles)
+        total_parts = len(pages_nodes)
+        next_url: str | None = None
 
-    sorted_feed_items = sorted(grouped.items(), key=lambda item: item[0])
+        for idx in range(total_parts - 1, -1, -1):
+            p_nodes = list(pages_nodes[idx])
+            part_num = idx + 1
+            if next_url:
+                p_nodes.append({"tag": "hr"})
+                p_nodes.append(
+                    {
+                        "tag": "p",
+                        "children": [
+                            {"tag": "b", "children": ["▍ "]},
+                            {
+                                "tag": "a",
+                                "attrs": {"href": next_url},
+                                "children": [f"点击继续阅读第 {part_num + 1}/{total_parts} 卷"],
+                            },
+                        ],
+                    }
+                )
 
-    # 组装分区节点（纯粹资讯，全量完整展现，杜绝精选，零低信息量套话）
-    feed_sections = []
-    if master_articles:
-        m_children = []
-        for it in master_articles:
-            m_children.append({"tag": "a", "attrs": {"href": it["link"]}, "children": [it["art_title"]]})
-            m_children.append({"tag": "br"})
-        feed_sections.append([
-            {"tag": "h3", "children": ["▍ 主人专栏 · 今日动态"]},
-            {"tag": "p", "children": m_children},
-            {"tag": "hr"}
-        ])
+            p_title = f"{page_title} ({part_num}/{total_parts})" if total_parts > 1 else page_title
+            p_url = await publish_telegraph_page(p_title, p_nodes, client=http_client)
+            if p_url:
+                page_urls.insert(0, p_url)
+                next_url = p_url
+            else:
+                logger.error("Telegra.ph 第 %d/%d 卷发布失败", part_num, total_parts)
 
-    for f_id, data in sorted_feed_items:
-        feed_title_escaped = data["title"]
-        items = data["items"]
-        # 对单源超过 120 篇的高频源（如 V2EX）进行分段平铺
-        chunk_size = 120
-        for i in range(0, len(items), chunk_size):
-            chunk = items[i:i+chunk_size]
-            sub_title = f"▍ [{f_id}] {feed_title_escaped} (共 {len(items)} 篇"
-            if len(items) > chunk_size:
-                sub_title += f" · 第 {i+1}-{i+len(chunk)} 篇"
-            sub_title += ")"
-            
-            p_children = []
-            for it in chunk:
-                p_children.append({"tag": "a", "attrs": {"href": it["link"]}, "children": [it["art_title"]]})
-                p_children.append({"tag": "br"})
-            
-            feed_sections.append([
-                {"tag": "h3", "children": [sub_title]},
-                {"tag": "p", "children": p_children},
-                {"tag": "hr"}
-            ])
+    telegraph_url = page_urls[0] if page_urls else None
 
-    # 按 Telegra.ph 42KB 安全容量自动分页（保证 100% 资讯全部收录，永不超限）
-    pages_nodes = []
-    curr_nodes = []
-    curr_size = 0
-    for sec in feed_sections:
-        sec_bytes = len(json.dumps(sec, ensure_ascii=False).encode('utf-8'))
-        if curr_size + sec_bytes > 42000 and curr_nodes:
-            pages_nodes.append(curr_nodes)
-            curr_nodes = []
-            curr_size = 0
-        curr_nodes.extend(sec)
-        curr_size += sec_bytes
-    if curr_nodes:
-        pages_nodes.append(curr_nodes)
-
-    # 逆向发布，卷卷相扣（下卷链接无缝嵌入上卷末尾，Instant View 翻页秒开）
-    total_parts = len(pages_nodes)
-    next_url = None
-    first_url = None
-    page_urls = []
-    for idx in range(total_parts - 1, -1, -1):
-        p_nodes = list(pages_nodes[idx])
-        part_num = idx + 1
-        if next_url:
-            p_nodes.append({"tag": "p", "children": [
-                {"tag": "b", "children": ["▍ "]},
-                {"tag": "a", "attrs": {"href": next_url}, "children": [f"点击继续阅读第 {part_num+1}/{total_parts} 卷"]}
-            ]})
-            
-        p_title = page_title
-        if total_parts > 1:
-            p_title += f" ({part_num}/{total_parts})"
-            
-        p_url = await publish_telegraph_page(p_title, p_nodes)
-        if not p_url:
-            print(f"[Telegraph] 第 {part_num} 卷发布异常，启动紧急保护")
-            p_url = await publish_telegraph_page(p_title, p_nodes[:len(p_nodes)//2])
-            
-        page_urls.insert(0, p_url)
-        next_url = p_url
-        if idx == 0:
-            first_url = p_url
-
-    telegraph_url = first_url
-
-    # 7. 组装极致纯净的 Telegram 极简卡片 (C1 + 即时预览大卡片触发)
     card_lines = [
         header_title,
         "",
@@ -1925,358 +2405,230 @@ async def send_digest_dispatch(context: ContextTypes.DEFAULT_TYPE, report_type: 
         "<b>倒数备忘：</b>",
         countdown_text,
         "",
-        goodnight_closing
+        goodnight_closing,
     ]
-
     final_card = "\n".join(card_lines)
     if is_preview:
         final_card = f"<i>[{rt.upper()} 预览]</i>\n\n" + final_card
 
     if telegraph_url:
-        final_card += f"<a href=\"{telegraph_url}\">&#x200b;</a>"
-        if total_parts > 1:
-            part_links = " · ".join([f'<a href="{u}">第 {i+1} 卷</a>' for i, u in enumerate(page_urls) if u])
+        # 零宽锚点 + LinkPreviewOptions 锁定 Telegram 原生即时预览按钮
+        final_card += f'<a href="{telegraph_url}">&#x200b;</a>'
+        if len(page_urls) > 1:
+            part_links = " · ".join(
+                f'<a href="{u}">第 {i + 1} 卷</a>' for i, u in enumerate(page_urls)
+            )
             final_card += f"\n\n▍ <b>长报分卷：</b>{part_links}"
 
         preview_opts = LinkPreviewOptions(
             url=telegraph_url,
             is_disabled=False,
             prefer_large_media=False,
-            show_above_text=False
+            show_above_text=False,
         )
-
         await context.bot.send_message(
             chat_id=ADMIN_USER_ID,
             text=final_card,
             parse_mode=ParseMode.HTML,
             link_preview_options=preview_opts,
-            reply_markup=MAIN_REPLY_KEYBOARD
         )
     else:
+        if valid_articles:
+            final_card += "\n\n<i>（注：Telegra.ph 服务暂时繁忙，稍后可发送 /digest 重新生成长报）</i>"
         await context.bot.send_message(
             chat_id=ADMIN_USER_ID,
             text=final_card,
             parse_mode=ParseMode.HTML,
             disable_web_page_preview=True,
-            reply_markup=MAIN_REPLY_KEYBOARD
         )
 
-# 定时调度入口
-async def job_evening_digest(context: ContextTypes.DEFAULT_TYPE):
+
+# ==================== 定时任务与预览指令 ====================
+async def job_poll_feeds(context: ContextTypes.DEFAULT_TYPE) -> None:
+    await poll_all_feeds(client=get_http_client(context), force_refresh=False)
+
+
+async def job_evening_digest(context: ContextTypes.DEFAULT_TYPE) -> None:
     await send_digest_dispatch(context, report_type="auto", is_preview=False)
+    prune_old_articles(ARTICLE_RETENTION_DAYS)
 
-# 手动预览指令
-async def cmd_digest(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await auth_check(update): return
-    await update.effective_message.reply_text("正在为主人生成今日晚报预览喵...", reply_markup=MAIN_REPLY_KEYBOARD)
-    await send_digest_dispatch(context, report_type="daily", is_preview=True)
 
-async def cmd_weekly(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await auth_check(update): return
-    await update.effective_message.reply_text("正在为主人生成周度特刊预览喵...", reply_markup=MAIN_REPLY_KEYBOARD)
-    await send_digest_dispatch(context, report_type="weekly", is_preview=True)
-
-async def cmd_monthly(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await auth_check(update): return
-    await update.effective_message.reply_text("正在为主人生成月度特刊预览喵...", reply_markup=MAIN_REPLY_KEYBOARD)
-    await send_digest_dispatch(context, report_type="monthly", is_preview=True)
-
-async def cmd_annual(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await auth_check(update): return
-    await update.effective_message.reply_text("正在为主人生成年度史册特刊预览喵...", reply_markup=MAIN_REPLY_KEYBOARD)
-    await send_digest_dispatch(context, report_type="annual", is_preview=True)
-
-# ----------------- 异步生命周期挂钩（注册原生菜单） -----------------
-
-# ----------------- 习惯与热力图指令处理器 -----------------
-
-MILESTONE_DAYS = [3, 7, 10, 21, 30, 60, 100, 200, 365, 1000]
-
-def get_habit_feedback_dialogue(persona: dict, streak_days: int, is_broken_reset: bool = False, is_all_completed: bool = False) -> str:
-    """
-    根据打卡状态与人设返回伴侣专属语音台词：
-    1. 命中 10 阶里程碑 -> P5R 羁绊加深台词 (achievement_XXd)
-    2. 断签重起 -> 温柔安抚与启程 (streak_break_comfort)
-    3. 全清/日常打卡 -> 日常连胜鼓励 (daily_checkin_praise)
-    """
-    if streak_days in MILESTONE_DAYS:
-        key = f"achievement_{streak_days}d"
-        if key in persona and persona[key]:
-            return (
-                f"▍你感到与当前伴侣的羁绊加深了……\n"
-                f"▍协助者契约提升：RANK（连续自律坚持 {streak_days} 天）\n\n"
-                f"「{persona[key]}」"
-            )
-        else:
-            return (
-                f"▍你感到与当前伴侣的羁绊加深了……\n"
-                f"▍协助者契约提升：RANK（连续自律坚持 {streak_days} 天）\n\n"
-                f"「整整坚持了 {streak_days} 天呢，主人真是一点都没让我失望。往后的日子，也请继续让我看着你往前走吧。」"
-            )
-            
-    if is_broken_reset:
-        comfort = persona.get("streak_break_comfort")
-        if comfort:
-            return f"「{comfort}」"
-        else:
-            return "「偶尔停下脚步歇一歇也无妨，主人。深呼吸，今天我们重新迈出第一步，我一直在这里陪着你。」"
-            
-    if is_all_completed:
-        praise = persona.get("daily_checkin_praise")
-        if praise:
-            try:
-                line = praise.format(streak_days=streak_days)
-            except Exception:
-                line = praise
-            return f"「{line}」"
-        else:
-            return f"「今天所有的自律项都全清了呢。连续打卡第 {streak_days} 天，主人今天也格外耀眼，今晚好好休息吧。」"
-            
-    return ""
-
-async def cmd_checkin(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await auth_check(update): return
-    status = get_today_habit_status()
-    text = format_habit_card(status)
-    markup = build_habit_markup(status)
-    await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
-
-async def cmd_addhabit(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await auth_check(update): return
-    if not context.args:
-        await update.effective_message.reply_text(
-            "格式错误，请使用：<code>/addhabit &lt;习惯名称&gt;</code>\n"
-            "<i>示例：<code>/addhabit 计算机备考刷题</code></i>",
-            parse_mode=ParseMode.HTML
-        )
+async def _run_digest_preview(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, report_type: str, label: str
+) -> None:
+    if not await auth_check(update):
         return
-    name = " ".join(context.args).strip()
-    with get_db() as conn:
-        try:
-            conn.execute("INSERT INTO habits (name, is_active) VALUES (?, 1) ON CONFLICT(name) DO UPDATE SET is_active = 1", (name,))
-            conn.commit()
-            new_id = conn.execute("SELECT id FROM habits WHERE name = ?", (name,)).fetchone()["id"]
-        except Exception as e:
-            await update.effective_message.reply_text(f"添加失败：{html.escape(str(e))}")
-            return
-            
-    status = get_today_habit_status()
-    text = format_habit_card(status)
-    markup = build_habit_markup(status)
-    await update.effective_message.reply_text(
-        f"已成功为主人添加新习惯：<b>[{new_id}] {html.escape(name)}</b>！\n已自动装载至打卡面板：",
-        parse_mode=ParseMode.HTML,
-        reply_markup=markup
-    )
-
-async def cmd_delhabit(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await auth_check(update): return
-    if not context.args:
-        await update.effective_message.reply_text("请提供要移除的习惯编号：<code>/delhabit &lt;编号&gt;</code>", parse_mode=ParseMode.HTML)
-        return
+    status_msg = await update.effective_message.reply_text(f"正在为主人整理{label}预览...")
     try:
-        h_id = int(context.args[0].strip())
-    except ValueError:
-        await update.effective_message.reply_text("习惯编号必须为数字。")
-        return
-    with get_db() as conn:
-        res = conn.execute("UPDATE habits SET is_active = 0 WHERE id = ?", (h_id,))
-        conn.commit()
-        if res.rowcount > 0:
-            await update.effective_message.reply_text(f"已成功将编号为 <code>{h_id}</code> 的习惯移出打卡面板。", parse_mode=ParseMode.HTML)
-        else:
-            await update.effective_message.reply_text("未找到该编号的习惯，请发送 <code>/habits</code> 核对编号。", parse_mode=ParseMode.HTML)
-
-async def cmd_habits(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await auth_check(update): return
-    habits = get_active_habits()
-    if not habits:
-        await update.effective_message.reply_text(
-            "当前暂未设定任何习惯，发送 <code>/addhabit &lt;名称&gt;</code> 即可添加。",
-            parse_mode=ParseMode.HTML
-        )
-        return
-    lines = ["<b>当前自律习惯清单：</b>\n"]
-    for h in habits:
-        lines.append(f"• <b>[{h['id']}]</b> {html.escape(h['name'])}")
-    lines.append("\n<i>发送 <code>打卡</code> 或 <code>/checkin</code> 即可调出打卡面板。</i>")
-    await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
-
-def generate_habit_heatmap_file(save_path: str = None) -> tuple[str, str]:
-    if not save_path:
-        save_path = os.path.join(BASE_DIR, "habit_heatmap.png")
-    with get_db() as conn:
-        rows = conn.execute("SELECT check_date, ratio FROM daily_habit_snapshots").fetchall()
-        history_data = {r["check_date"]: r["ratio"] for r in rows}
-        streak = calculate_habit_streak(conn)
-        
-    theme_name = random.choice(list(PALETTES.keys()))
-    render_heatmap_image(history_data, streak_days=streak, palette_name=theme_name, save_path=save_path)
-    return save_path, theme_name
-
-async def cmd_heatmap(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await auth_check(update): return
-    img_path, theme_name = generate_habit_heatmap_file()
-    streak = calculate_habit_streak()
-    
-    caption = (
-        f"<b>习惯追踪热力图</b>\n"
-        f"• 今日主题色：<code>{theme_name}</code>（完全随机）\n"
-        f"• 当前自律连胜：<b>{streak}</b> 天\n"
-        f"<i>历史达成率绝对固化，深浅反映当日自律饱满度。</i>"
-    )
-    with open(img_path, "rb") as f:
-        await update.effective_message.reply_photo(
-            photo=f,
-            caption=caption,
-            parse_mode=ParseMode.HTML
-        )
-
-async def cmd_gh(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await auth_check(update): return
-    theme_name = random.choice(list(PALETTES.keys()))
-    hex_color = PALETTES[theme_name]["hex"]
-    gh_url = f"https://ghchart.rshah.org/{hex_color}/F10w-0x00"
-    
-    caption = (
-        f"<b>GitHub 极客热力图（F10w-0x00）</b>\n"
-        f"• 今日主题色：<code>{theme_name}</code>（#{hex_color}）\n"
-        f"<i>极客生产力与开源坚持见证。</i>"
-    )
-    await update.effective_message.reply_text(
-        f"{caption}\n\n<a href=\"{gh_url}\">查看高清矢量图表</a>",
-        parse_mode=ParseMode.HTML
-    )
-
-async def cb_habit(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    data = query.data
-    
-    if data.startswith("habit:toggle:"):
-        h_id = int(data.split(":")[2])
-        is_checked, status = toggle_habit_log(h_id)
-        markup = build_habit_markup(status)
-        text = format_habit_card(status)
-        
-        # 伴侣情感联动
-        persona = get_today_persona()
-        all_done = (status["total"] > 0 and status["completed"] == status["total"])
-        streak = status["streak"]
-        dialogue = get_habit_feedback_dialogue(persona, streak, is_all_completed=all_done)
-        if dialogue:
-            text += "\n\n" + dialogue
-            
+        await send_digest_dispatch(context, report_type=report_type, is_preview=True)
+    finally:
         try:
-            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+            await status_msg.delete()
         except Exception:
             pass
-    elif data == "habit:add_guide":
-        await query.message.reply_text(
-            "<b>添加新习惯</b>\n\n"
-            "发送指令：<code>/addhabit &lt;习惯名称&gt;</code>\n"
-            "<i>示例：<code>/addhabit 晨起作息</code></i>\n"
-            "<i>示例：<code>/addhabit 计算机备考刷题</code></i>\n\n"
-            "<i>添加后将自动出现在打卡面板中。</i>",
-            parse_mode=ParseMode.HTML
-        )
-    elif data == "habit:heatmap":
-        await cmd_heatmap(update, context)
 
-async def post_init(application: Application):
+
+async def cmd_digest(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _run_digest_preview(update, context, "daily", "今日晚报")
+
+
+async def cmd_weekly(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _run_digest_preview(update, context, "weekly", "周度特刊")
+
+
+async def cmd_monthly(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _run_digest_preview(update, context, "monthly", "月度特刊")
+
+
+async def cmd_annual(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _run_digest_preview(update, context, "annual", "年度史册特刊")
+
+
+# ==================== 全局错误处理与生命周期挂钩 ====================
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    err = context.error
+    if isinstance(err, RetryAfter):
+        logger.warning("触发 Telegram 限流，等待 %s 秒后重试", err.retry_after)
+        return
+    if isinstance(err, (NetworkError, TimedOut)):
+        logger.warning("Telegram 网络瞬断（将自动重连）：%s", err)
+        return
+    if isinstance(err, BadRequest):
+        logger.error("Telegram 请求被拒：%s", err)
+    else:
+        logger.exception("未捕获的运行时异常", exc_info=err)
+
+    if isinstance(update, Update) and update.effective_message and update.effective_user:
+        if update.effective_user.id == ADMIN_USER_ID:
+            try:
+                await update.effective_message.reply_text(
+                    "刚才处理请求时遇到一点意外波动，已记入日志，请主人稍后重试。"
+                )
+            except Exception:
+                pass
+
+
+async def post_init(application: Application) -> None:
+    application.bot_data["http_client"] = create_http_client()
+    application.bot_data["started_at"] = time.monotonic()
+
     commands = [
         BotCommand("menu", "控制中心面板"),
         BotCommand("digest", "今日晚报预览"),
         BotCommand("weekly", "周度特刊预览"),
         BotCommand("monthly", "月度特刊预览"),
-        BotCommand("annual", "年度史册特刊预览"),
-        BotCommand("checkin", "习惯打卡看板"),
-        BotCommand("heatmap", "习惯追踪热力图"),
-        BotCommand("habits", "自律习惯清单"),
-        BotCommand("addhabit", "添加新习惯: /addhabit 名称"),
-        BotCommand("gh", "GitHub 极客热力图"),
+        BotCommand("annual", "年度史册预览"),
+        BotCommand("poll", "立即抓取全部订阅"),
+        BotCommand("status", "系统运行与源健康状态"),
         BotCommand("targets", "日程与历程双分区看板"),
-        BotCommand("target", "添加目标: /target 日期 事项 | 备注"),
+        BotCommand("target", "添加日程: /target 日期 事项 | 备注"),
         BotCommand("list", "已订阅博客列表"),
         BotCommand("blocklist", "关键词屏蔽列表"),
         BotCommand("export", "导出 OPML 订阅文件"),
-        BotCommand("export_skill", "导出 1:1 复刻 Skill 压缩包"),
+        BotCommand("export_skill", "导出 1:1 复刻 Skill 包"),
         BotCommand("help", "完整指令指南"),
     ]
     try:
         await application.bot.set_my_commands(commands, scope=BotCommandScopeDefault())
-        await application.bot.set_my_commands(commands, scope=BotCommandScopeChat(chat_id=ADMIN_USER_ID))
-        await application.bot.set_chat_menu_button(chat_id=ADMIN_USER_ID, menu_button=MenuButtonCommands())
-        print("Telegram 原生左下角 Menu 菜单已强制刷新并生效！")
-    except Exception as e:
-        print(f"注册原生菜单失败: {e}")
-        
-    try:
-        await application.bot.send_message(
-            chat_id=ADMIN_USER_ID,
-            text="NewsFlash 守护系统已就绪，底部已常驻「打卡」快捷键。",
-            reply_markup=MAIN_REPLY_KEYBOARD
+        await application.bot.set_my_commands(
+            commands, scope=BotCommandScopeChat(chat_id=ADMIN_USER_ID)
         )
-        print("Telegram 底部常驻打卡按键激活消息已送达！")
-    except Exception as e:
-        print(f"发送常驻打卡按键失败: {e}")
+        await application.bot.set_chat_menu_button(
+            chat_id=ADMIN_USER_ID, menu_button=MenuButtonCommands()
+        )
+        logger.info("Telegram 原生左下角菜单已刷新（共 %d 项指令）", len(commands))
+    except Exception as exc:
+        logger.warning("注册原生菜单失败: %s", exc)
 
-# ----------------- 主程序启动 -----------------
-def main():
+    # 升级迁移：一次性清理客户端残留的旧版底部常驻「打卡」键盘
+    if get_setting("habit_kb_cleared") != "1":
+        try:
+            await application.bot.send_message(
+                chat_id=ADMIN_USER_ID,
+                text="系统已升级完成：习惯追踪模块与底部常驻按键已移除，界面恢复极简纯净。",
+                reply_markup=ReplyKeyboardRemove(),
+            )
+            set_setting("habit_kb_cleared", "1")
+            logger.info("已完成旧版底部打卡键盘的一次性清理")
+        except Exception as exc:
+            logger.warning("清理旧版底部键盘通知失败: %s", exc)
+
+
+async def post_shutdown(application: Application) -> None:
+    http_client: httpx.AsyncClient | None = application.bot_data.pop("http_client", None)
+    if http_client is not None:
+        await http_client.aclose()
+        logger.info("共享 HTTP 客户端已优雅关闭")
+
+
+# ==================== 主程序启动 ====================
+def main() -> None:
+    setup_logging()
+    validate_config()
     init_db()
-    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
-    
-    # 基础与各周期预览指令
+
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .post_init(post_init)
+        .post_shutdown(post_shutdown)
+        .build()
+    )
+
+    app.add_error_handler(error_handler)
+
+    # 基础、运维与周期预览指令
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("menu", cmd_menu))
     app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("poll", cmd_poll))
     app.add_handler(CommandHandler("add", cmd_add))
     app.add_handler(CommandHandler("list", cmd_list))
     app.add_handler(CommandHandler("del", cmd_del))
     app.add_handler(CommandHandler("export", cmd_export))
     app.add_handler(CommandHandler("export_skill", cmd_export_skill))
-    
+
     app.add_handler(CommandHandler("digest", cmd_digest))
     app.add_handler(CommandHandler("daily", cmd_digest))
     app.add_handler(CommandHandler("weekly", cmd_weekly))
     app.add_handler(CommandHandler("monthly", cmd_monthly))
     app.add_handler(CommandHandler("annual", cmd_annual))
-    
-    # 习惯与热力图指令
-    app.add_handler(MessageHandler(filters.Regex("^打卡$"), cmd_checkin))
-    app.add_handler(CommandHandler("checkin", cmd_checkin))
-    app.add_handler(CommandHandler("habit", cmd_checkin))
-    app.add_handler(CommandHandler("addhabit", cmd_addhabit))
-    app.add_handler(CommandHandler("delhabit", cmd_delhabit))
-    app.add_handler(CommandHandler("habits", cmd_habits))
-    app.add_handler(CommandHandler("heatmap", cmd_heatmap))
-    app.add_handler(CommandHandler("gh", cmd_gh))
-    app.add_handler(CallbackQueryHandler(cb_habit, pattern="^habit:"))
 
     # 倒数日与历程指令
     app.add_handler(CommandHandler("target", cmd_target))
     app.add_handler(CommandHandler("targets", cmd_targets))
     app.add_handler(CommandHandler("deltarget", cmd_deltarget))
-    
+
     # 关键词屏蔽指令
     app.add_handler(CommandHandler("block", cmd_block))
     app.add_handler(CommandHandler("blocklist", cmd_blocklist))
     app.add_handler(CommandHandler("filters", cmd_blocklist))
     app.add_handler(CommandHandler("unblock", cmd_unblock))
-    
-    # 按钮回调
+
+    # 按钮回调与 OPML 文档导入
     app.add_handler(CallbackQueryHandler(handle_callback_query))
-    
-    # OPML 文件接收
     app.add_handler(MessageHandler(filters.Document.ALL & ~filters.COMMAND, handle_opml_document))
-    
+
     job_queue = app.job_queue
-    job_queue.run_repeating(job_poll_feeds, interval=timedelta(minutes=POLL_INTERVAL_MINUTES), first=10)
-    digest_time = dt_module.time(hour=EVENING_DIGEST_HOUR, minute=EVENING_DIGEST_MINUTE, tzinfo=TIMEZONE)
-    job_queue.run_daily(job_evening_digest, time=digest_time)
-    
-    print("NewsFlash RSS Telegram Bot (A1+C1+周期体系上线) 已启动，正在长轮询中...")
+    job_queue.run_repeating(
+        job_poll_feeds,
+        interval=timedelta(minutes=POLL_INTERVAL_MINUTES),
+        first=15,
+        job_kwargs={"misfire_grace_time": 120, "coalesce": True, "max_instances": 1},
+    )
+    digest_time = dt_module.time(
+        hour=EVENING_DIGEST_HOUR, minute=EVENING_DIGEST_MINUTE, tzinfo=TIMEZONE
+    )
+    job_queue.run_daily(
+        job_evening_digest,
+        time=digest_time,
+        job_kwargs={"misfire_grace_time": 300, "coalesce": True, "max_instances": 1},
+    )
+
+    logger.info("NewsFlash Telegram Bot 已启动，正在长轮询中...")
     app.run_polling(drop_pending_updates=True)
+
 
 if __name__ == "__main__":
     main()
