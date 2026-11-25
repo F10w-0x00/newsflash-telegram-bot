@@ -108,7 +108,7 @@ DEFAULT_USER_AGENT = (
 )
 
 MAX_TELEGRAPH_PAGE_BYTES = 36000
-TELEGRAPH_FEED_CHUNK_SIZE = 60
+TELEGRAPH_OVERHEAD_RESERVE = 1800
 POLL_CONCURRENCY = 5
 
 logger = logging.getLogger("newsflash")
@@ -1869,66 +1869,68 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
 
 # ==================== Telegra.ph 分卷排版与可靠发布 ====================
-def _build_article_list(articles: list[dict]) -> dict:
-    """使用标准 ul/li 列表渲染文章目录，避免 Telegraph 预览摘要吞掉 <br> 导致标题粘连"""
+def format_article_timestamp(published_at: str) -> str:
+    """将数据库时间戳格式化为等宽紧凑时间点，例如 [2026.11.25 13:19]"""
+    raw = (published_at or "").strip()
+    if len(raw) >= 16:
+        try:
+            dt = datetime.strptime(raw[:19], "%Y-%m-%d %H:%M:%S")
+            return dt.strftime("[%Y.%m.%d %H:%M]")
+        except ValueError:
+            pass
+        try:
+            dt = datetime.strptime(raw[:16], "%Y-%m-%d %H:%M")
+            return dt.strftime("[%Y.%m.%d %H:%M]")
+        except ValueError:
+            pass
+    return "[时间未知]"
+
+
+def _build_article_li(art: dict) -> dict:
+    title = (art["art_title"] or "无标题").strip()
+    ts_badge = format_article_timestamp(art.get("published_at", ""))
     return {
-        "tag": "ul",
+        "tag": "li",
         "children": [
-            {
-                "tag": "li",
-                "children": [
-                    {
-                        "tag": "a",
-                        "attrs": {"href": art["link"]},
-                        "children": [(art["art_title"] or "无标题").strip()],
-                    }
-                ],
-            }
-            for art in articles
+            {"tag": "code", "children": [ts_badge]},
+            "  ",
+            {"tag": "a", "attrs": {"href": art["link"]}, "children": [title]},
         ],
     }
 
 
-def _section_json_bytes(nodes: list[dict]) -> int:
-    return len(json.dumps(nodes, ensure_ascii=False).encode("utf-8"))
+def _json_bytes(obj) -> int:
+    return len(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
 
 
-def _build_feed_sections_bounded(
-    heading_builder,
-    items: list[dict],
-    max_section_bytes: int = MAX_TELEGRAPH_PAGE_BYTES - 1024,
-) -> list[list[dict]]:
-    """确保任何单源分区块严格低于单页容量上限，永不触发截断丢文"""
-    sections: list[list[dict]] = []
+def _format_section_heading(name: str, start_idx: int, chunk_len: int, total: int) -> str:
+    if chunk_len == total:
+        return f"{name} · {total} 篇"
+    end_idx = start_idx + chunk_len
+    if start_idx == 0:
+        return f"{name} · 共 {total} 篇（第 1-{end_idx} 篇）"
+    return f"{name} · 续（第 {start_idx + 1}-{end_idx} 篇 / 共 {total} 篇）"
 
-    def _emit_slice(start_idx: int, sub_items: list[dict]) -> None:
-        heading = heading_builder(start_idx, len(sub_items), len(items))
-        sec = [
-            {"tag": "h3", "children": [heading]},
-            _build_article_list(sub_items),
-            {"tag": "hr"},
-        ]
-        if _section_json_bytes(sec) <= max_section_bytes or len(sub_items) <= 1:
-            sections.append(sec)
-            return
-        mid = len(sub_items) // 2
-        _emit_slice(start_idx, sub_items[:mid])
-        _emit_slice(start_idx + mid, sub_items[mid:])
 
-    for i in range(0, len(items), TELEGRAPH_FEED_CHUNK_SIZE):
-        _emit_slice(i, items[i : i + TELEGRAPH_FEED_CHUNK_SIZE])
-    return sections
+def _format_toc_entry(name: str, start_idx: int, chunk_len: int, total: int) -> str:
+    short_name = name if len(name) <= 18 else (name[:17] + "…")
+    if chunk_len == total:
+        return f"{short_name}({total})"
+    return f"{short_name}({start_idx + 1}-{start_idx + chunk_len})"
 
 
 def build_telegraph_pages(
     valid_articles: list[dict],
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
     max_page_bytes: int = MAX_TELEGRAPH_PAGE_BYTES,
 ) -> list[list[dict]]:
     """
-    组装纯净全量 Telegra.ph 分卷节点列表：
-    - 主人博客单独置顶一次（不与常规列表重复）
-    - 100% 全量收录，按安全容量自动分卷，永不静默截断
-    - 每卷末尾清理多余分隔线
+    组装杂志级 Telegra.ph 分卷节点列表：
+    - 逐条动态装箱分页，避免同页内任意截断单源，确保 100% 全量收录且严格控容
+    - 每卷顶部生成 <aside> 编辑导语（含采集窗口与本卷目录），同步美化 Telegram 预览卡片
+    - 每篇文章前置等宽精确时间戳 <code>[YYYY.MM.DD HH:MM]</code>，去除粗糙符号与内部 ID
+    - 主人博客独立置顶且严格去重
     """
     master_articles: list[dict] = []
     grouped: dict[int, dict] = {}
@@ -1939,54 +1941,114 @@ def build_telegraph_pages(
             master_articles.append(art)
             continue
         if f_id not in grouped:
-            grouped[f_id] = {"title": art["feed_title"], "items": []}
+            grouped[f_id] = {"name": art["feed_title"], "items": []}
         grouped[f_id]["items"].append(art)
 
-    feed_sections: list[list[dict]] = []
-
+    source_groups: list[dict] = []
     if master_articles:
-        def _master_heading(start_i: int, chunk_len: int, total: int) -> str:
-            if chunk_len < total:
-                return f"▍ 主人专栏 · 今日动态 (共 {total} 篇 · 第 {start_i + 1}-{start_i + chunk_len} 篇)"
-            return f"▍ 主人专栏 · 今日动态 (共 {total} 篇)"
+        source_groups.append({"name": "主人专栏", "items": master_articles})
+    for _, data in sorted(grouped.items(), key=lambda kv: kv[0]):
+        source_groups.append(data)
 
-        feed_sections.extend(
-            _build_feed_sections_bounded(_master_heading, master_articles, max_page_bytes - 1024)
-        )
+    total_articles = len(valid_articles)
+    total_sources = len(source_groups)
+    body_budget = max(4096, max_page_bytes - TELEGRAPH_OVERHEAD_RESERVE)
 
-    for f_id, data in sorted(grouped.items(), key=lambda kv: kv[0]):
-        feed_title = data["title"]
-
-        def _feed_heading(start_i: int, chunk_len: int, total: int, _fid=f_id, _ft=feed_title) -> str:
-            if chunk_len < total:
-                return f"▍ [{_fid}] {_ft} (共 {total} 篇 · 第 {start_i + 1}-{start_i + chunk_len} 篇)"
-            return f"▍ [{_fid}] {_ft} (共 {total} 篇)"
-
-        feed_sections.extend(
-            _build_feed_sections_bounded(_feed_heading, data["items"], max_page_bytes - 1024)
-        )
-
-    pages: list[list[dict]] = []
+    # 每卷结构：{"nodes": [...], "toc": [...], "size": int}
+    raw_volumes: list[dict] = []
     curr_nodes: list[dict] = []
+    curr_toc: list[str] = []
     curr_size = 0
 
-    for sec in feed_sections:
-        sec_bytes = _section_json_bytes(sec)
-        if curr_nodes and curr_size + sec_bytes > max_page_bytes:
-            if curr_nodes and curr_nodes[-1].get("tag") == "hr":
-                curr_nodes.pop()
-            pages.append(curr_nodes)
-            curr_nodes = []
-            curr_size = 0
-        curr_nodes.extend(sec)
-        curr_size += sec_bytes
-
-    if curr_nodes:
+    def _flush_volume() -> None:
+        nonlocal curr_nodes, curr_toc, curr_size
+        if not curr_nodes:
+            return
         if curr_nodes[-1].get("tag") == "hr":
             curr_nodes.pop()
-        pages.append(curr_nodes)
+        raw_volumes.append({"nodes": curr_nodes, "toc": curr_toc})
+        curr_nodes = []
+        curr_toc = []
+        curr_size = 0
 
-    return pages
+    for group in source_groups:
+        name = group["name"]
+        items = group["items"]
+        total = len(items)
+        offset = 0
+
+        while offset < total:
+            # 预留标题 + ul外壳 + hr 包装字节
+            shell_overhead = _json_bytes(
+                [
+                    {"tag": "h3", "children": [_format_section_heading(name, offset, total - offset, total)]},
+                    {"tag": "ul", "children": []},
+                    {"tag": "hr"},
+                ]
+            )
+            li_nodes: list[dict] = []
+            li_bytes = 0
+            idx = offset
+
+            while idx < total:
+                li = _build_article_li(items[idx])
+                item_bytes = _json_bytes(li) + 2
+                if curr_size + shell_overhead + li_bytes + item_bytes > body_budget:
+                    if not li_nodes and curr_nodes:
+                        # 当前卷已满，先落盘本卷再在新卷放入当前源
+                        break
+                    if not li_nodes:
+                        # 极端超长单条：强制单独放入防止死循环
+                        li_nodes.append(li)
+                        li_bytes += item_bytes
+                        idx += 1
+                    break
+                li_nodes.append(li)
+                li_bytes += item_bytes
+                idx += 1
+
+            if not li_nodes:
+                _flush_volume()
+                continue
+
+            chunk_len = len(li_nodes)
+            heading = _format_section_heading(name, offset, chunk_len, total)
+            sec = [
+                {"tag": "h3", "children": [heading]},
+                {"tag": "ul", "children": li_nodes},
+                {"tag": "hr"},
+            ]
+            curr_nodes.extend(sec)
+            curr_toc.append(_format_toc_entry(name, offset, chunk_len, total))
+            curr_size += _json_bytes(sec)
+            offset = idx
+
+            if offset < total:
+                _flush_volume()
+
+    _flush_volume()
+
+    now_end = window_end or datetime.now(TIMEZONE)
+    now_start = window_start or (now_end - timedelta(days=1))
+    window_label = f"{now_start.strftime('%Y.%m.%d %H:%M')} — {now_end.strftime('%Y.%m.%d %H:%M')}"
+
+    total_parts = len(raw_volumes)
+    final_pages: list[list[dict]] = []
+    for idx, vol in enumerate(raw_volumes):
+        part_prefix = f"第 {idx + 1}/{total_parts} 卷 · " if total_parts > 1 else ""
+        toc_label = "本卷目录：" if total_parts > 1 else "收录目录："
+        toc_str = " · ".join(vol["toc"])
+        standfirst_node = {
+            "tag": "aside",
+            "children": [
+                f"{part_prefix}采集窗口 {window_label} · 共 {total_articles} 篇（{total_sources} 源）",
+                {"tag": "br"},
+                f"{toc_label}{toc_str}",
+            ],
+        }
+        final_pages.append([standfirst_node, {"tag": "hr"}, *vol["nodes"]])
+
+    return final_pages
 
 
 async def _create_telegraph_account(client: httpx.AsyncClient) -> str | None:
@@ -2304,7 +2366,7 @@ async def send_digest_dispatch(
         header_date_label = f"{now.year}年度"
         period_name = "年报"
     else:
-        title_date = now.strftime("%Y年%m月%d日")
+        title_date = now.strftime("%Y.%m.%d")
         header_date_label = now.strftime("%Y-%m-%d")
         period_name = "晚报"
 
@@ -2365,7 +2427,9 @@ async def send_digest_dispatch(
         if url:
             page_urls.append(url)
     else:
-        pages_nodes = build_telegraph_pages(valid_articles)
+        pages_nodes = build_telegraph_pages(
+            valid_articles, window_start=since_24h, window_end=now
+        )
         total_parts = len(pages_nodes)
         next_url: str | None = None
 
@@ -2378,11 +2442,11 @@ async def send_digest_dispatch(
                     {
                         "tag": "p",
                         "children": [
-                            {"tag": "b", "children": ["▍ "]},
+                            {"tag": "b", "children": ["继续阅读 · "]},
                             {
                                 "tag": "a",
                                 "attrs": {"href": next_url},
-                                "children": [f"点击继续阅读第 {part_num + 1}/{total_parts} 卷"],
+                                "children": [f"前往第 {part_num + 1}/{total_parts} 卷"],
                             },
                         ],
                     }
