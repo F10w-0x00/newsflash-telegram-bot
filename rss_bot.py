@@ -1884,69 +1884,109 @@ def render_web_digest_html(
     page_title: str,
     valid_articles: list[dict],
 ) -> str:
-    """生成单文件、零外部字体依赖、自适应 Telegram 主题色的极简杂志阅读页（严格零 Emoji）"""
+    """生成严格遵循 Material 3 Expressive (M3E) 规范的单页 WebApp 阅读器（严格零 Emoji）"""
     source_groups = _group_articles_for_digest(valid_articles)
     total_articles = len(valid_articles)
     total_sources = len(source_groups)
 
+    check_svg = (
+        '<svg class="pill-ico" viewBox="0 0 18 18" aria-hidden="true">'
+        '<path d="M6.9 13.4 2.8 9.3l1.1-1.1 3 3 7.2-7.2 1.1 1.1z" fill="currentColor"/>'
+        "</svg>"
+    )
+    search_svg = (
+        '<svg class="search-ico" viewBox="0 0 24 24" aria-hidden="true">'
+        '<path d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z" fill="currentColor"/>'
+        "</svg>"
+    )
+    clear_svg = (
+        '<svg viewBox="0 0 20 20" aria-hidden="true">'
+        '<path d="M15.3 5.7 14.3 4.7 10 9 5.7 4.7 4.7 5.7 9 10l-4.3 4.3 1 1L10 11l4.3 4.3 1-1L11 10z" fill="currentColor"/>'
+        "</svg>"
+    )
+    up_svg = (
+        '<svg class="fab-ico" viewBox="0 0 24 24" aria-hidden="true">'
+        '<path d="M12 5.4 5.6 11.8l1.4 1.4 4-4V19h2V9.2l4 4 1.4-1.4z" fill="currentColor"/>'
+        "</svg>"
+    )
+
     filter_pills = [
-        f'<button type="button" class="pill active" data-src="all">全部 <span class="cnt">{total_articles}</span></button>'
+        f'<button type="button" class="pill active" data-src="all" aria-pressed="true">'
+        f'{check_svg}<span class="pill-lbl">全部</span><span class="cnt">{total_articles}</span></button>'
     ]
     section_blocks: list[str] = []
 
     for idx, group in enumerate(source_groups):
         src_key = f"s{idx}"
         name = group["name"]
+        is_master = name == "主人专栏"
         short_name = name if len(name) <= 18 else (name[:17] + "…")
         items = group["items"]
 
         filter_pills.append(
-            f'<button type="button" class="pill" data-src="{src_key}">'
-            f'{html.escape(short_name)} <span class="cnt">{len(items)}</span></button>'
+            f'<button type="button" class="pill{" pill-master" if is_master else ""}" data-src="{src_key}" aria-pressed="false">'
+            f'{check_svg}<span class="pill-lbl">{html.escape(short_name)}</span><span class="cnt">{len(items)}</span></button>'
         )
 
         li_html_parts: list[str] = []
-        for art in items:
+        last_i = len(items) - 1
+        for i_art, art in enumerate(items):
             ts = format_article_timestamp(art.get("published_at", ""))
             title = (art["art_title"] or "无标题").strip()
             safe_title = html.escape(title)
             safe_link = html.escape(art["link"], quote=True)
             search_haystack = html.escape(f"{name} {title}".lower(), quote=True)
+            seg_cls = "art-item"
+            if i_art == 0:
+                seg_cls += " seg-first"
+            if i_art == last_i:
+                seg_cls += " seg-last"
             li_html_parts.append(
-                f'<li class="art-item" data-q="{search_haystack}">'
+                f'<li class="{seg_cls}" data-q="{search_haystack}">'
+                f'<a class="art-row" href="{safe_link}" target="_blank" rel="noopener noreferrer">'
                 f'<span class="ts">{html.escape(ts)}</span>'
-                f'<a class="art-link" href="{safe_link}" target="_blank" rel="noopener noreferrer">{safe_title}</a>'
-                f"</li>"
+                f'<span class="art-title">{safe_title}</span>'
+                f'<span class="read-tag" aria-hidden="true">已读</span>'
+                f"</a></li>"
             )
 
+        sec_cls = "feed-sec feed-master" if is_master else "feed-sec"
         section_blocks.append(
-            f'<section class="feed-sec" data-src="{src_key}">'
+            f'<section class="{sec_cls}" data-src="{src_key}">'
             f'<div class="sec-head"><h2>{html.escape(name)}</h2><span class="sec-cnt">{len(items)} 篇</span></div>'
             f'<ul class="art-list">{"".join(li_html_parts)}</ul>'
             f"</section>"
         )
 
     if not section_blocks:
-        body_main = '<div class="empty-box">过去 24 小时各订阅源均很安静，暂无新的公开动态。</div>'
+        body_main = '<div class="empty-box" role="status">过去 24 小时各订阅源均很安静，暂无新的公开动态。</div>'
         controls_html = ""
+        hero_stats = '<span class="stat-chip">暂无新增动态</span>'
     else:
         controls_html = (
             '<div class="controls">'
-            '<div class="search-wrap">'
-            '<input id="q" type="search" placeholder="筛选标题或来源..." autocomplete="off">'
-            '<span id="match-stat" class="match-stat"></span>'
+            '<div class="search-bar">'
+            f"{search_svg}"
+            '<input id="q" type="search" aria-label="筛选标题或来源" placeholder="筛选标题或来源..." autocomplete="off">'
+            '<span id="match-stat" class="match-stat" aria-live="polite"></span>'
+            f'<button id="q-clear" type="button" class="clear-btn" aria-label="清除搜索" hidden>{clear_svg}</button>'
             "</div>"
-            f'<div class="pills" id="pills">{"".join(filter_pills)}</div>'
+            f'<nav class="pills" id="pills" aria-label="按订阅源筛选">{"".join(filter_pills)}</nav>'
             "</div>"
         )
         body_main = (
             f'<main id="list">{"".join(section_blocks)}'
-            '<div id="no-match" class="empty-box" hidden>没有匹配当前筛选条件的文章。</div>'
+            '<div id="no-match" class="empty-box" role="status" hidden>没有匹配当前筛选条件的文章。</div>'
             "</main>"
+        )
+        hero_stats = (
+            f'<span class="stat-chip stat-primary">{total_articles} 篇文章</span>'
+            f'<span class="stat-chip">{total_sources} 个来源</span>'
+            f'<span class="stat-chip stat-read" id="read-stat">已读 0</span>'
         )
 
     safe_page_title = html.escape(page_title)
-    subtitle_text = f"共 {total_articles} 篇 · {total_sources} 个来源" if total_articles else "暂无新增动态"
+    display_title = page_title.replace("NewsFlash ", "", 1) if page_title.startswith("NewsFlash ") else page_title
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -1958,238 +1998,517 @@ def render_web_digest_html(
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
 :root {{
-  --bg: var(--tg-theme-bg-color, #ffffff);
-  --bg-sec: var(--tg-theme-secondary-bg-color, #f4f5f7);
-  --text: var(--tg-theme-text-color, #181a1f);
-  --hint: var(--tg-theme-hint-color, #6b7280);
-  --link: var(--tg-theme-link-color, #2563eb);
-  --accent: var(--tg-theme-button-color, #2563eb);
-  --accent-text: var(--tg-theme-button-text-color, #ffffff);
-  --border: rgba(128, 128, 128, 0.2);
-  --code-bg: rgba(128, 128, 128, 0.12);
+  /* Material 3 Expressive Tonal Tokens (Light baseline + Telegram Dynamic Color) */
+  --seed-bg: var(--tg-theme-bg-color, #f6f8fc);
+  --seed-accent: var(--tg-theme-button-color, #1b5ec7);
+  --md-surface: var(--seed-bg);
+  --md-surface-low: color-mix(in srgb, var(--seed-bg) 94%, var(--seed-accent) 6%);
+  --md-surface-container: color-mix(in srgb, var(--seed-bg) 90%, var(--seed-accent) 10%);
+  --md-surface-high: color-mix(in srgb, var(--seed-bg) 84%, var(--seed-accent) 16%);
+  --md-surface-highest: color-mix(in srgb, var(--seed-bg) 78%, var(--seed-accent) 22%);
+  --md-on-surface: var(--tg-theme-text-color, #191c20);
+  --md-on-surface-variant: var(--tg-theme-hint-color, #44474e);
+  --md-primary: var(--seed-accent);
+  --md-on-primary: var(--tg-theme-button-text-color, #ffffff);
+  --md-primary-container: color-mix(in srgb, var(--seed-accent) 18%, var(--seed-bg));
+  --md-on-primary-container: color-mix(in srgb, var(--seed-accent) 78%, var(--md-on-surface));
+  --md-secondary-container: color-mix(in srgb, var(--seed-accent) 12%, var(--seed-bg));
+  --md-on-secondary-container: var(--md-on-surface);
+  --md-tertiary-container: color-mix(in srgb, #8e4a8c 16%, var(--seed-bg));
+  --md-on-tertiary-container: color-mix(in srgb, #743473 68%, var(--md-on-surface));
+  --md-outline-variant: color-mix(in srgb, var(--md-on-surface) 14%, transparent);
+  --md-link: var(--tg-theme-link-color, var(--md-primary));
+  --md-spring-spatial: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --md-spring-fast: cubic-bezier(0.28, 1.38, 0.52, 1);
+  --md-ease-effects: cubic-bezier(0.2, 0, 0, 1);
 }}
 @media (prefers-color-scheme: dark) {{
   :root {{
-    --bg: var(--tg-theme-bg-color, #17212b);
-    --bg-sec: var(--tg-theme-secondary-bg-color, #1f2c3a);
-    --text: var(--tg-theme-text-color, #e8edf2);
-    --hint: var(--tg-theme-hint-color, #8b9bb0);
-    --link: var(--tg-theme-link-color, #6ab3f3);
-    --accent: var(--tg-theme-button-color, #5288c1);
-    --accent-text: var(--tg-theme-button-text-color, #ffffff);
-    --border: rgba(255, 255, 255, 0.1);
-    --code-bg: rgba(255, 255, 255, 0.08);
+    --seed-bg: var(--tg-theme-bg-color, #111318);
+    --seed-accent: var(--tg-theme-button-color, #a4c9fe);
+    --md-surface: var(--seed-bg);
+    --md-surface-low: color-mix(in srgb, var(--seed-bg) 92%, #ffffff 8%);
+    --md-surface-container: color-mix(in srgb, var(--seed-bg) 88%, #ffffff 12%);
+    --md-surface-high: color-mix(in srgb, var(--seed-bg) 82%, #ffffff 18%);
+    --md-surface-highest: color-mix(in srgb, var(--seed-bg) 75%, #ffffff 25%);
+    --md-on-surface: var(--tg-theme-text-color, #e3e7ee);
+    --md-on-surface-variant: var(--tg-theme-hint-color, #9ba5b4);
+    --md-primary: var(--seed-accent);
+    --md-on-primary: var(--tg-theme-button-text-color, #082342);
+    --md-primary-container: color-mix(in srgb, var(--seed-accent) 26%, var(--seed-bg));
+    --md-on-primary-container: color-mix(in srgb, var(--seed-accent) 35%, #ffffff 65%);
+    --md-secondary-container: color-mix(in srgb, var(--seed-accent) 16%, var(--md-surface-container));
+    --md-on-secondary-container: var(--md-on-surface);
+    --md-tertiary-container: color-mix(in srgb, #d8b9f2 20%, var(--seed-bg));
+    --md-on-tertiary-container: #ebd7ff;
+    --md-outline-variant: color-mix(in srgb, #ffffff 13%, transparent);
+    --md-link: var(--tg-theme-link-color, #9ecaff);
   }}
 }}
 * {{ box-sizing: border-box; }}
 html, body {{
   margin: 0;
   padding: 0;
-  background: var(--bg);
-  color: var(--text);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  background: var(--md-surface);
+  color: var(--md-on-surface);
+  font-family: "Roboto Flex", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   font-size: 15px;
-  line-height: 1.55;
+  line-height: 1.5;
   -webkit-font-smoothing: antialiased;
 }}
 .wrap {{
   max-width: 920px;
   width: 100%;
   margin: 0 auto;
-  padding: clamp(14px, 2.6vw, 24px) clamp(14px, 3vw, 28px) 64px;
+  padding: clamp(14px, 2.5vw, 24px) clamp(12px, 3vw, 28px) 84px;
 }}
-header {{
-  padding-bottom: 12px;
-  border-bottom: 1px solid var(--border);
+
+/* M3E Expressive Hero Header Card */
+.hero {{
+  background: var(--md-surface-low);
+  border-radius: 28px;
+  padding: clamp(18px, 3vw, 26px) clamp(18px, 3vw, 28px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }}
-h1 {{
-  margin: 0;
-  font-size: clamp(18px, 2.4vw, 22px);
+.eyebrow {{
+  font-size: 11.5px;
   font-weight: 700;
-  letter-spacing: -0.01em;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--md-primary);
 }}
-.sub {{
-  margin-top: 4px;
-  font-size: 13px;
-  color: var(--hint);
+.hero h1 {{
+  margin: 0;
+  font-size: clamp(22px, 3.2vw, 30px);
+  font-weight: 800;
+  letter-spacing: -0.025em;
+  line-height: 1.18;
+  color: var(--md-on-surface);
 }}
+.hero-stats {{
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}}
+.stat-chip {{
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 12px;
+  border-radius: 9999px;
+  background: var(--md-surface-high);
+  color: var(--md-on-surface-variant);
+  font-size: 12.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}}
+.stat-primary {{
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+}}
+
+/* M3E Sticky Controls: Docked Pill Search Bar + Shape-Morphing Chips */
 .controls {{
   position: sticky;
   top: 0;
-  z-index: 10;
-  background: var(--bg);
-  padding: 12px 0 10px;
-  border-bottom: 1px solid var(--border);
+  z-index: 20;
+  background: color-mix(in srgb, var(--md-surface) 92%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  padding: 14px 0 12px;
 }}
 @media (max-height: 520px) {{
   .controls {{
     position: static;
   }}
 }}
-.search-wrap {{
+.search-bar {{
   position: relative;
   display: flex;
   align-items: center;
+  background: var(--md-surface-high);
+  border-radius: 9999px;
+  min-height: 46px;
+  padding: 0 12px 0 16px;
+  gap: 10px;
+  transition: background 180ms var(--md-ease-effects), box-shadow 220ms var(--md-ease-effects);
+}}
+.search-bar:hover {{
+  background: var(--md-surface-highest);
+}}
+.search-bar:focus-within {{
+  background: var(--md-surface-highest);
+  box-shadow: inset 0 0 0 2px var(--md-primary);
+}}
+.search-ico {{
+  width: 19px;
+  height: 19px;
+  flex: 0 0 auto;
+  color: var(--md-on-surface-variant);
 }}
 #q {{
-  width: 100%;
-  padding: 8px 96px 8px 12px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--bg-sec);
-  color: var(--text);
-  font-size: 14px;
+  flex: 1 1 auto;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--md-on-surface);
+  font-size: 14.5px;
+  font-family: inherit;
   outline: none;
+  padding: 10px 0;
 }}
-#q:focus {{
-  border-color: var(--link);
+#q::placeholder {{
+  color: var(--md-on-surface-variant);
+}}
+#q::-webkit-search-cancel-button {{
+  -webkit-appearance: none;
 }}
 .match-stat {{
-  position: absolute;
-  right: 12px;
+  flex: 0 0 auto;
   font-size: 12px;
-  color: var(--hint);
-  pointer-events: none;
+  font-weight: 600;
+  color: var(--md-on-primary-container);
+  background: var(--md-primary-container);
+  padding: 2px 10px;
+  border-radius: 9999px;
+  font-variant-numeric: tabular-nums;
 }}
+.match-stat:empty {{
+  display: none;
+}}
+.clear-btn {{
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  border-radius: 9999px;
+  border: none;
+  background: transparent;
+  color: var(--md-on-surface-variant);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  transition: background 150ms var(--md-ease-effects), transform 260ms var(--md-spring-fast);
+}}
+.clear-btn[hidden] {{
+  display: none;
+}}
+.clear-btn svg {{
+  width: 16px;
+  height: 16px;
+}}
+.clear-btn:hover {{
+  background: var(--md-outline-variant);
+}}
+.clear-btn:active {{
+  transform: scale(0.88);
+}}
+
+/* M3E Shape-Morphing Filter Chips (Wrap Responsively) */
 .pills {{
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
-  padding-top: 10px;
+  gap: 8px;
+  padding-top: 12px;
 }}
 .pill {{
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   flex: 0 1 auto;
   max-width: 100%;
-  border: 1px solid var(--border);
-  background: var(--bg-sec);
-  color: var(--text);
-  padding: 4px 10px;
-  border-radius: 999px;
-  font-size: 12.5px;
-  line-height: 1.4;
+  border: 1px solid var(--md-outline-variant);
+  background: var(--md-surface-low);
+  color: var(--md-on-surface);
+  padding: 6px 14px;
+  border-radius: 9999px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.3;
   cursor: pointer;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  transition: background 0.15s, color 0.15s, border-color 0.15s;
+  user-select: none;
+  transition:
+    border-radius 360ms var(--md-spring-spatial),
+    transform 280ms var(--md-spring-fast),
+    background 180ms var(--md-ease-effects),
+    color 180ms var(--md-ease-effects),
+    border-color 180ms var(--md-ease-effects);
 }}
-.pill .cnt {{
-  opacity: 0.72;
-  margin-left: 2px;
-  font-variant-numeric: tabular-nums;
+.pill:hover {{
+  background: var(--md-surface-high);
+}}
+.pill:active {{
+  transform: scale(0.95);
+  border-radius: 14px;
+}}
+.pill:focus-visible {{
+  outline: 2px solid var(--md-primary);
+  outline-offset: 2px;
+}}
+.pill-ico {{
+  width: 0;
+  height: 15px;
+  opacity: 0;
+  margin-right: -5px;
+  overflow: hidden;
+  transition: width 320ms var(--md-spring-spatial), opacity 180ms var(--md-ease-effects), margin 320ms var(--md-spring-spatial);
 }}
 .pill.active {{
-  background: var(--accent);
-  color: var(--accent-text);
-  border-color: var(--accent);
+  background: var(--md-primary);
+  color: var(--md-on-primary);
+  border-color: transparent;
+  border-radius: 12px;
+  font-weight: 700;
 }}
+.pill.active .pill-ico {{
+  width: 15px;
+  opacity: 1;
+  margin-right: 0;
+}}
+.pill-lbl {{
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}}
+.pill .cnt {{
+  font-size: 12px;
+  opacity: 0.78;
+  font-variant-numeric: tabular-nums;
+}}
+
+/* M3E Section Headers + Segmented Rounded List Cards */
 .feed-sec {{
-  margin-top: 22px;
+  margin-top: 24px;
 }}
 .sec-head {{
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding-bottom: 6px;
-  border-bottom: 1px solid var(--border);
-  margin-bottom: 8px;
+  padding: 0 6px 10px;
 }}
 .sec-head h2 {{
   margin: 0;
-  font-size: 16px;
-  font-weight: 600;
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--md-on-surface);
+}}
+.feed-master .sec-head h2 {{
+  color: var(--md-on-tertiary-container);
 }}
 .sec-cnt {{
-  font-size: 12.5px;
-  color: var(--hint);
-  flex-shrink: 0;
+  flex: 0 0 auto;
+  font-size: 12px;
+  font-weight: 700;
   font-variant-numeric: tabular-nums;
+  padding: 3px 11px;
+  border-radius: 9999px;
+  background: var(--md-secondary-container);
+  color: var(--md-on-secondary-container);
 }}
+.feed-master .sec-cnt {{
+  background: var(--md-tertiary-container);
+  color: var(--md-on-tertiary-container);
+}}
+
+/* Signature M3E Segmented List Container */
 .art-list {{
   list-style: none;
   margin: 0;
   padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
 }}
 .art-item {{
+  background: var(--md-surface-container);
+  border-radius: 6px;
+  transition:
+    border-radius 340ms var(--md-spring-spatial),
+    background 160ms var(--md-ease-effects),
+    transform 260ms var(--md-spring-fast);
+}}
+.feed-master .art-item {{
+  background: color-mix(in srgb, var(--md-tertiary-container) 42%, var(--md-surface-container));
+}}
+.art-item.seg-first {{
+  border-top-left-radius: 20px;
+  border-top-right-radius: 20px;
+}}
+.art-item.seg-last {{
+  border-bottom-left-radius: 20px;
+  border-bottom-right-radius: 20px;
+}}
+.art-item:hover {{
+  background: var(--md-surface-high);
+  border-radius: 16px;
+}}
+.art-item:active {{
+  transform: scale(0.992);
+  border-radius: 18px;
+}}
+.art-row {{
   display: flex;
   align-items: baseline;
-  gap: 10px;
-  padding: 6px 0;
-  border-bottom: 1px solid rgba(128, 128, 128, 0.08);
+  gap: 12px;
+  padding: 12px 16px;
+  text-decoration: none;
+  color: var(--md-on-surface);
+  border-radius: inherit;
 }}
-.art-item:last-child {{
-  border-bottom: none;
+.art-row:focus-visible {{
+  outline: 2px solid var(--md-primary);
+  outline-offset: -2px;
 }}
 .ts {{
   flex: 0 0 auto;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
-  color: var(--hint);
-  background: var(--code-bg);
-  padding: 1px 6px;
-  border-radius: 4px;
+  color: var(--md-on-secondary-container);
+  background: var(--md-surface-highest);
+  padding: 3px 8px;
+  border-radius: 8px;
+  transition: opacity 180ms var(--md-ease-effects);
 }}
-.art-link {{
-  color: var(--link);
-  text-decoration: none;
+.art-title {{
+  flex: 1 1 auto;
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 1.48;
+  color: var(--md-on-surface);
   word-break: break-word;
+  transition: color 160ms var(--md-ease-effects), opacity 180ms var(--md-ease-effects);
 }}
-.art-link:hover {{
-  text-decoration: underline;
+.art-item:hover .art-title {{
+  color: var(--md-link);
 }}
-.art-item.read .art-link {{
+.read-tag {{
+  flex: 0 0 auto;
+  display: none;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--md-on-surface-variant);
+  background: var(--md-surface-low);
+  padding: 2px 8px;
+  border-radius: 9999px;
+}}
+.art-item.read {{
+  background: var(--md-surface-low);
+}}
+.art-item.read .art-title {{
   opacity: 0.48;
 }}
-.empty-box {{
-  margin-top: 28px;
-  padding: 20px;
-  text-align: center;
-  color: var(--hint);
-  background: var(--bg-sec);
-  border-radius: 10px;
-  font-size: 14px;
+.art-item.read .ts {{
+  opacity: 0.52;
 }}
+.art-item.read .read-tag {{
+  display: inline-flex;
+}}
+
+.empty-box {{
+  margin-top: 24px;
+  padding: 28px 20px;
+  text-align: center;
+  color: var(--md-on-surface-variant);
+  background: var(--md-surface-container);
+  border-radius: 24px;
+  font-size: 14.5px;
+  font-weight: 500;
+}}
+
+/* M3E Expressive Extended FAB */
 #to-top {{
   position: fixed;
-  right: 16px;
-  bottom: 20px;
-  padding: 7px 13px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--bg-sec);
-  color: var(--text);
-  font-size: 12.5px;
+  right: clamp(14px, 3vw, 28px);
+  bottom: 22px;
+  z-index: 30;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 12px 18px;
+  border-radius: 18px;
+  border: none;
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  font-family: inherit;
+  font-size: 13.5px;
+  font-weight: 700;
   cursor: pointer;
   opacity: 0;
+  transform: translateY(16px) scale(0.88);
   pointer-events: none;
-  transition: opacity 0.2s;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.18);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.24);
+  transition:
+    opacity 200ms var(--md-ease-effects),
+    transform 380ms var(--md-spring-spatial),
+    border-radius 320ms var(--md-spring-spatial),
+    background 160ms var(--md-ease-effects);
 }}
 #to-top.show {{
-  opacity: 0.92;
+  opacity: 1;
+  transform: translateY(0) scale(1);
   pointer-events: auto;
 }}
-@media (max-width: 520px) {{
-  .art-item {{
-    flex-direction: column;
-    gap: 3px;
-    padding: 8px 0;
+#to-top:hover {{
+  border-radius: 28px;
+  background: var(--md-primary);
+  color: var(--md-on-primary);
+}}
+#to-top:active {{
+  transform: scale(0.93);
+  border-radius: 12px;
+}}
+.fab-ico {{
+  width: 18px;
+  height: 18px;
+}}
+
+@media (max-width: 560px) {{
+  .hero {{
+    border-radius: 22px;
+  }}
+  .art-row {{
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    padding: 11px 14px;
+  }}
+  .art-title {{
+    flex-basis: 100%;
+    order: 2;
+  }}
+  .ts {{
+    order: 1;
+  }}
+  .read-tag {{
+    order: 1;
+    margin-left: auto;
+  }}
+}}
+@media (prefers-reduced-motion: reduce) {{
+  *, *::before, *::after {{
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
   }}
 }}
 </style>
 </head>
 <body>
 <div class="wrap">
-  <header>
-    <h1>{safe_page_title}</h1>
-    <div class="sub">{html.escape(subtitle_text)}</div>
+  <header class="hero">
+    <div class="eyebrow">NewsFlash</div>
+    <h1>{html.escape(display_title)}</h1>
+    <div class="hero-stats">{hero_stats}</div>
   </header>
   {controls_html}
   {body_main}
 </div>
-<button id="to-top" type="button">顶部</button>
+<button id="to-top" type="button" aria-label="返回顶部">{up_svg}<span>顶部</span></button>
 <script>
 (function() {{
   var tg = window.Telegram && window.Telegram.WebApp;
@@ -2205,9 +2524,22 @@ h1 {{
     if (Array.isArray(saved)) saved.forEach(function(u) {{ readSet.add(u); }});
   }} catch (e) {{}}
 
+  var readStatEl = document.getElementById("read-stat");
+  var allItems = Array.from(document.querySelectorAll(".art-item"));
+
+  function updateReadCounter() {{
+    if (!readStatEl) return;
+    var count = 0;
+    allItems.forEach(function(li) {{
+      if (li.classList.contains("read")) count++;
+    }});
+    readStatEl.textContent = "已读 " + count;
+  }}
+
   function markRead(url, itemEl) {{
     if (itemEl) itemEl.classList.add("read");
     readSet.add(url);
+    updateReadCounter();
     try {{
       var arr = Array.from(readSet);
       if (arr.length > 1500) arr = arr.slice(arr.length - 1500);
@@ -2215,8 +2547,8 @@ h1 {{
     }} catch (e) {{}}
   }}
 
-  document.querySelectorAll(".art-item").forEach(function(li) {{
-    var a = li.querySelector(".art-link");
+  allItems.forEach(function(li) {{
+    var a = li.querySelector(".art-row");
     if (!a) return;
     if (readSet.has(a.href)) li.classList.add("read");
     a.addEventListener("click", function(ev) {{
@@ -2227,29 +2559,39 @@ h1 {{
       }}
     }});
   }});
+  updateReadCounter();
 
   var activeSrc = "all";
   var qInput = document.getElementById("q");
+  var clearBtn = document.getElementById("q-clear");
   var statEl = document.getElementById("match-stat");
   var noMatchEl = document.getElementById("no-match");
   var sections = Array.from(document.querySelectorAll(".feed-sec"));
 
   function applyFilter() {{
     var kw = (qInput ? qInput.value : "").trim().toLowerCase();
+    if (clearBtn) clearBtn.hidden = !kw;
     var visibleTotal = 0;
+
     sections.forEach(function(sec) {{
       var srcMatch = (activeSrc === "all" || sec.dataset.src === activeSrc);
-      var secVisible = 0;
+      var visibleItems = [];
       sec.querySelectorAll(".art-item").forEach(function(li) {{
         var ok = srcMatch && (!kw || (li.dataset.q || "").indexOf(kw) !== -1);
         li.style.display = ok ? "" : "none";
-        if (ok) secVisible++;
+        li.classList.remove("seg-first", "seg-last");
+        if (ok) visibleItems.push(li);
       }});
-      sec.style.display = secVisible > 0 ? "" : "none";
+      if (visibleItems.length > 0) {{
+        visibleItems[0].classList.add("seg-first");
+        visibleItems[visibleItems.length - 1].classList.add("seg-last");
+      }}
+      sec.style.display = visibleItems.length > 0 ? "" : "none";
       var cntEl = sec.querySelector(".sec-cnt");
-      if (cntEl) cntEl.textContent = secVisible + " 篇";
-      visibleTotal += secVisible;
+      if (cntEl) cntEl.textContent = visibleItems.length + " 篇";
+      visibleTotal += visibleItems.length;
     }});
+
     if (statEl) statEl.textContent = (kw || activeSrc !== "all") ? ("显示 " + visibleTotal + " 篇") : "";
     if (noMatchEl) noMatchEl.hidden = visibleTotal > 0;
   }}
@@ -2261,9 +2603,18 @@ h1 {{
       if (!btn) return;
       activeSrc = btn.dataset.src || "all";
       pillsWrap.querySelectorAll(".pill").forEach(function(p) {{
-        p.classList.toggle("active", p === btn);
+        var isAct = (p === btn);
+        p.classList.toggle("active", isAct);
+        p.setAttribute("aria-pressed", isAct ? "true" : "false");
       }});
       applyFilter();
+    }});
+  }}
+  if (clearBtn && qInput) {{
+    clearBtn.addEventListener("click", function() {{
+      qInput.value = "";
+      applyFilter();
+      qInput.focus();
     }});
   }}
   if (qInput) {{
@@ -2277,7 +2628,9 @@ h1 {{
         activeSrc = "all";
         if (pillsWrap) {{
           pillsWrap.querySelectorAll(".pill").forEach(function(p) {{
-            p.classList.toggle("active", p.dataset.src === "all");
+            var isAll = p.dataset.src === "all";
+            p.classList.toggle("active", isAll);
+            p.setAttribute("aria-pressed", isAll ? "true" : "false");
           }});
         }}
         applyFilter();
@@ -2289,7 +2642,7 @@ h1 {{
   var toTop = document.getElementById("to-top");
   if (toTop) {{
     window.addEventListener("scroll", function() {{
-      toTop.classList.toggle("show", window.scrollY > 360);
+      toTop.classList.toggle("show", window.scrollY > 320);
     }}, {{ passive: true }});
     toTop.addEventListener("click", function() {{
       window.scrollTo({{ top: 0, behavior: "smooth" }});
