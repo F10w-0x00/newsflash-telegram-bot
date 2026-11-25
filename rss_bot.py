@@ -114,8 +114,23 @@ DEFAULT_USER_AGENT = (
 MAX_TELEGRAPH_PAGE_BYTES = 36000
 TELEGRAPH_OVERHEAD_RESERVE = 1800
 POLL_CONCURRENCY = 5
+MASTER_BLOG_CACHE_TTL_SECONDS = 600
+
+_POLL_LOCK: asyncio.Lock | None = None
+_MASTER_BLOG_CACHE: dict = {"ts": 0.0, "date": "", "etag": "", "last_modified": "", "stats": None}
 
 logger = logging.getLogger("newsflash")
+
+
+def _get_poll_lock() -> asyncio.Lock:
+    global _POLL_LOCK
+    if _POLL_LOCK is None:
+        _POLL_LOCK = asyncio.Lock()
+    return _POLL_LOCK
+
+
+def invalidate_master_blog_cache() -> None:
+    _MASTER_BLOG_CACHE["ts"] = 0.0
 
 
 def setup_logging() -> None:
@@ -624,7 +639,15 @@ async def poll_all_feeds(
     client: httpx.AsyncClient | None = None,
     force_refresh: bool = False,
 ) -> dict:
-    """并发轮询所有订阅源，支持条件请求缓存与源健康状态记录"""
+    """并发轮询所有订阅源（内置单飞互斥锁防止定时任务与手动 /poll 并发重叠）"""
+    async with _get_poll_lock():
+        return await _poll_all_feeds_locked(client=client, force_refresh=force_refresh)
+
+
+async def _poll_all_feeds_locked(
+    client: httpx.AsyncClient | None = None,
+    force_refresh: bool = False,
+) -> dict:
     started = time.monotonic()
     with get_db() as conn:
         feeds = conn.execute(
@@ -713,8 +736,8 @@ async def poll_all_feeds(
                     (now_str, err_msg[:200], fid),
                 )
         set_setting("last_poll_at", now_str, conn)
-        conn.commit()
 
+    invalidate_master_blog_cache()
     elapsed = time.monotonic() - started
     logger.info(
         "轮询完成：共 %d 源（更新 %d / 304未变更 %d / 异常 %d），新增 %d 篇，耗时 %.2fs",
@@ -735,9 +758,12 @@ async def poll_all_feeds(
     }
 
 
-# ==================== 主人博客状态侦测 ====================
-async def get_master_blog_stats(client: httpx.AsyncClient | None = None) -> dict:
-    """支持 RSS 与 Atom，统一按配置时区核算主人博客写作活跃度（网络异常时降级至本地库）"""
+# ==================== 主人博客状态侦测（TTL + ETag 条件缓存） ====================
+async def get_master_blog_stats(
+    client: httpx.AsyncClient | None = None,
+    bypass_cache: bool = False,
+) -> dict:
+    """支持 RSS 与 Atom，带 10 分钟 TTL 与 ETag 缓存，网络异常时降级至本地库"""
     now = datetime.now(TIMEZONE)
     today = now.date()
     stats = {
@@ -750,9 +776,36 @@ async def get_master_blog_stats(client: httpx.AsyncClient | None = None) -> dict
     if not MASTER_BLOG_RSS:
         return stats
 
+    today_str = today.isoformat()
+    mono_now = time.monotonic()
+    cached_stats = _MASTER_BLOG_CACHE["stats"]
+    same_day = _MASTER_BLOG_CACHE["date"] == today_str
+    if (
+        not bypass_cache
+        and same_day
+        and cached_stats is not None
+        and (mono_now - _MASTER_BLOG_CACHE["ts"]) < MASTER_BLOG_CACHE_TTL_SECONDS
+    ):
+        return dict(cached_stats)
+
     parsed_items: list[tuple[datetime, str]] = []
-    res = await fetch_feed(MASTER_BLOG_RSS, client=client, timeout=8.0)
+    use_cond = same_day and not bypass_cache
+    res = await fetch_feed(
+        MASTER_BLOG_RSS,
+        client=client,
+        etag=_MASTER_BLOG_CACHE["etag"] if use_cond else "",
+        last_modified=_MASTER_BLOG_CACHE["last_modified"] if use_cond else "",
+        timeout=8.0,
+    )
+    if res.status == "not_modified" and same_day and cached_stats is not None:
+        _MASTER_BLOG_CACHE["ts"] = mono_now
+        return dict(cached_stats)
+
+    live_fetch_ok = False
     if res.status == "ok" and res.feed is not None:
+        live_fetch_ok = True
+        _MASTER_BLOG_CACHE["etag"] = res.etag
+        _MASTER_BLOG_CACHE["last_modified"] = res.last_modified
         for entry in res.feed.entries:
             pub_dt, has_dt = parse_entry_datetime(entry, now)
             if not has_dt:
@@ -795,6 +848,10 @@ async def get_master_blog_stats(client: httpx.AsyncClient | None = None) -> dict
         if p_date.year == today.year:
             stats["year_count"] += 1
 
+    if live_fetch_ok:
+        _MASTER_BLOG_CACHE["ts"] = mono_now
+        _MASTER_BLOG_CACHE["date"] = today_str
+        _MASTER_BLOG_CACHE["stats"] = dict(stats)
     return stats
 
 
@@ -880,25 +937,18 @@ def get_next_holiday(today: date | None = None) -> tuple[str, int, str]:
     return "元旦", (next_new_year - now).days, next_new_year.strftime("%Y-%m-%d")
 
 
-def prune_expired_targets(today: date | None = None) -> int:
-    """自动删除已过期（早于今日）的历史日程"""
-    today_str = (today or datetime.now(TIMEZONE).date()).strftime("%Y-%m-%d")
+def get_upcoming_targets(today: date | None = None) -> list[dict]:
+    """单事务清理已过期日程并返回按临近程度排序的未来日程列表"""
+    now = today or datetime.now(TIMEZONE).date()
+    today_str = now.strftime("%Y-%m-%d")
     with get_db() as conn:
         res = conn.execute("DELETE FROM countdown_targets WHERE target_date < ?", (today_str,))
         deleted = res.rowcount or 0
-    if deleted > 0:
-        logger.info("已自动清理 %d 条已过期的日程记录", deleted)
-    return deleted
-
-
-def get_upcoming_targets(today: date | None = None) -> list[dict]:
-    """清理过期日程并返回按临近程度排序的未来日程列表"""
-    now = today or datetime.now(TIMEZONE).date()
-    prune_expired_targets(now)
-    with get_db() as conn:
         rows = conn.execute(
             "SELECT id, title, target_date FROM countdown_targets ORDER BY target_date ASC, id ASC"
         ).fetchall()
+    if deleted > 0:
+        logger.info("已自动清理 %d 条已过期的日程记录", deleted)
 
     upcoming: list[dict] = []
     for r in rows:
@@ -1066,13 +1116,18 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             "FROM feeds WHERE consecutive_failures >= 2 ORDER BY id ASC"
         ).fetchall()
         art_total = conn.execute("SELECT COUNT(*) FROM articles").fetchone()[0]
-        art_24h = conn.execute(
-            "SELECT COUNT(*) FROM articles WHERE published_at >= ?", (since_24h_str,)
-        ).fetchone()[0]
-        filter_count = conn.execute("SELECT COUNT(*) FROM feed_filters").fetchone()[0]
+        raw_24h = conn.execute(
+            "SELECT feed_id, title FROM articles WHERE published_at >= ?", (since_24h_str,)
+        ).fetchall()
+        filters_map = load_filters_map(conn)
+        art_24h = sum(
+            1 for r in raw_24h if not is_title_blocked_in_map(r["feed_id"], r["title"], filters_map)
+        )
+        filter_count = sum(len(kws) for kws in filters_map.values())
         last_poll_at = get_setting("last_poll_at", "尚未记录", conn)
 
     upcoming = get_upcoming_targets(now.date())
+    reader_engine = "自托管单页 WebApp" if is_web_digest_enabled() else "Telegra.ph 多卷"
 
     started_at = context.application.bot_data.get("started_at")
     uptime_str = format_duration_cn(time.monotonic() - started_at) if started_at else "未知"
@@ -1088,6 +1143,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         "<b>NewsFlash 系统运转简报</b>",
         "",
         f"• 持续在线：{uptime_str}",
+        f"• 长报引擎：{reader_engine}",
         f"• 订阅源数：<b>{feed_count}</b> 个（健康 {feed_count - len(unhealthy)} / 异常 {len(unhealthy)}）",
         f"• 过去 24h 待发池：<b>{art_24h}</b> 篇（库内累计 {art_total} 篇）",
         f"• 进行中日程：{len(upcoming)} 项",
@@ -1459,7 +1515,7 @@ async def cmd_export_skill(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     skill_md = f"""---
 name: tg-rss-digest-bot
-description: Build, deploy, and maintain an automated Telegram RSS evening digest bot with daytime silence, Master-companion tone, 33 no-repeat personas, countdown and milestone board, Telegra.ph multi-volume Instant View, ETag concurrent polling, retroactive title keyword filtering, and Master blog ID=1 top priority.
+description: Build, deploy, and maintain an automated Telegram RSS evening digest bot with daytime silence, Master-companion tone, 33 no-repeat personas, auto-pruning schedule countdowns, self-hosted M3E WebApp reader with Telegra.ph fallback, ETag concurrent polling, retroactive title keyword filtering, and Master blog ID=1 top priority.
 ---
 
 # Telegram RSS Digest Bot Builder
@@ -1475,16 +1531,17 @@ A comprehensive engineering guide for an AI Agent to build, deploy, and configur
 
 ## 2. Core Business Rules & Constraints
 1. **Master's Blog Dedicated ID = 1 & Absolute Top Priority**:
-   - Master's blog MUST be registered as `id = 1` in `feeds`, displayed once at the top of Telegra.ph under Master Column without duplication.
+   - Master's blog MUST be registered as `id = 1` in `feeds`, displayed once at the top under Master Column without duplication.
 2. **Strict Daytime Silence & Concurrent Conditional Polling**:
    - Background concurrent polling every {POLL_INTERVAL_MINUTES} minutes with ETag/Last-Modified support and feed health monitoring; zero daytime popups.
 3. **Master Personalization & 33 Companion Personas**:
    - MUST address user exclusively as "主人" (Master).
    - 33 distinct companion personas rotate via persistent shuffled bag (no back-to-back repeats) across daily, weekly, monthly, and annual digests.
-4. **Countdown & Milestone Board**:
-   - Supports full `YYYY-MM-DD` dates; passed items automatically remain under Milestones ("距今已过 X 天").
-5. **Telegra.ph Multi-Volume Instant View**:
-   - 100% full article inclusion with automatic volume chunking (36KB safe budget) and reverse-linked next-volume anchors; native Instant View card preserved.
+4. **Auto-Pruning Schedule & Built-In Holiday Table**:
+   - Supports full `YYYY-MM-DD` dates; expired schedules are automatically purged; personal countdowns and statutory holidays are rendered in separate dashboard sections.
+5. **Dual-Engine Digest Reader (Self-Hosted M3E WebApp + Telegra.ph Fallback)**:
+   - When `DIGEST_WEB_DIR` and `DIGEST_WEB_BASE_URL` are configured, publishes a single-page Material 3 Expressive HTML reader opened via Telegram WebApp button (zero volume splits, zero Cocoon AI summary).
+   - Automatically falls back to Telegra.ph multi-volume publishing when self-hosted web vars are unset.
 6. **Strict Zero-Emoji UI & Typography**:
    - 100% pure plain text across all buttons, messages, logs, and commits.
 
@@ -1735,6 +1792,12 @@ async def handle_opml_document(update: Update, context: ContextTypes.DEFAULT_TYP
         to_probe = [f for f in extracted_feeds if f["url"] not in existing_urls]
         already_in_db = len(extracted_feeds) - len(to_probe)
 
+        if not to_probe:
+            await status_msg.edit_text(
+                f"共解析出 {len(extracted_feeds)} 个订阅源，已全部在库中，无需重复导入。"
+            )
+            return
+
         await status_msg.edit_text(
             f"共解析出 {len(extracted_feeds)} 个订阅源。\n"
             f"• 已在库中：{already_in_db} 个\n"
@@ -1879,52 +1942,33 @@ def render_web_digest_html(
     page_title: str,
     valid_articles: list[dict],
 ) -> str:
-    """生成严格遵循 Material 3 Expressive (M3E) 规范的单页 WebApp 阅读器（严格零 Emoji）"""
+    """生成精简高性能 Material 3 Expressive (M3E) 单页 WebApp 阅读器（零波浪线、共享 SVG 符号、严格零 Emoji）"""
     source_groups = _group_articles_for_digest(valid_articles)
     total_articles = len(valid_articles)
     total_sources = len(source_groups)
 
-    check_svg = (
-        '<svg class="pill-ico" viewBox="0 0 18 18" aria-hidden="true">'
+    symbol_sprite = (
+        '<svg width="0" height="0" style="position:absolute;width:0;height:0;overflow:hidden" aria-hidden="true">'
+        '<symbol id="i-chk" viewBox="0 0 18 18">'
         '<path d="M6.9 13.4 2.8 9.3l1.1-1.1 3 3 7.2-7.2 1.1 1.1z" fill="currentColor"/>'
-        "</svg>"
-    )
-    search_svg = (
-        '<svg class="search-ico" viewBox="0 0 24 24" aria-hidden="true">'
+        "</symbol>"
+        '<symbol id="i-srch" viewBox="0 0 24 24">'
         '<path d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z" fill="currentColor"/>'
-        "</svg>"
-    )
-    clear_svg = (
-        '<svg viewBox="0 0 20 20" aria-hidden="true">'
+        "</symbol>"
+        '<symbol id="i-clr" viewBox="0 0 20 20">'
         '<path d="M15.3 5.7 14.3 4.7 10 9 5.7 4.7 4.7 5.7 9 10l-4.3 4.3 1 1L10 11l4.3 4.3 1-1L11 10z" fill="currentColor"/>'
-        "</svg>"
-    )
-    up_svg = (
-        '<svg class="fab-ico" viewBox="0 0 24 24" aria-hidden="true">'
+        "</symbol>"
+        '<symbol id="i-up" viewBox="0 0 24 24">'
         '<path d="M12 5.4 5.6 11.8l1.4 1.4 4-4V19h2V9.2l4 4 1.4-1.4z" fill="currentColor"/>'
+        "</symbol>"
         "</svg>"
     )
-    read_check_svg = (
-        '<svg class="read-ico" viewBox="0 0 16 16" aria-hidden="true">'
-        '<path d="M6.2 11.8 2.6 8.2l1-1 2.6 2.6 6.2-6.2 1 1z" fill="currentColor"/>'
-        "</svg>"
-    )
-    # 无缝周期正弦波路径（波长 λ=28px，重复 42 周期=1176px，确保宽屏满载平移零接缝）
-    wave_d = "M 0 6 " + "q 7 -4.6 14 0 t 14 0 " * 42
-    hero_wave_svg = (
-        '<svg class="wave-svg" viewBox="0 0 1176 12" preserveAspectRatio="none" aria-hidden="true">'
-        f'<path class="wave-path" d="{wave_d}"/>'
-        "</svg>"
-    )
-    scroll_wave_svg = (
-        '<svg class="scroll-wave-svg" viewBox="0 0 1176 8" preserveAspectRatio="none" aria-hidden="true">'
-        f'<path class="scroll-wave-path" d="M 0 4 {"q 7 -2.8 14 0 t 14 0 " * 42}"/>'
-        "</svg>"
-    )
+    pill_chk = '<svg class="pill-ico" aria-hidden="true"><use href="#i-chk"/></svg>'
+    read_chk = '<svg class="read-ico" aria-hidden="true"><use href="#i-chk"/></svg>'
 
     filter_pills = [
         f'<button type="button" class="pill active" data-src="all" aria-pressed="true">'
-        f'{check_svg}<span class="pill-lbl">全部</span><span class="cnt">{total_articles}</span></button>'
+        f'{pill_chk}<span class="pill-lbl">全部</span><span class="cnt">{total_articles}</span></button>'
     ]
     section_blocks: list[str] = []
 
@@ -1936,7 +1980,7 @@ def render_web_digest_html(
 
         filter_pills.append(
             f'<button type="button" class="pill{" pill-master" if is_master else ""}" data-src="{src_key}" aria-pressed="false">'
-            f'{check_svg}<span class="pill-lbl">{html.escape(name)}</span><span class="cnt">{len(items)}</span></button>'
+            f'{pill_chk}<span class="pill-lbl">{html.escape(name)}</span><span class="cnt">{len(items)}</span></button>'
         )
 
         li_html_parts: list[str] = []
@@ -1946,24 +1990,23 @@ def render_web_digest_html(
             title = (art["art_title"] or "无标题").strip()
             safe_title = html.escape(title)
             safe_link = html.escape(art["link"], quote=True)
-            search_haystack = html.escape(f"{name} {title}".lower(), quote=True)
             seg_cls = "art-item"
             if i_art == 0:
                 seg_cls += " seg-first"
             if i_art == last_i:
                 seg_cls += " seg-last"
             li_html_parts.append(
-                f'<li class="{seg_cls}" data-q="{search_haystack}">'
+                f'<li class="{seg_cls}">'
                 f'<a class="art-row" href="{safe_link}" target="_blank" rel="noopener noreferrer">'
                 f'<span class="ts">{html.escape(ts)}</span>'
                 f'<span class="art-title">{safe_title}</span>'
-                f'<span class="read-tag" aria-hidden="true">{read_check_svg}已读</span>'
+                f'<span class="read-tag" title="点击可取消已读">{read_chk}已读</span>'
                 f"</a></li>"
             )
 
         sec_cls = "feed-sec feed-master" if is_master else "feed-sec"
         section_blocks.append(
-            f'<section class="{sec_cls}" data-src="{src_key}">'
+            f'<section class="{sec_cls}" data-src="{src_key}" data-name="{html.escape(name.lower(), quote=True)}">'
             f'<div class="sec-head"><h2>{html.escape(name)}</h2><span class="sec-cnt">{len(items)} 篇</span></div>'
             f'<ul class="art-list">{"".join(li_html_parts)}</ul>'
             f"</section>"
@@ -1973,21 +2016,17 @@ def render_web_digest_html(
         body_main = '<div class="empty-box" role="status">过去 24 小时各订阅源均很安静，暂无新的公开动态。</div>'
         controls_html = ""
         hero_stats = '<span class="stat-chip">暂无新增动态</span>'
-        hero_progress_html = ""
     else:
         controls_html = (
-            '<div class="controls">'
+            '<div class="controls" id="controls">'
             '<div class="search-bar">'
-            f"{search_svg}"
+            '<svg class="search-ico" aria-hidden="true"><use href="#i-srch"/></svg>'
             '<input id="q" type="search" aria-label="筛选标题或来源" placeholder="筛选标题或来源..." autocomplete="off">'
             '<span id="match-stat" class="match-stat" aria-live="polite"></span>'
-            f'<button id="q-clear" type="button" class="clear-btn" aria-label="清除搜索" hidden>{clear_svg}</button>'
+            '<button id="q-clear" type="button" class="clear-btn" aria-label="清除搜索" hidden>'
+            '<svg aria-hidden="true"><use href="#i-clr"/></svg></button>'
             "</div>"
             f'<nav class="pills" id="pills" aria-label="按订阅源筛选">{"".join(filter_pills)}</nav>'
-            '<div class="scroll-progress" aria-hidden="true">'
-            f'<div class="scroll-wave-fill" id="scroll-fill">{scroll_wave_svg}</div>'
-            '<div class="scroll-track"></div>'
-            "</div>"
             "</div>"
         )
         body_main = (
@@ -1998,19 +2037,8 @@ def render_web_digest_html(
         hero_stats = (
             f'<span class="stat-chip stat-primary">{total_articles} 篇文章</span>'
             f'<span class="stat-chip">{total_sources} 个来源</span>'
+            '<span class="stat-chip" id="read-stat">已读 0</span>'
             '<button type="button" class="stat-toggle" id="unread-toggle" aria-pressed="false">仅看未读</button>'
-        )
-        hero_progress_html = (
-            '<div class="read-progress" aria-label="今日阅读进度">'
-            '<div class="read-meta">'
-            '<span class="read-label">阅读进度</span>'
-            f'<span class="read-ratio" id="read-stat">已读 0 / {total_articles} · 0%</span>'
-            "</div>"
-            '<div class="wavy-bar" id="read-wavy">'
-            f'<div class="wave-fill" id="read-fill" style="width:0%">{hero_wave_svg}</div>'
-            '<div class="wave-track"><span class="wave-stop"></span></div>'
-            "</div>"
-            "</div>"
         )
 
     safe_page_title = html.escape(page_title)
@@ -2024,9 +2052,25 @@ def render_web_digest_html(
 <meta name="robots" content="noindex, nofollow, noarchive">
 <title>{safe_page_title}</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script>
+(function(){{
+  var tg = window.Telegram && window.Telegram.WebApp;
+  var mq = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+  function syncTheme(){{
+    var dark = (tg && tg.colorScheme)
+      ? tg.colorScheme === "dark"
+      : Boolean(mq && mq.matches);
+    var mode = dark ? "dark" : "light";
+    document.documentElement.dataset.theme = mode;
+    document.documentElement.style.colorScheme = mode;
+  }}
+  syncTheme();
+  if (tg && typeof tg.onEvent === "function") tg.onEvent("themeChanged", syncTheme);
+  if (mq && typeof mq.addEventListener === "function") mq.addEventListener("change", syncTheme);
+}})();
+</script>
 <style>
 :root {{
-  /* Material 3 Expressive Tonal Tokens (Light baseline + Telegram Dynamic Color) */
   --seed-bg: var(--tg-theme-bg-color, #f6f8fc);
   --seed-accent: var(--tg-theme-button-color, #1b5ec7);
   --md-surface: var(--seed-bg);
@@ -2046,33 +2090,30 @@ def render_web_digest_html(
   --md-on-tertiary-container: color-mix(in srgb, #743473 68%, var(--md-on-surface));
   --md-outline-variant: color-mix(in srgb, var(--md-on-surface) 14%, transparent);
   --md-link: var(--tg-theme-link-color, var(--md-primary));
-  /* Official M3E Motion Roles: gentle spatial spring + smooth shape morph + zero-overshoot effects */
   --md-spring-spatial: cubic-bezier(0.34, 1.24, 0.64, 1);
   --md-spring-shape: cubic-bezier(0.22, 1.08, 0.36, 1);
   --md-ease-effects: cubic-bezier(0.2, 0, 0, 1);
 }}
-@media (prefers-color-scheme: dark) {{
-  :root {{
-    --seed-bg: var(--tg-theme-bg-color, #111318);
-    --seed-accent: var(--tg-theme-button-color, #a4c9fe);
-    --md-surface: var(--seed-bg);
-    --md-surface-low: color-mix(in srgb, var(--seed-bg) 92%, #ffffff 8%);
-    --md-surface-container: color-mix(in srgb, var(--seed-bg) 88%, #ffffff 12%);
-    --md-surface-high: color-mix(in srgb, var(--seed-bg) 82%, #ffffff 18%);
-    --md-surface-highest: color-mix(in srgb, var(--seed-bg) 75%, #ffffff 25%);
-    --md-on-surface: var(--tg-theme-text-color, #e3e7ee);
-    --md-on-surface-variant: var(--tg-theme-hint-color, #9ba5b4);
-    --md-primary: var(--seed-accent);
-    --md-on-primary: var(--tg-theme-button-text-color, #082342);
-    --md-primary-container: color-mix(in srgb, var(--seed-accent) 26%, var(--seed-bg));
-    --md-on-primary-container: color-mix(in srgb, var(--seed-accent) 35%, #ffffff 65%);
-    --md-secondary-container: color-mix(in srgb, var(--seed-accent) 16%, var(--md-surface-container));
-    --md-on-secondary-container: var(--md-on-surface);
-    --md-tertiary-container: color-mix(in srgb, #d8b9f2 20%, var(--seed-bg));
-    --md-on-tertiary-container: #ebd7ff;
-    --md-outline-variant: color-mix(in srgb, #ffffff 13%, transparent);
-    --md-link: var(--tg-theme-link-color, #9ecaff);
-  }}
+:root[data-theme="dark"] {{
+  --seed-bg: var(--tg-theme-bg-color, #111318);
+  --seed-accent: var(--tg-theme-button-color, #a4c9fe);
+  --md-surface: var(--seed-bg);
+  --md-surface-low: color-mix(in srgb, var(--seed-bg) 92%, #ffffff 8%);
+  --md-surface-container: color-mix(in srgb, var(--seed-bg) 88%, #ffffff 12%);
+  --md-surface-high: color-mix(in srgb, var(--seed-bg) 82%, #ffffff 18%);
+  --md-surface-highest: color-mix(in srgb, var(--seed-bg) 75%, #ffffff 25%);
+  --md-on-surface: var(--tg-theme-text-color, #e3e7ee);
+  --md-on-surface-variant: var(--tg-theme-hint-color, #9ba5b4);
+  --md-primary: var(--seed-accent);
+  --md-on-primary: var(--tg-theme-button-text-color, #082342);
+  --md-primary-container: color-mix(in srgb, var(--seed-accent) 26%, var(--seed-bg));
+  --md-on-primary-container: color-mix(in srgb, var(--seed-accent) 35%, #ffffff 65%);
+  --md-secondary-container: color-mix(in srgb, var(--seed-accent) 16%, var(--md-surface-container));
+  --md-on-secondary-container: var(--md-on-surface);
+  --md-tertiary-container: color-mix(in srgb, #d8b9f2 20%, var(--seed-bg));
+  --md-on-tertiary-container: #ebd7ff;
+  --md-outline-variant: color-mix(in srgb, #ffffff 13%, transparent);
+  --md-link: var(--tg-theme-link-color, #9ecaff);
 }}
 * {{ box-sizing: border-box; }}
 html, body {{
@@ -2092,7 +2133,6 @@ html, body {{
   padding: clamp(14px, 2.5vw, 24px) clamp(12px, 3vw, 28px) 84px;
 }}
 
-/* M3E Expressive Hero Header Card */
 .hero {{
   background: var(--md-surface-low);
   border-radius: 28px;
@@ -2170,91 +2210,6 @@ html, body {{
   color: var(--md-on-primary);
 }}
 
-/* M3E Linear Wavy Progress Indicator (Reading Completion) */
-@keyframes md-wave-flow {{
-  from {{ transform: translateX(0); }}
-  to {{ transform: translateX(-28px); }}
-}}
-.read-progress {{
-  margin-top: 4px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}}
-.read-meta {{
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12px;
-}}
-.read-label {{
-  font-weight: 600;
-  color: var(--md-on-surface-variant);
-}}
-.read-ratio {{
-  font-weight: 700;
-  color: var(--md-primary);
-  font-variant-numeric: tabular-nums;
-}}
-.wavy-bar {{
-  display: flex;
-  align-items: center;
-  height: 12px;
-  gap: 0;
-}}
-.wavy-bar.has-progress {{
-  gap: 6px;
-}}
-.wave-fill {{
-  height: 12px;
-  min-width: 0;
-  overflow: hidden;
-  flex: 0 0 auto;
-  transition: width 460ms var(--md-spring-spatial);
-}}
-.wave-svg {{
-  display: block;
-  width: 1176px;
-  height: 12px;
-  animation: md-wave-flow 1.35s linear infinite;
-  will-change: transform;
-}}
-.wave-path {{
-  fill: none;
-  stroke: var(--md-primary);
-  stroke-width: 3.2;
-  stroke-linecap: round;
-}}
-.wavy-bar.complete {{
-  gap: 0;
-}}
-.wavy-bar.complete .wave-svg {{
-  animation-play-state: paused;
-}}
-.wave-track {{
-  position: relative;
-  flex: 1 1 auto;
-  min-width: 0;
-  height: 4px;
-  border-radius: 4px;
-  background: var(--md-surface-highest);
-  overflow: hidden;
-}}
-.wavy-bar.complete .wave-track {{
-  display: none;
-}}
-.wave-stop {{
-  position: absolute;
-  right: 0;
-  top: 0;
-  width: 4px;
-  height: 4px;
-  border-radius: 50%;
-  background: var(--md-primary);
-}}
-
-/* M3E Sticky Controls: Docked Pill Search Bar + Smooth Shape-Morphing Chips + Wavy Scroll Edge */
 .controls {{
   position: sticky;
   top: 0;
@@ -2262,7 +2217,12 @@ html, body {{
   background: color-mix(in srgb, var(--md-surface) 92%, transparent);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
-  padding: 14px 0 0;
+  padding: 14px 0 10px;
+  border-bottom: 1px solid transparent;
+  transition: border-color 180ms var(--md-ease-effects);
+}}
+.controls.stuck {{
+  border-bottom-color: var(--md-outline-variant);
 }}
 @media (max-height: 520px) {{
   .controls {{
@@ -2352,12 +2312,11 @@ html, body {{
   transform: scale(0.88);
 }}
 
-/* M3E Shape-Morphing Filter Chips (Real 18px <-> 10px interpolation, zero 9999px snap!) */
 .pills {{
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  padding: 12px 0 10px;
+  padding-top: 12px;
 }}
 .pill {{
   display: inline-flex;
@@ -2412,6 +2371,10 @@ html, body {{
   border-radius: 10px;
   font-weight: 700;
 }}
+.pill.pill-master.active {{
+  background: var(--md-tertiary-container);
+  color: var(--md-on-tertiary-container);
+}}
 .pill.active .pill-ico {{
   width: 15px;
   margin-right: 5px;
@@ -2430,44 +2393,6 @@ html, body {{
   font-variant-numeric: tabular-nums;
 }}
 
-/* Sleek Wavy Scroll Progress Bar along sticky controls bottom edge */
-.scroll-progress {{
-  display: flex;
-  align-items: center;
-  height: 8px;
-  gap: 0;
-}}
-.scroll-progress.scrolling {{
-  gap: 4px;
-}}
-.scroll-wave-fill {{
-  height: 8px;
-  width: 0%;
-  overflow: hidden;
-  flex: 0 0 auto;
-}}
-.scroll-wave-svg {{
-  display: block;
-  width: 1176px;
-  height: 8px;
-  animation: md-wave-flow 1.6s linear infinite;
-  will-change: transform;
-}}
-.scroll-wave-path {{
-  fill: none;
-  stroke: var(--md-primary);
-  stroke-width: 2.2;
-  stroke-linecap: round;
-  opacity: 0.85;
-}}
-.scroll-track {{
-  flex: 1 1 auto;
-  height: 2px;
-  border-radius: 2px;
-  background: var(--md-outline-variant);
-}}
-
-/* M3E Section Headers + Segmented Rounded List Cards */
 .feed-sec {{
   margin-top: 22px;
 }}
@@ -2503,7 +2428,6 @@ html, body {{
   color: var(--md-on-tertiary-container);
 }}
 
-/* Signature M3E Segmented List Container (Stable geometry on hover, clean tactile press) */
 .art-list {{
   list-style: none;
   margin: 0;
@@ -2515,6 +2439,8 @@ html, body {{
 .art-item {{
   background: var(--md-surface-container);
   border-radius: 6px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 48px;
   transition:
     background 160ms var(--md-ease-effects),
     transform 220ms var(--md-spring-spatial);
@@ -2587,6 +2513,11 @@ html, body {{
   background: var(--md-primary-container);
   padding: 2px 9px;
   border-radius: 12px;
+  cursor: pointer;
+  transition: opacity 150ms var(--md-ease-effects);
+}}
+.read-tag:hover {{
+  opacity: 0.8;
 }}
 .read-ico {{
   width: 13px;
@@ -2620,7 +2551,6 @@ html, body {{
   font-weight: 500;
 }}
 
-/* M3E Expressive Extended FAB (Real 16px <-> 24px radius interpolation) */
 #to-top {{
   position: fixed;
   right: clamp(14px, 3vw, 28px);
@@ -2698,17 +2628,17 @@ html, body {{
 </style>
 </head>
 <body>
+{symbol_sprite}
 <div class="wrap">
   <header class="hero">
     <div class="eyebrow">NewsFlash</div>
     <h1>{html.escape(display_title)}</h1>
     <div class="hero-stats">{hero_stats}</div>
-    {hero_progress_html}
   </header>
   {controls_html}
   {body_main}
 </div>
-<button id="to-top" type="button" aria-label="返回顶部">{up_svg}<span>顶部</span></button>
+<button id="to-top" type="button" aria-label="返回顶部"><svg class="fab-ico" aria-hidden="true"><use href="#i-up"/></svg><span>顶部</span></button>
 <script>
 (function() {{
   var tg = window.Telegram && window.Telegram.WebApp;
@@ -2724,34 +2654,7 @@ html, body {{
     if (Array.isArray(saved)) saved.forEach(function(u) {{ readSet.add(u); }});
   }} catch (e) {{}}
 
-  var readStatEl = document.getElementById("read-stat");
-  var readFillEl = document.getElementById("read-fill");
-  var readWavyEl = document.getElementById("read-wavy");
-  var allItems = Array.from(document.querySelectorAll(".art-item"));
-  var totalCount = allItems.length;
-  var unreadOnly = false;
-
-  function updateReadProgress() {{
-    var count = 0;
-    allItems.forEach(function(li) {{
-      if (li.classList.contains("read")) count++;
-    }});
-    var rawPct = totalCount > 0 ? (count / totalCount) * 100 : 0;
-    var pctLabel = count === 0 ? "0%" : (rawPct < 1 ? "<1%" : Math.round(rawPct) + "%");
-    var visualPct = count === 0 ? 0 : (count >= totalCount ? 100 : Math.max(4, rawPct));
-    if (readStatEl) readStatEl.textContent = "已读 " + count + " / " + totalCount + " · " + pctLabel;
-    if (readFillEl) readFillEl.style.width = visualPct.toFixed(1) + "%";
-    if (readWavyEl) {{
-      readWavyEl.classList.toggle("has-progress", count > 0 && count < totalCount);
-      readWavyEl.classList.toggle("complete", totalCount > 0 && count >= totalCount);
-    }}
-  }}
-
-  function markRead(url, itemEl) {{
-    if (itemEl) itemEl.classList.add("read");
-    readSet.add(url);
-    updateReadProgress();
-    if (unreadOnly) applyFilter();
+  function saveReadSet() {{
     try {{
       var arr = Array.from(readSet);
       if (arr.length > 2000) arr = arr.slice(arr.length - 2000);
@@ -2759,21 +2662,71 @@ html, body {{
     }} catch (e) {{}}
   }}
 
-  allItems.forEach(function(li) {{
-    var a = li.querySelector(".art-row");
-    if (!a) return;
-    if (readSet.has(a.href)) li.classList.add("read");
-    a.addEventListener("click", function(ev) {{
-      markRead(a.href, li);
-      if (inTg && typeof tg.openLink === "function") {{
-        ev.preventDefault();
-        try {{ tg.openLink(a.href); }} catch (e) {{ window.open(a.href, "_blank", "noopener"); }}
-      }}
+  var readStatEl = document.getElementById("read-stat");
+  var unreadOnly = false;
+  var secRecords = Array.from(document.querySelectorAll(".feed-sec")).map(function(sec) {{
+    var srcKey = sec.dataset.src || "";
+    var srcName = sec.dataset.name || "";
+    var cntEl = sec.querySelector(".sec-cnt");
+    var items = Array.from(sec.querySelectorAll(".art-item")).map(function(li) {{
+      var a = li.querySelector(".art-row");
+      var titleEl = li.querySelector(".art-title");
+      var readBtn = li.querySelector(".read-tag");
+      var url = a ? a.href : "";
+      var q = (srcName + " " + (titleEl ? titleEl.textContent : "")).toLowerCase();
+      var isRead = Boolean(url && readSet.has(url));
+      if (isRead) li.classList.add("read");
+      return {{ li: li, a: a, readBtn: readBtn, url: url, q: q, isRead: isRead }};
     }});
-    a.addEventListener("auxclick", function(ev) {{
-      if (ev.button === 1) markRead(a.href, li);
+    return {{ sec: sec, srcKey: srcKey, cntEl: cntEl, items: items }};
+  }});
+
+  function updateReadCount() {{
+    if (!readStatEl) return;
+    var count = 0;
+    for (var i = 0; i < secRecords.length; i++) {{
+      var items = secRecords[i].items;
+      for (var j = 0; j < items.length; j++) {{
+        if (items[j].isRead) count++;
+      }}
+    }}
+    readStatEl.textContent = "已读 " + count;
+  }}
+
+  function setItemRead(rec, state) {{
+    if (rec.isRead === state) return;
+    rec.isRead = state;
+    rec.li.classList.toggle("read", state);
+    if (state) readSet.add(rec.url);
+    else readSet.delete(rec.url);
+    saveReadSet();
+    updateReadCount();
+    if (unreadOnly) applyFilter();
+  }}
+
+  secRecords.forEach(function(secRec) {{
+    secRec.items.forEach(function(rec) {{
+      if (!rec.a) return;
+      if (rec.readBtn) {{
+        rec.readBtn.addEventListener("click", function(ev) {{
+          ev.preventDefault();
+          ev.stopPropagation();
+          setItemRead(rec, false);
+        }});
+      }}
+      rec.a.addEventListener("click", function(ev) {{
+        setItemRead(rec, true);
+        if (inTg && typeof tg.openLink === "function") {{
+          ev.preventDefault();
+          try {{ tg.openLink(rec.url); }} catch (e) {{ window.open(rec.url, "_blank", "noopener"); }}
+        }}
+      }});
+      rec.a.addEventListener("auxclick", function(ev) {{
+        if (ev.button === 1) setItemRead(rec, true);
+      }});
     }});
   }});
+  updateReadCount();
 
   var activeSrc = "all";
   var qInput = document.getElementById("q");
@@ -2781,39 +2734,40 @@ html, body {{
   var statEl = document.getElementById("match-stat");
   var noMatchEl = document.getElementById("no-match");
   var unreadToggle = document.getElementById("unread-toggle");
-  var sections = Array.from(document.querySelectorAll(".feed-sec"));
 
   function applyFilter() {{
     var kw = (qInput ? qInput.value : "").trim().toLowerCase();
     if (clearBtn) clearBtn.hidden = !kw;
     var visibleTotal = 0;
 
-    sections.forEach(function(sec) {{
-      var srcMatch = (activeSrc === "all" || sec.dataset.src === activeSrc);
-      var visibleItems = [];
-      sec.querySelectorAll(".art-item").forEach(function(li) {{
-        var unreadOk = !unreadOnly || !li.classList.contains("read");
-        var ok = srcMatch && unreadOk && (!kw || (li.dataset.q || "").indexOf(kw) !== -1);
-        li.style.display = ok ? "" : "none";
-        li.classList.remove("seg-first", "seg-last");
-        if (ok) visibleItems.push(li);
-      }});
-      if (visibleItems.length > 0) {{
-        visibleItems[0].classList.add("seg-first");
-        visibleItems[visibleItems.length - 1].classList.add("seg-last");
+    for (var i = 0; i < secRecords.length; i++) {{
+      var sr = secRecords[i];
+      var srcMatch = (activeSrc === "all" || sr.srcKey === activeSrc);
+      var firstVis = null;
+      var lastVis = null;
+      var secVisible = 0;
+
+      for (var j = 0; j < sr.items.length; j++) {{
+        var rec = sr.items[j];
+        var ok = srcMatch && (!unreadOnly || !rec.isRead) && (!kw || rec.q.indexOf(kw) !== -1);
+        rec.li.style.display = ok ? "" : "none";
+        rec.li.classList.remove("seg-first", "seg-last");
+        if (ok) {{
+          if (!firstVis) firstVis = rec.li;
+          lastVis = rec.li;
+          secVisible++;
+        }}
       }}
-      sec.style.display = visibleItems.length > 0 ? "" : "none";
-      var cntEl = sec.querySelector(".sec-cnt");
-      if (cntEl) cntEl.textContent = visibleItems.length + " 篇";
-      visibleTotal += visibleItems.length;
-    }});
+      if (firstVis) firstVis.classList.add("seg-first");
+      if (lastVis) lastVis.classList.add("seg-last");
+      sr.sec.style.display = secVisible > 0 ? "" : "none";
+      if (sr.cntEl) sr.cntEl.textContent = secVisible + " 篇";
+      visibleTotal += secVisible;
+    }}
 
     if (statEl) statEl.textContent = (kw || activeSrc !== "all" || unreadOnly) ? ("显示 " + visibleTotal + " 篇") : "";
     if (noMatchEl) noMatchEl.hidden = visibleTotal > 0;
-    updateScrollProgress();
   }}
-
-  updateReadProgress();
 
   if (unreadToggle) {{
     unreadToggle.addEventListener("click", function() {{
@@ -2873,23 +2827,20 @@ html, body {{
   }}
 
   var toTop = document.getElementById("to-top");
-  var scrollFill = document.getElementById("scroll-fill");
-  var scrollBar = scrollFill ? scrollFill.parentElement : null;
+  var controlsEl = document.getElementById("controls");
   var scrollRaf = 0;
 
-  function updateScrollProgress() {{
-    var docH = document.documentElement.scrollHeight - window.innerHeight;
-    var pct = docH > 8 ? Math.min(100, Math.max(0, (window.scrollY / docH) * 100)) : 0;
-    if (scrollFill) scrollFill.style.width = pct.toFixed(1) + "%";
-    if (scrollBar) scrollBar.classList.toggle("scrolling", pct > 0.5 && pct < 99.5);
-    if (toTop) toTop.classList.toggle("show", window.scrollY > 320);
+  function onScroll() {{
+    var y = window.scrollY;
+    if (toTop) toTop.classList.toggle("show", y > 320);
+    if (controlsEl) controlsEl.classList.toggle("stuck", y > 100);
   }}
 
   window.addEventListener("scroll", function() {{
     if (scrollRaf) return;
     scrollRaf = window.requestAnimationFrame(function() {{
       scrollRaf = 0;
-      updateScrollProgress();
+      onScroll();
     }});
   }}, {{ passive: true }});
 
@@ -2898,7 +2849,7 @@ html, body {{
       window.scrollTo({{ top: 0, behavior: "smooth" }});
     }});
   }}
-  updateScrollProgress();
+  onScroll();
 }})();
 </script>
 </body>
@@ -3017,24 +2968,7 @@ def build_telegraph_pages(
     - 每篇文章前置等宽精确时间戳 <code>[YYYY.MM.DD HH:MM]</code>，去除粗糙符号与内部 ID
     - 主人博客独立置顶且严格去重
     """
-    master_articles: list[dict] = []
-    grouped: dict[int, dict] = {}
-
-    for art in valid_articles:
-        f_id = art["feed_id"]
-        if is_master_feed(f_id, art["feed_url"]):
-            master_articles.append(art)
-            continue
-        if f_id not in grouped:
-            grouped[f_id] = {"name": art["feed_title"], "items": []}
-        grouped[f_id]["items"].append(art)
-
-    source_groups: list[dict] = []
-    if master_articles:
-        source_groups.append({"name": "主人专栏", "items": master_articles})
-    for _, data in sorted(grouped.items(), key=lambda kv: kv[0]):
-        source_groups.append(data)
-
+    source_groups = _group_articles_for_digest(valid_articles)
     body_budget = max(4096, max_page_bytes - TELEGRAPH_OVERHEAD_RESERVE)
 
     pages: list[list[dict]] = []
@@ -3429,9 +3363,13 @@ async def send_digest_dispatch(
 
         if not is_preview and valid_articles:
             art_ids = [art["id"] for art in valid_articles]
-            placeholders = ",".join("?" for _ in art_ids)
-            conn.execute(f"UPDATE articles SET is_in_digest = 1 WHERE id IN ({placeholders})", art_ids)
-            conn.commit()
+            for i in range(0, len(art_ids), 500):
+                batch = art_ids[i : i + 500]
+                placeholders = ",".join("?" for _ in batch)
+                conn.execute(
+                    f"UPDATE articles SET is_in_digest = 1 WHERE id IN ({placeholders})",
+                    batch,
+                )
 
     master_today_count = sum(
         1 for art in valid_articles if is_master_feed(art["feed_id"], art["feed_url"])
