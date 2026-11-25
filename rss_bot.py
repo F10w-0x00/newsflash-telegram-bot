@@ -437,15 +437,370 @@ def pick_next_persona() -> dict:
         return random.choice(personas)
 
 
-# ==================== 工具函数：博客判定、关键词屏蔽、消息分片 ====================
+# ==================== 工具函数：博客判定、连续序号索引、批量选择器、消息分片 ====================
 def is_master_feed(feed_id: int, feed_url: str) -> bool:
-    if feed_id == 1:
-        return True
+    if MASTER_BLOG_RSS and feed_url:
+        if feed_url.strip().rstrip("/").lower() == MASTER_BLOG_RSS.rstrip("/").lower():
+            return True
     if MASTER_BLOG_URL and feed_url:
         norm_master = MASTER_BLOG_URL.rstrip("/").lower()
         if norm_master and norm_master in feed_url.lower():
             return True
-    return False
+    return feed_id == 1 and not MASTER_BLOG_URL and not MASTER_BLOG_RSS
+
+
+def list_feeds_indexed(conn: sqlite3.Connection | None = None) -> list[dict]:
+    """
+    核心架构分层：分离「不可变数据库主键 id」与「用户可见连续序号 idx (1..N)」。
+    - 主人博客始终置顶第 1 位，其余按入库顺序稳定排列；
+    - 删除任意订阅后自动连续重排为 1..N，绝不跳号，也不篡改外键主键。
+    """
+    sql = "SELECT id, title, url, consecutive_failures, last_error FROM feeds ORDER BY id ASC"
+    if conn is not None:
+        rows = conn.execute(sql).fetchall()
+    else:
+        with get_db() as c:
+            rows = c.execute(sql).fetchall()
+
+    items = []
+    for r in rows:
+        is_m = is_master_feed(r["id"], r["url"])
+        items.append(
+            {
+                "id": r["id"],
+                "title": r["title"],
+                "url": r["url"],
+                "is_master": is_m,
+                "consecutive_failures": r["consecutive_failures"] or 0,
+                "last_error": r["last_error"] or "",
+            }
+        )
+    items.sort(key=lambda x: (0 if x["is_master"] else 1, x["id"]))
+    for pos, item in enumerate(items, start=1):
+        item["idx"] = pos
+    return items
+
+
+def list_filters_indexed(conn: sqlite3.Connection | None = None) -> list[dict]:
+    """返回按连续源序号排序、且规则序号严格连续 (1..K) 的屏蔽规则列表"""
+    if conn is not None:
+        feeds = list_feeds_indexed(conn)
+        rows = conn.execute(
+            "SELECT id, feed_id, keyword FROM feed_filters ORDER BY feed_id ASC, id ASC"
+        ).fetchall()
+    else:
+        with get_db() as c:
+            feeds = list_feeds_indexed(c)
+            rows = c.execute(
+                "SELECT id, feed_id, keyword FROM feed_filters ORDER BY feed_id ASC, id ASC"
+            ).fetchall()
+
+    feed_by_id = {f["id"]: f for f in feeds}
+    items = []
+    for r in rows:
+        f_info = feed_by_id.get(r["feed_id"])
+        items.append(
+            {
+                "id": r["id"],
+                "feed_id": r["feed_id"],
+                "feed_idx": f_info["idx"] if f_info else 999999,
+                "feed_title": f_info["title"] if f_info else "已移除源",
+                "keyword": r["keyword"],
+            }
+        )
+    items.sort(key=lambda x: (x["feed_idx"], x["id"]))
+    for pos, item in enumerate(items, start=1):
+        item["idx"] = pos
+    return items
+
+
+def delete_feeds_by_db_ids(feed_ids: list[int]) -> list[dict]:
+    """单事务原子批量移除订阅源及其关联文章与屏蔽规则"""
+    clean_ids = list(dict.fromkeys(int(fid) for fid in feed_ids))
+    if not clean_ids:
+        return []
+    with get_db() as conn:
+        indexed_before = {f["id"]: f for f in list_feeds_indexed(conn)}
+        removed = [indexed_before[fid] for fid in clean_ids if fid in indexed_before]
+        if not removed:
+            return []
+        target_ids = [f["id"] for f in removed]
+        placeholders = ",".join("?" for _ in target_ids)
+        conn.execute(f"DELETE FROM feed_filters WHERE feed_id IN ({placeholders})", target_ids)
+        conn.execute(f"DELETE FROM articles WHERE feed_id IN ({placeholders})", target_ids)
+        conn.execute(f"DELETE FROM feeds WHERE id IN ({placeholders})", target_ids)
+    return removed
+
+
+def delete_filters_by_db_ids(rule_ids: list[int]) -> list[dict]:
+    """单事务原子批量解除屏蔽规则"""
+    clean_ids = list(dict.fromkeys(int(rid) for rid in rule_ids))
+    if not clean_ids:
+        return []
+    with get_db() as conn:
+        indexed_before = {r["id"]: r for r in list_filters_indexed(conn)}
+        removed = [indexed_before[rid] for rid in clean_ids if rid in indexed_before]
+        if not removed:
+            return []
+        target_ids = [r["id"] for r in removed]
+        placeholders = ",".join("?" for _ in target_ids)
+        conn.execute(f"DELETE FROM feed_filters WHERE id IN ({placeholders})", target_ids)
+    return removed
+
+
+def delete_targets_by_db_ids(target_ids: list[int]) -> list[dict]:
+    """单事务原子批量删除日程倒数"""
+    clean_ids = list(dict.fromkeys(int(tid) for tid in target_ids))
+    if not clean_ids:
+        return []
+    with get_db() as conn:
+        placeholders = ",".join("?" for _ in clean_ids)
+        rows = conn.execute(
+            f"SELECT id, title, target_date FROM countdown_targets WHERE id IN ({placeholders}) ORDER BY target_date ASC, id ASC",
+            clean_ids,
+        ).fetchall()
+        if not rows:
+            return []
+        conn.execute(f"DELETE FROM countdown_targets WHERE id IN ({placeholders})", clean_ids)
+        return [{"id": r["id"], "title": r["title"], "target_date": r["target_date"]} for r in rows]
+
+
+def _parse_range_or_int(token: str) -> list[int] | None:
+    """解析单个序号或区间（如 5 / #5 / 10-14 / 10~14 / 10..14）"""
+    tok = (token or "").strip().lstrip("#")
+    if not tok:
+        return None
+    if tok.isdigit():
+        val = int(tok)
+        return [val] if val >= 1 else None
+    for sep in ("..", "-", "~", "—"):
+        if sep in tok:
+            parts = tok.split(sep, 1)
+            if len(parts) == 2 and parts[0].strip().isdigit() and parts[1].strip().isdigit():
+                a, b = int(parts[0].strip()), int(parts[1].strip())
+                lo, hi = (a, b) if a <= b else (b, a)
+                if lo >= 1 and (hi - lo) <= 200:
+                    return list(range(lo, hi + 1))
+    return None
+
+
+def _tokenize_batch_args(raw_text: str, cmd_name: str) -> list[str]:
+    """从单行或多行指令消息中提取全部参数，自动剔除重复出现的 /cmd 与分隔符"""
+    if not raw_text:
+        return []
+    cleaned = raw_text.replace(",", " ").replace("，", " ").replace(";", " ").replace("、", " ")
+    prefix = f"/{cmd_name.lower()}"
+    tokens: list[str] = []
+    for raw in cleaned.split():
+        tok = raw.strip().strip("<>\"'()")
+        if not tok:
+            continue
+        low = tok.lower()
+        if low == prefix or low.startswith(prefix + "@"):
+            continue
+        tokens.append(tok)
+    return tokens
+
+
+def resolve_feed_selectors(
+    raw_text: str,
+    feeds: list[dict],
+    cmd_name: str = "del",
+) -> tuple[list[dict], list[str], bool]:
+    """
+    统一智能解析订阅源选择器：
+    支持 连续序号 (3 5 8)、区间 (10-12)、多行重复 /del、规范 URL、以及名称关键词匹配。
+    返回 (matched_feeds, unmatched_tokens, used_fuzzy_multi)。
+    """
+    tokens = _tokenize_batch_args(raw_text, cmd_name)
+    if not tokens:
+        return [], [], False
+
+    by_idx = {f["idx"]: f for f in feeds}
+    matched: list[dict] = []
+    seen_ids: set[int] = set()
+    unmatched: list[str] = []
+    used_fuzzy_multi = False
+
+    def _add(f: dict) -> None:
+        if f["id"] not in seen_ids:
+            seen_ids.add(f["id"])
+            matched.append(f)
+
+    for tok in tokens:
+        nums = _parse_range_or_int(tok)
+        if nums is not None:
+            hit_any = False
+            for n in nums:
+                if n in by_idx:
+                    _add(by_idx[n])
+                    hit_any = True
+            if not hit_any:
+                unmatched.append(tok)
+            continue
+
+        # 精确 URL 或规范化 URL 匹配
+        norm_tok = normalize_feed_url(tok).lower() if is_supported_feed_url(tok) else ""
+        if norm_tok:
+            url_hits = [f for f in feeds if f["url"].lower() == norm_tok]
+            if url_hits:
+                for f in url_hits:
+                    _add(f)
+                continue
+
+        # 精确标题匹配（不区分大小写）
+        low_tok = tok.lower()
+        exact_hits = [f for f in feeds if f["title"].strip().lower() == low_tok]
+        if exact_hits:
+            for f in exact_hits:
+                _add(f)
+            continue
+
+        # 模糊名称或链接子串匹配
+        fuzzy_hits = [
+            f for f in feeds if low_tok in f["title"].lower() or low_tok in f["url"].lower()
+        ]
+        if fuzzy_hits:
+            if len(fuzzy_hits) >= 2:
+                used_fuzzy_multi = True
+            for f in fuzzy_hits:
+                _add(f)
+        else:
+            unmatched.append(tok)
+
+    matched.sort(key=lambda x: x["idx"])
+    return matched, unmatched, used_fuzzy_multi
+
+
+def resolve_block_target_feeds(selector: str, feeds: list[dict]) -> list[dict]:
+    """解析 /block 目标源选择器：支持 * / all / 全部、逗号/区间序号 (8,14 / 1-3) 或源名称"""
+    sel = (selector or "").strip()
+    if not sel:
+        return []
+    if sel.lower() in ("*", "all", "全部"):
+        return list(feeds)
+    matched, _, _ = resolve_feed_selectors(sel, feeds, cmd_name="block")
+    return matched
+
+
+def resolve_filter_selectors(
+    raw_text: str,
+    filters: list[dict],
+    feeds: list[dict],
+) -> tuple[list[dict], list[str]]:
+    """
+    解析 /unblock 规则选择器：
+    1) 全部为连续序号或区间：/unblock 1 3 / 2-5 / 多行 /unblock ...
+    2) 源选择器 + 关键词：/unblock 8 招聘 相亲 或 /unblock V2EX 招聘
+    """
+    tokens = _tokenize_batch_args(raw_text, "unblock")
+    if not tokens:
+        return [], []
+
+    by_idx = {r["idx"]: r for r in filters}
+    # 模式 1：所有 token 均为数字或区间 -> 按连续规则序号批量解除
+    if all(_parse_range_or_int(t) is not None for t in tokens):
+        matched: list[dict] = []
+        seen: set[int] = set()
+        unmatched: list[str] = []
+        for t in tokens:
+            nums = _parse_range_or_int(t) or []
+            hit = False
+            for n in nums:
+                if n in by_idx:
+                    rule = by_idx[n]
+                    if rule["id"] not in seen:
+                        seen.add(rule["id"])
+                        matched.append(rule)
+                    hit = True
+            if not hit:
+                unmatched.append(t)
+        return matched, unmatched
+
+    # 模式 2：首个参数为源（序号/名称/*），后续参数为关键词
+    if len(tokens) >= 2:
+        target_feeds = resolve_block_target_feeds(tokens[0], feeds)
+        if target_feeds:
+            target_fids = {f["id"] for f in target_feeds}
+            kws_lower = [k.lower() for k in tokens[1:]]
+            matched = [
+                r
+                for r in filters
+                if r["feed_id"] in target_fids and r["keyword"].strip().lower() in kws_lower
+            ]
+            if matched:
+                return matched, []
+            return [], tokens[1:]
+
+    # 模式 3：直接按关键词名精确匹配任意源
+    kws_lower = [t.lower() for t in tokens]
+    matched = [r for r in filters if r["keyword"].strip().lower() in kws_lower]
+    if matched:
+        return matched, []
+    return [], tokens
+
+
+def resolve_target_selectors(raw_text: str, targets: list[dict]) -> tuple[list[dict], list[str]]:
+    """解析 /deltarget 批量选择器：支持日程名称（多行/逗号）或连续位置序号 (1 2 / 1-3)"""
+    lines = [ln.strip() for ln in (raw_text or "").splitlines() if ln.strip()]
+    entries: list[str] = []
+    for ln in lines:
+        low = ln.lower()
+        if low == "/deltarget" or low.startswith("/deltarget@"):
+            continue
+        if low.startswith("/deltarget "):
+            ln = ln[11:].strip()
+        elif low.startswith("/deltarget@"):
+            parts = ln.split(None, 1)
+            ln = parts[1].strip() if len(parts) > 1 else ""
+        if ln:
+            entries.append(ln)
+    if not entries:
+        return [], []
+
+    # 如果整个输入只是纯序号/区间（如 "1 2" 或 "1-2"），按位置批量解析
+    flat_tokens = _tokenize_batch_args(raw_text, "deltarget")
+    if flat_tokens and all(_parse_range_or_int(t) is not None for t in flat_tokens):
+        matched: list[dict] = []
+        seen: set[int] = set()
+        unmatched: list[str] = []
+        for t in flat_tokens:
+            hit = False
+            for n in _parse_range_or_int(t) or []:
+                if 1 <= n <= len(targets):
+                    item = targets[n - 1]
+                    if item["id"] not in seen:
+                        seen.add(item["id"])
+                        matched.append(item)
+                    hit = True
+            if not hit:
+                unmatched.append(t)
+        return matched, unmatched
+
+    # 否则按行/逗号解析名称（兼容带空格的事项名）
+    terms: list[str] = []
+    for ent in entries:
+        for seg in ent.replace("，", ",").replace("；", ",").replace(";", ",").split(","):
+            s = seg.strip()
+            if s:
+                terms.append(s)
+
+    matched = []
+    seen = set()
+    unmatched = []
+    for term in terms:
+        low = term.lower()
+        hit = [t for t in targets if t["title"].strip().lower() == low]
+        if not hit:
+            hit = [t for t in targets if low in t["title"].lower()]
+        if hit:
+            for item in hit:
+                if item["id"] not in seen:
+                    seen.add(item["id"])
+                    matched.append(item)
+        else:
+            unmatched.append(term)
+    return matched, unmatched
 
 
 def load_filters_map(conn: sqlite3.Connection) -> dict[int, list[str]]:
@@ -1178,9 +1533,15 @@ async def get_master_blog_stats(
         logger.warning("拉取主人博客 RSS 失败（%s），降级使用本地缓存核算", res.error)
         try:
             with get_db() as conn:
-                rows = conn.execute(
-                    "SELECT title, published_at FROM articles WHERE feed_id = 1 ORDER BY published_at DESC"
-                ).fetchall()
+                master_feed = next((f for f in list_feeds_indexed(conn) if f["is_master"]), None)
+                rows = (
+                    conn.execute(
+                        "SELECT title, published_at FROM articles WHERE feed_id = ? ORDER BY published_at DESC",
+                        (master_feed["id"],),
+                    ).fetchall()
+                    if master_feed
+                    else []
+                )
             for r in rows:
                 try:
                     dt = datetime.strptime(r["published_at"], "%Y-%m-%d %H:%M:%S").replace(
@@ -1380,21 +1741,21 @@ HELP_TEXT = (
     "• <code>/menu</code> - 打开实时控制中心面板\n"
     "• <code>/poll</code> - 立即并发抓取全部订阅源\n"
     "• <code>/status</code> - 查看运行状态、源健康度与下次推送倒计时\n\n"
-    "<b>三、 订阅管理</b>\n"
+    "<b>三、 订阅管理（自动连续编号 1..N，永不跳号）</b>\n"
     "• <code>/list</code> - 查看订阅列表与健康状态（主人博客置顶第 1 位）\n"
-    "• <code>/add &lt;URL&gt;</code> - 添加订阅（支持 RSS/Atom、<code>rsshub://路由</code>、<code>bgm://groups</code> 或 Bangumi 链接）\n"
-    "• <code>/del &lt;编号&gt;</code> - 取消指定订阅及关联屏蔽规则\n"
+    "• <code>/add &lt;URL...&gt;</code> - 支持单条/多行批量添加（RSS/Atom、<code>rsshub://</code>、<code>bgm://groups</code>）\n"
+    "• <code>/del &lt;序号/区间/名称...&gt;</code> - 支持批量移除（如 <code>/del 3 5</code>、<code>/del 10-12</code> 或 <code>/del 源名</code>）\n"
     "• <code>/export</code> - 导出标准 .opml 订阅文件\n"
     "• <b>直接发送 .opml 文件</b> - 并发探测连通性并批量导入\n\n"
     "<b>四、 日程倒数看板</b>\n"
     "• <code>/targets</code> - 查看进行中的日程倒数（过期自动清理）\n"
     "• <code>/target &lt;日期&gt; &lt;事项&gt;</code> - 新增或更新日程目标\n"
     "  <i>例：<code>/target 2026-12-20 期末考试</code></i>\n"
-    "• <code>/deltarget &lt;事项名称&gt;</code> - 手动移除指定日程\n\n"
-    "<b>五、 关键词屏蔽</b>\n"
+    "• <code>/deltarget &lt;事项或序号...&gt;</code> - 手动移除一条或多条日程\n\n"
+    "<b>五、 关键词屏蔽（规则自动连续编号 #1..#N）</b>\n"
     "• <code>/blocklist</code> - 查看当前屏蔽规则列表\n"
-    "• <code>/block &lt;源编号&gt; &lt;关键词...&gt;</code> - 添加屏蔽词并追溯清理历史缓存\n"
-    "• <code>/unblock &lt;规则ID&gt;</code> 或 <code>/unblock &lt;源编号&gt; &lt;关键词&gt;</code> - 解除屏蔽\n\n"
+    "• <code>/block &lt;源序号/名称/*&gt; &lt;词...&gt;</code> - 添加屏蔽词并追溯清理历史缓存\n"
+    "• <code>/unblock &lt;规则序号/区间...&gt;</code> 或 <code>/unblock &lt;源&gt; &lt;词&gt;</code> - 批量解除屏蔽\n\n"
     "<i>全天后台静默轮询采集；每晚 22:00 准时为主人送达精编晚报。</i>"
 )
 
@@ -1410,15 +1771,15 @@ def get_bot_commands() -> list[BotCommand]:
         BotCommand("poll", "运维 · 立即抓取全部订阅"),
         BotCommand("status", "运维 · 系统状态与源健康度"),
         BotCommand("list", "订阅 · 查看已订阅博客列表"),
-        BotCommand("add", "订阅 · 添加源 (/add URL)"),
-        BotCommand("del", "订阅 · 移除源 (/del 编号)"),
+        BotCommand("add", "订阅 · 单个或批量添加 (/add URL)"),
+        BotCommand("del", "订阅 · 单个或批量移除 (/del 序号/区间/名称)"),
         BotCommand("export", "订阅 · 导出 OPML 备份文件"),
         BotCommand("targets", "日程 · 查看日程倒数看板"),
         BotCommand("target", "日程 · 添加日程 (/target 日期 事项)"),
-        BotCommand("deltarget", "日程 · 删除日程 (/deltarget 事项)"),
+        BotCommand("deltarget", "日程 · 单个或批量删除日程"),
         BotCommand("blocklist", "屏蔽 · 查看关键词屏蔽列表"),
-        BotCommand("block", "屏蔽 · 添加屏蔽词 (/block 源ID 词)"),
-        BotCommand("unblock", "屏蔽 · 解除屏蔽 (/unblock 规则ID)"),
+        BotCommand("block", "屏蔽 · 添加屏蔽词 (/block 源 词)"),
+        BotCommand("unblock", "屏蔽 · 批量解除屏蔽 (/unblock 序号)"),
         BotCommand("help", "帮助 · 完整指令与交互指南"),
     ]
 
@@ -1433,6 +1794,21 @@ def _short_label(text: str, max_len: int = 15) -> str:
 def _clear_pending(context: ContextTypes.DEFAULT_TYPE | None) -> None:
     if context and getattr(context, "user_data", None) is not None:
         context.user_data.pop("pending_action", None)
+
+
+def _get_fdel_selection(context: ContextTypes.DEFAULT_TYPE | None) -> set[int]:
+    if not context or getattr(context, "user_data", None) is None:
+        return set()
+    sel = context.user_data.get("fdel_sel")
+    if not isinstance(sel, set):
+        sel = set(sel) if isinstance(sel, (list, tuple)) else set()
+        context.user_data["fdel_sel"] = sel
+    return sel
+
+
+def _clear_fdel_selection(context: ContextTypes.DEFAULT_TYPE | None) -> None:
+    if context and getattr(context, "user_data", None) is not None:
+        context.user_data.pop("fdel_sel", None)
 
 
 def _set_pending(context: ContextTypes.DEFAULT_TYPE, action_type: str, **extra) -> None:
@@ -1459,11 +1835,9 @@ def _collect_system_snapshot(context: ContextTypes.DEFAULT_TYPE | None = None) -
     since_24h_str = (now - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
 
     with get_db() as conn:
-        feed_count = conn.execute("SELECT COUNT(*) FROM feeds").fetchone()[0]
-        unhealthy = conn.execute(
-            "SELECT id, title, consecutive_failures, last_error "
-            "FROM feeds WHERE consecutive_failures >= 2 ORDER BY id ASC"
-        ).fetchall()
+        indexed_feeds = list_feeds_indexed(conn)
+        feed_count = len(indexed_feeds)
+        unhealthy = [f for f in indexed_feeds if f["consecutive_failures"] >= 2]
         art_total = conn.execute("SELECT COUNT(*) FROM articles").fetchone()[0]
         raw_24h = conn.execute(
             "SELECT feed_id, title FROM articles WHERE published_at >= ?", (since_24h_str,)
@@ -1610,10 +1984,7 @@ def build_digests_panel() -> tuple[str, InlineKeyboardMarkup]:
 
 
 def build_feeds_panel(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
-    with get_db() as conn:
-        feeds = conn.execute(
-            "SELECT id, title, url, consecutive_failures, last_error FROM feeds ORDER BY id ASC"
-        ).fetchall()
+    feeds = list_feeds_indexed()
 
     total = len(feeds)
     if total == 0:
@@ -1639,20 +2010,20 @@ def build_feeds_panel(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
     lines = [f"<b>订阅管理（共 {total} 源{page_suffix}）</b>", ""]
     for f in slice_feeds:
         badges = []
-        if is_master_feed(f["id"], f["url"]):
+        if f["is_master"]:
             badges.append("主人博客")
-        if (f["consecutive_failures"] or 0) >= 2:
+        if f["consecutive_failures"] >= 2:
             badges.append(f"异常 {f['consecutive_failures']} 次")
         badge_str = f" <i>({' · '.join(badges)})</i>" if badges else ""
-        lines.append(f"• <b>[{f['id']}]</b> {html.escape(f['title'])}{badge_str}")
+        lines.append(f"• <b>[{f['idx']}]</b> {html.escape(f['title'])}{badge_str}")
         lines.append(f"  <code>{html.escape(f['url'])}</code>")
     lines.append("")
-    lines.append("<i>也支持直接发送 .opml 文件批量导入。</i>")
+    lines.append("<i>编号始终连续自动重排；支持多选移除、多行 /add 与 /del 区间批量操作。</i>")
 
     rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton("添加订阅源", callback_data="i:add_feed"),
-            InlineKeyboardButton("移除订阅源", callback_data=f"p:fdel:{page}"),
+            InlineKeyboardButton("多选移除订阅", callback_data=f"p:fdel:{page}"),
         ],
         [
             InlineKeyboardButton("导出 OPML", callback_data="a:export"),
@@ -1665,13 +2036,18 @@ def build_feeds_panel(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
     return "\n".join(lines), InlineKeyboardMarkup(rows)
 
 
-def build_feeds_del_panel(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
-    with get_db() as conn:
-        feeds = conn.execute("SELECT id, title, url FROM feeds ORDER BY id ASC").fetchall()
+def build_feeds_del_panel(
+    page: int = 0,
+    selected_ids: set[int] | None = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    feeds = list_feeds_indexed()
 
     total = len(feeds)
     if total == 0:
         return build_feeds_panel(0)
+
+    valid_ids = {f["id"] for f in feeds}
+    sel = {fid for fid in (selected_ids or set()) if fid in valid_ids}
 
     total_pages = max(1, (total + PANEL_FEEDS_PAGE_SIZE - 1) // PANEL_FEEDS_PAGE_SIZE)
     page = max(0, min(page, total_pages - 1))
@@ -1679,52 +2055,67 @@ def build_feeds_del_panel(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
     slice_feeds = feeds[start : start + PANEL_FEEDS_PAGE_SIZE]
 
     page_suffix = f"（第 {page + 1}/{total_pages} 页）" if total_pages > 1 else ""
+    sel_hint = f"已勾选 <b>{len(sel)}</b> 个订阅源" if sel else "可跨页连续勾选多个订阅源后统一移除"
     text = (
-        f"<b>移除订阅源{page_suffix}</b>\n\n"
-        "请点击要移除的订阅源（进入二次确认，不会误删）："
+        f"<b>多选移除订阅源{page_suffix}</b>\n\n"
+        f"{sel_hint}（也支持直接发送如 <code>/del 3 5</code> 或 <code>/del 10-12</code>）："
     )
     rows: list[list[InlineKeyboardButton]] = []
     pair: list[InlineKeyboardButton] = []
     for f in slice_feeds:
-        lbl = f"[{f['id']}] {_short_label(f['title'], 13)}"
-        pair.append(InlineKeyboardButton(lbl, callback_data=f"p:fdel_cf:{f['id']}:{page}"))
+        is_sel = f["id"] in sel
+        mark = "[已选] " if is_sel else ""
+        lbl = f"{mark}[{f['idx']}] {_short_label(f['title'], 10 if is_sel else 13)}"
+        pair.append(InlineKeyboardButton(lbl, callback_data=f"p:ftog:{f['id']}:{page}"))
         if len(pair) == 2:
             rows.append(pair)
             pair = []
     if pair:
         rows.append(pair)
+    if sel:
+        rows.append(
+            [
+                InlineKeyboardButton(f"批量移除已选 ({len(sel)})", callback_data=f"p:fdel_cf:{page}"),
+                InlineKeyboardButton("清空已选", callback_data=f"p:fclr:{page}"),
+            ]
+        )
     if total_pages > 1:
         rows.append(_build_pagination_row("p:fdel", page, total_pages))
     rows.append([InlineKeyboardButton("返回订阅管理", callback_data=f"p:feeds:{page}")])
     return text, InlineKeyboardMarkup(rows)
 
 
-def build_feed_del_confirm_panel(feed_id: int, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
-    with get_db() as conn:
-        row = conn.execute("SELECT id, title, url FROM feeds WHERE id = ?", (feed_id,)).fetchone()
-    if not row:
+def build_feeds_del_confirm_panel(
+    selected_ids: set[int] | list[int],
+    page: int = 0,
+) -> tuple[str, InlineKeyboardMarkup]:
+    feeds = list_feeds_indexed()
+    sel_set = set(selected_ids)
+    targets = [f for f in feeds if f["id"] in sel_set]
+    if not targets:
         return build_feeds_panel(page)
 
-    warn = (
-        "\n\n<b>注意：该源为主人博客置顶源，请确认是否移除。</b>"
-        if is_master_feed(row["id"], row["url"])
-        else ""
-    )
-    text = (
-        "<b>确认移除订阅源</b>\n\n"
-        f"<b>[{row['id']}]</b> {html.escape(row['title'])}\n"
-        f"<code>{html.escape(row['url'])}</code>\n\n"
-        f"移除后将同时清理该源的历史缓存文章与关联屏蔽规则。{warn}"
-    )
+    has_master = any(f["is_master"] for f in targets)
+    lines = [f"<b>确认批量移除 {len(targets)} 个订阅源</b>", ""]
+    for f in targets[:15]:
+        m_tag = " <i>(主人博客)</i>" if f["is_master"] else ""
+        lines.append(f"• <b>[{f['idx']}]</b> {html.escape(f['title'])}{m_tag}")
+    if len(targets) > 15:
+        lines.append(f"• ... 其余 {len(targets) - 15} 个订阅源")
+    lines.append("")
+    lines.append("移除后将同时清理对应历史缓存与关联屏蔽规则，剩余订阅会自动连续重新编号。")
+    if has_master:
+        lines.append("\n<b>注意：本次选中了主人博客置顶源，请务必确认。</b>")
+
     kb = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("确认移除", callback_data=f"p:fdel_ok:{feed_id}:{page}"),
-                InlineKeyboardButton("取消", callback_data=f"p:fdel:{page}"),
+                InlineKeyboardButton(f"确认移除 ({len(targets)})", callback_data=f"p:fdel_ok:{page}"),
+                InlineKeyboardButton("取消返回", callback_data=f"p:fdel:{page}"),
             ]
         ]
     )
-    return text, kb
+    return "\n".join(lines), kb
 
 
 def build_targets_panel() -> tuple[str, InlineKeyboardMarkup]:
@@ -1804,11 +2195,7 @@ def build_target_del_confirm_panel(target_id: int) -> tuple[str, InlineKeyboardM
 
 
 def build_filters_panel(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
-    with get_db() as conn:
-        feeds = conn.execute("SELECT id, title FROM feeds ORDER BY id ASC").fetchall()
-        rows = conn.execute(
-            "SELECT id, feed_id, keyword FROM feed_filters ORDER BY feed_id ASC, id ASC"
-        ).fetchall()
+    rows = list_filters_indexed()
 
     total = len(rows)
     if total == 0:
@@ -1830,17 +2217,20 @@ def build_filters_panel(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
     start = page * PANEL_FILTERS_PAGE_SIZE
     slice_rows = rows[start : start + PANEL_FILTERS_PAGE_SIZE]
 
-    feed_map = {f["id"]: f["title"] for f in feeds}
-    grouped: dict[int, list[tuple[int, str]]] = {}
+    grouped: dict[int, tuple[str, list[tuple[int, str]]]] = {}
     for r in slice_rows:
-        grouped.setdefault(r["feed_id"], []).append((r["id"], r["keyword"]))
+        f_idx = r["feed_idx"]
+        if f_idx not in grouped:
+            grouped[f_idx] = (r["feed_title"], [])
+        grouped[f_idx][1].append((r["idx"], r["keyword"]))
 
     page_suffix = f" · 第 {page + 1}/{total_pages} 页" if total_pages > 1 else ""
     lines = [f"<b>关键词屏蔽过滤（共 {total} 条{page_suffix}）</b>", ""]
-    for fid in sorted(grouped.keys()):
-        f_title = feed_map.get(fid, f"未知源 (ID {fid})")
-        kw_items = [f"<code>{html.escape(kw)}</code> (ID:{rid})" for rid, kw in grouped[fid]]
-        lines.append(f"<b>[{fid}] {html.escape(f_title)}</b>\n  " + "，".join(kw_items))
+    for f_idx in sorted(grouped.keys()):
+        f_title, kw_list = grouped[f_idx]
+        kw_items = [f"#{r_idx} <code>{html.escape(kw)}</code>" for r_idx, kw in kw_list]
+        lines.append(f"<b>[{f_idx}] {html.escape(f_title)}</b>\n  " + "，".join(kw_items))
+    lines.append("\n<i>支持直接批量解除：如 <code>/unblock 1 3</code> 或 <code>/unblock 1-4</code>。</i>")
 
     btn_rows: list[list[InlineKeyboardButton]] = [
         [
@@ -1855,8 +2245,7 @@ def build_filters_panel(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
 
 
 def build_filter_pick_feed_panel(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
-    with get_db() as conn:
-        feeds = conn.execute("SELECT id, title FROM feeds ORDER BY id ASC").fetchall()
+    feeds = list_feeds_indexed()
 
     total = len(feeds)
     if total == 0:
@@ -1874,7 +2263,7 @@ def build_filter_pick_feed_panel(page: int = 0) -> tuple[str, InlineKeyboardMark
     rows: list[list[InlineKeyboardButton]] = []
     pair: list[InlineKeyboardButton] = []
     for f in slice_feeds:
-        lbl = f"[{f['id']}] {_short_label(f['title'], 13)}"
+        lbl = f"[{f['idx']}] {_short_label(f['title'], 13)}"
         pair.append(InlineKeyboardButton(lbl, callback_data=f"i:add_block:{f['id']}"))
         if len(pair) == 2:
             rows.append(pair)
@@ -1888,11 +2277,7 @@ def build_filter_pick_feed_panel(page: int = 0) -> tuple[str, InlineKeyboardMark
 
 
 def build_filters_rem_panel(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
-    with get_db() as conn:
-        feeds = conn.execute("SELECT id, title FROM feeds ORDER BY id ASC").fetchall()
-        rows = conn.execute(
-            "SELECT id, feed_id, keyword FROM feed_filters ORDER BY feed_id ASC, id ASC"
-        ).fetchall()
+    rows = list_filters_indexed()
 
     total = len(rows)
     if total == 0:
@@ -1902,18 +2287,17 @@ def build_filters_rem_panel(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
     page = max(0, min(page, total_pages - 1))
     start = page * PANEL_FILTERS_PAGE_SIZE
     slice_rows = rows[start : start + PANEL_FILTERS_PAGE_SIZE]
-    feed_map = {f["id"]: f["title"] for f in feeds}
 
     page_suffix = f"（第 {page + 1}/{total_pages} 页）" if total_pages > 1 else ""
     text = f"<b>解除屏蔽词{page_suffix}</b>\n\n直接点击下方规则即可立即解除："
     btn_rows: list[list[InlineKeyboardButton]] = []
     for r in slice_rows:
-        f_short = _short_label(feed_map.get(r["feed_id"], f"源{r['feed_id']}"), 12)
-        kw_short = _short_label(r["keyword"], 14)
+        f_short = _short_label(r["feed_title"], 11)
+        kw_short = _short_label(r["keyword"], 13)
         btn_rows.append(
             [
                 InlineKeyboardButton(
-                    f"解除 · {f_short}: {kw_short}",
+                    f"解除 #{r['idx']} · {f_short}: {kw_short}",
                     callback_data=f"p:frem_ok:{r['id']}:{page}",
                 )
             ]
@@ -1947,7 +2331,7 @@ def build_status_text(context: ContextTypes.DEFAULT_TYPE | None = None) -> str:
         lines.append("<b>近期连续拉取异常的订阅源：</b>")
         for row in unhealthy:
             lines.append(
-                f"• [{row['id']}] {html.escape(row['title'])} "
+                f"• [{row['idx']}] {html.escape(row['title'])} "
                 f"（连续失败 {row['consecutive_failures']} 次：{html.escape(row['last_error'] or '未知异常')}）"
             )
     return "\n".join(lines)
@@ -2052,10 +2436,12 @@ def _format_poll_summary_html(summary: dict) -> str:
         f"• 总耗时：{summary['elapsed_sec']:.2f} 秒",
     ]
     if summary["failed_feeds"]:
+        idx_map = {f["id"]: f["idx"] for f in list_feeds_indexed()}
         lines.append("")
         lines.append("<b>拉取异常列表：</b>")
         for fid, title, err in summary["failed_feeds"][:8]:
-            lines.append(f"• [{fid}] {html.escape(title)}：<code>{html.escape(err)}</code>")
+            disp_idx = idx_map.get(fid, fid)
+            lines.append(f"• [{disp_idx}] {html.escape(title)}：<code>{html.escape(err)}</code>")
     return "\n".join(lines)
 
 
@@ -2120,9 +2506,11 @@ async def _execute_add_feed(
             )
             conn.commit()
 
+        idx_map = {f["id"]: f["idx"] for f in list_feeds_indexed()}
+        disp_idx = idx_map.get(feed_id, feed_id)
         await msg.edit_text(
             f"已为主人添加订阅源：\n\n"
-            f"<b>[{feed_id}]</b> {html.escape(title)}\n"
+            f"<b>[{disp_idx}]</b> {html.escape(title)}\n"
             f"<code>{html.escape(canonical_url)}</code>\n\n"
             f"<i>已同步收录过去 24 小时内的 {inserted_count} 篇最新文章，将在今晚 {EVENING_DIGEST_HOUR:02d}:{EVENING_DIGEST_MINUTE:02d} 晚报中呈现。</i>",
             parse_mode=ParseMode.HTML,
@@ -2211,10 +2599,12 @@ async def _execute_add_feeds_batch(
         lines.append(f"• 添加失败：{len(failed_items)} 个源")
 
     if added_items:
+        idx_map = {f["id"]: f["idx"] for f in list_feeds_indexed()}
         lines.append("")
         lines.append("<b>新增清单：</b>")
         for fid, title, art_cnt in added_items:
-            lines.append(f"• <b>[{fid}]</b> {html.escape(title)}（24h 新文 {art_cnt} 篇）")
+            disp_idx = idx_map.get(fid, fid)
+            lines.append(f"• <b>[{disp_idx}]</b> {html.escape(title)}（24h 新文 {art_cnt} 篇）")
     if failed_items:
         lines.append("")
         lines.append("<b>失败明细：</b>")
@@ -2257,10 +2647,7 @@ async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await auth_check(update):
         return
     _clear_pending(context)
-    with get_db() as conn:
-        feeds = conn.execute(
-            "SELECT id, title, url, consecutive_failures, last_error FROM feeds ORDER BY id ASC"
-        ).fetchall()
+    feeds = list_feeds_indexed()
 
     if not feeds:
         kb = InlineKeyboardMarkup(
@@ -2278,19 +2665,19 @@ async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
 
-    blocks = [f"<b>已订阅博客列表（共 {len(feeds)} 源）：</b>"]
+    blocks = [f"<b>已订阅博客列表（共 {len(feeds)} 源，编号连续 1-{len(feeds)}）：</b>"]
     for f in feeds:
         badges = []
-        if is_master_feed(f["id"], f["url"]):
+        if f["is_master"]:
             badges.append("主人博客")
-        if (f["consecutive_failures"] or 0) >= 2:
+        if f["consecutive_failures"] >= 2:
             badges.append(f"连续异常 {f['consecutive_failures']} 次")
         badge_str = f" <i>({' · '.join(badges)})</i>" if badges else ""
         entry_text = (
-            f"<b>[{f['id']}]</b> {html.escape(f['title'])}{badge_str}\n"
+            f"<b>[{f['idx']}]</b> {html.escape(f['title'])}{badge_str}\n"
             f"<code>{html.escape(f['url'])}</code>"
         )
-        if (f["consecutive_failures"] or 0) >= 2 and f["last_error"]:
+        if f["consecutive_failures"] >= 2 and f["last_error"]:
             entry_text += f"\n<i>最近错误：{html.escape(f['last_error'])}</i>"
         blocks.append(entry_text)
 
@@ -2298,7 +2685,7 @@ async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         [
             [
                 InlineKeyboardButton("添加订阅源", callback_data="i:add_feed"),
-                InlineKeyboardButton("移除订阅源", callback_data="p:fdel:0"),
+                InlineKeyboardButton("多选移除订阅", callback_data="p:fdel:0"),
             ],
             [
                 InlineKeyboardButton("导出 OPML", callback_data="a:export"),
@@ -2313,35 +2700,62 @@ async def cmd_del(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await auth_check(update):
         return
     _clear_pending(context)
-    if not context.args:
+    raw_msg = update.effective_message.text or ""
+    feeds = list_feeds_indexed()
+    if not feeds:
+        await update.effective_message.reply_text("当前暂无任何订阅源可移除。")
+        return
+
+    matched, unmatched, used_fuzzy_multi = resolve_feed_selectors(raw_msg, feeds, cmd_name="del")
+    if not matched and not unmatched:
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("多选移除订阅", callback_data="p:fdel:0")]])
         await update.effective_message.reply_text(
-            "格式错误，请使用：<code>/del &lt;编号&gt;</code>（编号可通过 /list 查看）",
+            "支持单个或批量移除（序号与 <code>/list</code> 一致，删后自动重排）：\n"
+            "• <code>/del 9</code>（按序号）\n"
+            "• <code>/del 3 5 8</code> 或 <code>/del 10-12</code>（多选 / 区间）\n"
+            "• <code>/del Anthropic</code>（按名称或链接）\n"
+            "• 也支持一次粘贴多行 <code>/del ...</code>，或点击下方直接多选：",
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+        )
+        return
+
+    if not matched:
+        await update.effective_message.reply_text(
+            f"未找到匹配的订阅源：<code>{html.escape(', '.join(unmatched))}</code>，请发送 <code>/list</code> 核对当前连续序号。",
             parse_mode=ParseMode.HTML,
         )
         return
-    raw_id = context.args[0].strip()
-    if not raw_id.isdigit():
-        await update.effective_message.reply_text("订阅编号必须为纯数字，请发送 <code>/list</code> 核对。", parse_mode=ParseMode.HTML)
+
+    # 安全保护：命中主人博客或模糊名称一次命中多源时，弹出 1 键确认卡片防止误删
+    if used_fuzzy_multi or any(f["is_master"] for f in matched):
+        sel = _get_fdel_selection(context)
+        sel.clear()
+        sel.update(f["id"] for f in matched)
+        text, kb = build_feeds_del_confirm_panel(sel, page=0)
+        await update.effective_message.reply_text(
+            text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
         return
-    feed_id = int(raw_id)
 
-    with get_db() as conn:
-        row = conn.execute("SELECT id, title FROM feeds WHERE id = ?", (feed_id,)).fetchone()
-        if not row:
-            await update.effective_message.reply_text(
-                f"未找到编号为 <code>{feed_id}</code> 的订阅源，请发送 <code>/list</code> 核对。",
-                parse_mode=ParseMode.HTML,
-            )
-            return
-        conn.execute("DELETE FROM feed_filters WHERE feed_id = ?", (feed_id,))
-        conn.execute("DELETE FROM articles WHERE feed_id = ?", (feed_id,))
-        conn.execute("DELETE FROM feeds WHERE id = ?", (feed_id,))
-        conn.commit()
-
-    await update.effective_message.reply_text(
-        f"已移除订阅源 <b>[{feed_id}] {html.escape(row['title'])}</b> 及其关联屏蔽规则。",
-        parse_mode=ParseMode.HTML,
-    )
+    removed = delete_feeds_by_db_ids([f["id"] for f in matched])
+    remaining = len(list_feeds_indexed())
+    if len(removed) == 1:
+        r0 = removed[0]
+        msg_lines = [
+            f"已移除订阅源 <b>[{r0['idx']}] {html.escape(r0['title'])}</b> 及其关联屏蔽规则。"
+        ]
+    else:
+        msg_lines = [f"<b>已批量移除 {len(removed)} 个订阅源：</b>"]
+        for r in removed:
+            msg_lines.append(f"• [{r['idx']}] {html.escape(r['title'])}")
+    if unmatched:
+        msg_lines.append(f"\n<i>未匹配跳过：<code>{html.escape(', '.join(unmatched))}</code></i>")
+    msg_lines.append(f"\n<i>剩余 {remaining} 个订阅已自动连续编号为 1-{remaining}。</i>" if remaining else "\n<i>当前订阅列表已清空。</i>")
+    await update.effective_message.reply_text("\n".join(msg_lines), parse_mode=ParseMode.HTML)
 
 
 def build_opml_xml(feeds, doc_title: str = "NewsFlash RSS Subscriptions") -> str:
@@ -2477,99 +2891,106 @@ async def cmd_deltarget(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not await auth_check(update):
         return
     _clear_pending(context)
-    if not context.args:
+    upcoming = get_upcoming_targets()
+    if not upcoming:
+        await update.effective_message.reply_text("当前暂无进行中的日程可删除。")
+        return
+
+    raw_msg = update.effective_message.text or ""
+    matched, unmatched = resolve_target_selectors(raw_msg, upcoming)
+    if not matched and not unmatched:
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("点选删除日程", callback_data="p:tdel")]])
         await update.effective_message.reply_text(
-            "请使用：<code>/deltarget &lt;事项名称&gt;</code>，或点击下方按钮直接选择删除：",
+            "支持按名称或顺序批量移除（如 <code>/deltarget 英语四级</code> 或 <code>/deltarget 1 2</code>），也可直接点选：",
             parse_mode=ParseMode.HTML,
             reply_markup=kb,
         )
         return
 
-    query_str = " ".join(context.args).strip()
-    with get_db() as conn:
-        row = conn.execute(
-            "SELECT id, title, target_date FROM countdown_targets WHERE lower(title) = lower(?)",
-            (query_str,),
-        ).fetchone()
-        if not row and query_str.isdigit():
-            row = conn.execute(
-                "SELECT id, title, target_date FROM countdown_targets WHERE id = ?",
-                (int(query_str),),
-            ).fetchone()
-        if not row:
-            kb = InlineKeyboardMarkup([[InlineKeyboardButton("查看日程看板", callback_data="p:targets")]])
-            await update.effective_message.reply_text(
-                f"未找到日程「<code>{html.escape(query_str)}</code>」，请打开看板核对。",
-                parse_mode=ParseMode.HTML,
-                reply_markup=kb,
-            )
-            return
-        conn.execute("DELETE FROM countdown_targets WHERE id = ?", (row["id"],))
-        conn.commit()
+    if not matched:
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("查看日程看板", callback_data="p:targets")]])
+        await update.effective_message.reply_text(
+            f"未找到匹配日程：<code>{html.escape(', '.join(unmatched))}</code>，请打开看板核对。",
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+        )
+        return
 
-    await update.effective_message.reply_text(
-        f"已从看板中移除 <b>{html.escape(row['title'])}</b>（<code>{row['target_date']}</code>）。",
-        parse_mode=ParseMode.HTML,
-    )
+    removed = delete_targets_by_db_ids([t["id"] for t in matched])
+    if len(removed) == 1:
+        r0 = removed[0]
+        lines = [f"已从看板中移除 <b>{html.escape(r0['title'])}</b>（<code>{r0['target_date']}</code>）。"]
+    else:
+        lines = [f"<b>已批量移除 {len(removed)} 项日程：</b>"]
+        for r in removed:
+            lines.append(f"• {html.escape(r['title'])}（<code>{r['target_date']}</code>）")
+    if unmatched:
+        lines.append(f"\n<i>未匹配跳过：<code>{html.escape(', '.join(unmatched))}</code></i>")
+    await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
 # ==================== 关键词过滤指令 ====================
+async def _execute_add_block_multi(
+    message,
+    target_feeds: list[dict],
+    keywords: list[str],
+    post_kb: InlineKeyboardMarkup | None = None,
+) -> None:
+    if not target_feeds:
+        await message.reply_text("未找到目标订阅源，请发送 <code>/list</code> 核对。", parse_mode=ParseMode.HTML, reply_markup=post_kb)
+        return
+
+    total_added = 0
+    total_existed = 0
+    total_purged = 0
+    with get_db() as conn:
+        for feed in target_feeds:
+            fid = feed["id"]
+            existing_lower = {
+                row["keyword"].strip().lower()
+                for row in conn.execute(
+                    "SELECT keyword FROM feed_filters WHERE feed_id = ?", (fid,)
+                ).fetchall()
+            }
+            for kw in keywords:
+                if kw.lower() in existing_lower:
+                    total_existed += 1
+                    continue
+                try:
+                    conn.execute("INSERT INTO feed_filters (feed_id, keyword) VALUES (?, ?)", (fid, kw))
+                    total_added += 1
+                    existing_lower.add(kw.lower())
+                    escaped_kw = escape_sql_like(kw.lower())
+                    res = conn.execute(
+                        "DELETE FROM articles WHERE feed_id = ? AND lower(title) LIKE ? ESCAPE '\\'",
+                        (fid, f"%{escaped_kw}%"),
+                    )
+                    total_purged += res.rowcount or 0
+                except sqlite3.IntegrityError:
+                    total_existed += 1
+
+    if len(target_feeds) == 1:
+        f0 = target_feeds[0]
+        head = f"针对「<b>[{f0['idx']}] {html.escape(f0['title'])}</b>」的屏蔽规则已更新："
+    else:
+        head = f"针对 <b>{len(target_feeds)}</b> 个订阅源的屏蔽规则已批量更新："
+    reply_parts = [
+        head,
+        f"• 关键词：<code>{html.escape(', '.join(keywords))}</code>（新增 {total_added} 条 / 已存在跳过 {total_existed} 条）",
+    ]
+    if total_purged > 0:
+        reply_parts.append(f"<i>（已追溯清理库中 {total_purged} 篇含屏蔽词的历史文章）</i>")
+    await message.reply_text("\n".join(reply_parts), parse_mode=ParseMode.HTML, reply_markup=post_kb)
+
+
 async def _execute_add_block(
     message,
     feed_id: int,
     keywords: list[str],
     post_kb: InlineKeyboardMarkup | None = None,
 ) -> None:
-    with get_db() as conn:
-        feed = conn.execute("SELECT id, title FROM feeds WHERE id = ?", (feed_id,)).fetchone()
-        if not feed:
-            await message.reply_text(
-                f"未找到编号为 <code>{feed_id}</code> 的订阅源，请发送 <code>/list</code> 核对。",
-                parse_mode=ParseMode.HTML,
-                reply_markup=post_kb,
-            )
-            return
-
-        existing_lower = {
-            row["keyword"].strip().lower()
-            for row in conn.execute(
-                "SELECT keyword FROM feed_filters WHERE feed_id = ?", (feed["id"],)
-            ).fetchall()
-        }
-
-        added, existed = [], []
-        for kw in keywords:
-            if kw.lower() in existing_lower:
-                existed.append(kw)
-                continue
-            try:
-                conn.execute(
-                    "INSERT INTO feed_filters (feed_id, keyword) VALUES (?, ?)", (feed["id"], kw)
-                )
-                added.append(kw)
-                existing_lower.add(kw.lower())
-            except sqlite3.IntegrityError:
-                existed.append(kw)
-
-        purged_count = 0
-        for kw in added:
-            escaped_kw = escape_sql_like(kw.lower())
-            res = conn.execute(
-                "DELETE FROM articles WHERE feed_id = ? AND lower(title) LIKE ? ESCAPE '\\'",
-                (feed["id"], f"%{escaped_kw}%"),
-            )
-            purged_count += res.rowcount or 0
-        conn.commit()
-
-    reply_parts = [f"针对「<b>{html.escape(feed['title'])}</b>」的屏蔽规则已更新："]
-    if added:
-        reply_parts.append(f"• 新增屏蔽词：<code>{html.escape(', '.join(added))}</code>")
-    if existed:
-        reply_parts.append(f"• 已存在跳过：<code>{html.escape(', '.join(existed))}</code>")
-    if purged_count > 0:
-        reply_parts.append(f"<i>（已追溯清理库中 {purged_count} 篇含屏蔽词的历史文章）</i>")
-    await message.reply_text("\n".join(reply_parts), parse_mode=ParseMode.HTML, reply_markup=post_kb)
+    target = [f for f in list_feeds_indexed() if f["id"] == feed_id]
+    await _execute_add_block_multi(message, target, keywords, post_kb=post_kb)
 
 
 async def cmd_block(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2578,21 +2999,25 @@ async def cmd_block(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _clear_pending(context)
     if not context.args or len(context.args) < 2:
         await update.effective_message.reply_text(
-            "格式错误，请使用：<code>/block &lt;源编号&gt; &lt;关键词1&gt; [关键词2...]</code>\n"
-            "<i>（编号可通过 /list 查看，多个关键词以空格分隔）</i>",
+            "格式错误，请使用：<code>/block &lt;源序号/名称/*&gt; &lt;关键词1&gt; [关键词2...]</code>\n"
+            "<i>例：<code>/block 8 招聘 相亲</code>、<code>/block V2EX 推广</code>、<code>/block 8,14 广告</code> 或 <code>/block * 抽奖</code></i>",
             parse_mode=ParseMode.HTML,
         )
         return
-    raw_feed_id = context.args[0].strip()
-    if not raw_feed_id.isdigit():
-        await update.effective_message.reply_text("源编号必须为纯数字，请发送 <code>/list</code> 核对。", parse_mode=ParseMode.HTML)
-        return
-    feed_id = int(raw_feed_id)
+    selector = context.args[0].strip()
     keywords = [kw.strip() for kw in context.args[1:] if kw.strip()]
     if not keywords:
         await update.effective_message.reply_text("请至少输入一个有效的屏蔽关键词。")
         return
-    await _execute_add_block(update.effective_message, feed_id, keywords)
+    feeds = list_feeds_indexed()
+    target_feeds = resolve_block_target_feeds(selector, feeds)
+    if not target_feeds:
+        await update.effective_message.reply_text(
+            f"未找到匹配的订阅源「<code>{html.escape(selector)}</code>」，请发送 <code>/list</code> 核对连续序号或名称。",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    await _execute_add_block_multi(update.effective_message, target_feeds, keywords)
 
 
 async def cmd_blocklist(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2611,60 +3036,42 @@ async def cmd_unblock(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not await auth_check(update):
         return
     _clear_pending(context)
-    if not context.args:
+    all_filters = list_filters_indexed()
+    if not all_filters:
+        await update.effective_message.reply_text("当前未设置任何屏蔽规则。")
+        return
+
+    raw_msg = update.effective_message.text or ""
+    matched, unmatched = resolve_filter_selectors(raw_msg, all_filters, list_feeds_indexed())
+    if not matched and not unmatched:
         await update.effective_message.reply_text(
-            "格式错误，请使用：\n"
-            "• <code>/unblock &lt;规则ID&gt;</code>\n"
-            "• <code>/unblock &lt;源编号&gt; &lt;关键词&gt;</code>\n"
-            "<i>（规则 ID 可通过 <code>/blocklist</code> 查看）</i>",
+            "支持批量解除屏蔽规则（序号与 <code>/blocklist</code> 一致，删后自动重排）：\n"
+            "• <code>/unblock 1 3</code> 或 <code>/unblock 2-5</code>\n"
+            "• <code>/unblock &lt;源序号或名称&gt; &lt;关键词&gt;</code>",
             parse_mode=ParseMode.HTML,
         )
         return
 
-    with get_db() as conn:
-        if len(context.args) == 1 and context.args[0].isdigit():
-            rule_id = int(context.args[0])
-            row = conn.execute(
-                """
-                SELECT ff.keyword, f.title
-                FROM feed_filters ff
-                JOIN feeds f ON ff.feed_id = f.id
-                WHERE ff.id = ?
-                """,
-                (rule_id,),
-            ).fetchone()
-            if not row:
-                await update.effective_message.reply_text(
-                    f"未找到 ID 为 <code>{rule_id}</code> 的屏蔽规则。",
-                    parse_mode=ParseMode.HTML,
-                )
-                return
-            conn.execute("DELETE FROM feed_filters WHERE id = ?", (rule_id,))
-            conn.commit()
-            await update.effective_message.reply_text(
-                f"已解除「<b>{html.escape(row['title'])}</b>」的屏蔽词：<code>{html.escape(row['keyword'])}</code>。",
-                parse_mode=ParseMode.HTML,
-            )
-        elif len(context.args) >= 2 and context.args[0].isdigit():
-            feed_id = int(context.args[0])
-            kw = " ".join(context.args[1:]).strip()
-            res = conn.execute(
-                "DELETE FROM feed_filters WHERE feed_id = ? AND lower(keyword) = lower(?)",
-                (feed_id, kw),
-            )
-            conn.commit()
-            if res.rowcount > 0:
-                await update.effective_message.reply_text(
-                    f"已移除该源的屏蔽词 <code>{html.escape(kw)}</code>。",
-                    parse_mode=ParseMode.HTML,
-                )
-            else:
-                await update.effective_message.reply_text(
-                    "未找到匹配的屏蔽词，请主人核对源编号与关键词。",
-                    parse_mode=ParseMode.HTML,
-                )
-        else:
-            await update.effective_message.reply_text("参数格式有误，请输入规则 ID 或「源编号 关键词」。")
+    if not matched:
+        await update.effective_message.reply_text(
+            f"未找到匹配的屏蔽规则：<code>{html.escape(', '.join(unmatched))}</code>，请发送 <code>/blocklist</code> 核对。",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    removed = delete_filters_by_db_ids([r["id"] for r in matched])
+    if len(removed) == 1:
+        r0 = removed[0]
+        lines = [
+            f"已解除「<b>{html.escape(r0['feed_title'])}</b>」的屏蔽词：<code>{html.escape(r0['keyword'])}</code>。"
+        ]
+    else:
+        lines = [f"<b>已批量解除 {len(removed)} 条屏蔽规则：</b>"]
+        for r in removed:
+            lines.append(f"• {html.escape(r['feed_title'])}：<code>{html.escape(r['keyword'])}</code>")
+    if unmatched:
+        lines.append(f"\n<i>未匹配跳过：<code>{html.escape(', '.join(unmatched))}</code></i>")
+    await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
 # ==================== OPML 文件并发导入 ====================
@@ -3001,44 +3408,64 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
     if len(parts) == 3 and parts[0] == "p" and parts[1] == "feeds" and parts[2].isdigit():
         _clear_pending(context)
+        _clear_fdel_selection(context)
         text, kb = build_feeds_panel(int(parts[2]))
         await _edit_panel(query, text, kb)
         return
 
     if len(parts) == 3 and parts[0] == "p" and parts[1] == "fdel" and parts[2].isdigit():
         _clear_pending(context)
-        text, kb = build_feeds_del_panel(int(parts[2]))
+        sel = _get_fdel_selection(context)
+        text, kb = build_feeds_del_panel(int(parts[2]), selected_ids=sel)
         await _edit_panel(query, text, kb)
         return
 
     if (
         len(parts) == 4
         and parts[0] == "p"
-        and parts[1] == "fdel_cf"
-        and parts[2].isdigit()
-        and parts[3].isdigit()
-    ):
-        _clear_pending(context)
-        text, kb = build_feed_del_confirm_panel(int(parts[2]), int(parts[3]))
-        await _edit_panel(query, text, kb)
-        return
-
-    if (
-        len(parts) == 4
-        and parts[0] == "p"
-        and parts[1] == "fdel_ok"
+        and parts[1] == "ftog"
         and parts[2].isdigit()
         and parts[3].isdigit()
     ):
         _clear_pending(context)
         fid = int(parts[2])
         page = int(parts[3])
-        with get_db() as conn:
-            row = conn.execute("SELECT title FROM feeds WHERE id = ?", (fid,)).fetchone()
-            conn.execute("DELETE FROM feed_filters WHERE feed_id = ?", (fid,))
-            conn.execute("DELETE FROM articles WHERE feed_id = ?", (fid,))
-            conn.execute("DELETE FROM feeds WHERE id = ?", (fid,))
-        toast = f"已移除订阅：{row['title']}" if row else "订阅源已不存在"
+        sel = _get_fdel_selection(context)
+        if fid in sel:
+            sel.remove(fid)
+            toast = f"已取消勾选（当前共选 {len(sel)} 个）"
+        else:
+            sel.add(fid)
+            toast = f"已勾选（当前共选 {len(sel)} 个）"
+        text, kb = build_feeds_del_panel(page, selected_ids=sel)
+        await _edit_panel(query, text, kb, toast=toast)
+        return
+
+    if len(parts) == 3 and parts[0] == "p" and parts[1] == "fclr" and parts[2].isdigit():
+        _clear_pending(context)
+        _clear_fdel_selection(context)
+        text, kb = build_feeds_del_panel(int(parts[2]), selected_ids=set())
+        await _edit_panel(query, text, kb, toast="已清空勾选")
+        return
+
+    if len(parts) == 3 and parts[0] == "p" and parts[1] == "fdel_cf" and parts[2].isdigit():
+        _clear_pending(context)
+        sel = _get_fdel_selection(context)
+        if not sel:
+            text, kb = build_feeds_del_panel(int(parts[2]), selected_ids=set())
+            await _edit_panel(query, text, kb, toast="请先勾选至少一个订阅源")
+            return
+        text, kb = build_feeds_del_confirm_panel(sel, int(parts[2]))
+        await _edit_panel(query, text, kb)
+        return
+
+    if len(parts) == 3 and parts[0] == "p" and parts[1] == "fdel_ok" and parts[2].isdigit():
+        _clear_pending(context)
+        page = int(parts[2])
+        sel = _get_fdel_selection(context)
+        removed = delete_feeds_by_db_ids(list(sel))
+        _clear_fdel_selection(context)
+        toast = f"已移除 {len(removed)} 个订阅源并自动重排编号" if removed else "选中的订阅源已不存在"
         text, kb = build_feeds_panel(page)
         await _edit_panel(query, text, kb, toast=toast)
         return
@@ -3113,8 +3540,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
     if len(parts) == 3 and parts[0] == "i" and parts[1] == "add_block" and parts[2].isdigit():
         fid = int(parts[2])
-        with get_db() as conn:
-            row = conn.execute("SELECT id, title FROM feeds WHERE id = ?", (fid,)).fetchone()
+        row = next((f for f in list_feeds_indexed() if f["id"] == fid), None)
         if not row:
             text, kb = build_filters_panel(0)
             await _edit_panel(query, text, kb, toast="该订阅源已不存在")
@@ -3122,7 +3548,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         _set_pending(context, "add_block", feed_id=fid, feed_title=row["title"])
         text = (
             "<b>添加屏蔽词 · 第 2/2 步</b>\n\n"
-            f"已选择订阅源：<b>[{fid}] {html.escape(row['title'])}</b>\n\n"
+            f"已选择订阅源：<b>[{row['idx']}] {html.escape(row['title'])}</b>\n\n"
             "请直接发送要屏蔽的标题关键词（多个词用空格分隔），\n"
             "保存后将同步追溯清理库中已收录的含词文章。\n\n"
             "<i>示例：<code>招聘 相亲 广告</code>（5 分钟内有效）</i>"
