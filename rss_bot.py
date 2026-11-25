@@ -1033,7 +1033,7 @@ HELP_TEXT = (
     "• <code>/targets</code> - 查看进行中的日程倒数（过期自动清理）\n"
     "• <code>/target &lt;日期&gt; &lt;事项&gt;</code> - 新增或更新日程目标\n"
     "  <i>例：<code>/target 2026-12-20 期末考试</code></i>\n"
-    "• <code>/deltarget &lt;编号&gt;</code> - 手动移除指定日程\n\n"
+    "• <code>/deltarget &lt;事项名称&gt;</code> - 手动移除指定日程\n\n"
     "<b>五、 关键词屏蔽</b>\n"
     "• <code>/blocklist</code> - 查看当前屏蔽规则列表\n"
     "• <code>/block &lt;源编号&gt; &lt;关键词...&gt;</code> - 添加屏蔽词并追溯清理历史缓存\n"
@@ -1058,7 +1058,7 @@ def get_bot_commands() -> list[BotCommand]:
         BotCommand("export", "订阅 · 导出 OPML 备份文件"),
         BotCommand("targets", "日程 · 查看日程倒数看板"),
         BotCommand("target", "日程 · 添加日程 (/target 日期 事项)"),
-        BotCommand("deltarget", "日程 · 删除日程 (/deltarget 编号)"),
+        BotCommand("deltarget", "日程 · 删除日程 (/deltarget 事项)"),
         BotCommand("blocklist", "屏蔽 · 查看关键词屏蔽列表"),
         BotCommand("block", "屏蔽 · 添加屏蔽词 (/block 源ID 词)"),
         BotCommand("unblock", "屏蔽 · 解除屏蔽 (/unblock 规则ID)"),
@@ -1376,19 +1376,25 @@ def build_targets_panel() -> tuple[str, InlineKeyboardMarkup]:
     h_name, h_days, h_date = get_next_holiday(now_date)
     h_days_txt = "<b>就在今天</b>" if h_days == 0 else f"<code>{h_days}</code> 天后"
 
-    lines = ["<b>日程倒数看板</b>", ""]
+    quote_lines: list[str] = ["<b>近期日程</b>"]
     if upcoming:
         for t in upcoming:
             day_label = "<b>就在今天</b>" if t["days"] == 0 else f"<code>{t['days']}</code> 天后"
-            lines.append(
-                f"• <b>[{t['id']}]</b> {day_label} · {html.escape(t['title'])}（<code>{t['target_date']}</code>）"
+            quote_lines.append(
+                f"• {day_label} · {html.escape(t['title'])}（<code>{t['target_date']}</code>）"
             )
     else:
-        lines.append("• 当前暂无进行中的个人日程。")
+        quote_lines.append("• 暂无进行中的个人日程")
 
-    lines.append("")
-    lines.append(f"<b>下个节假</b>\n• {h_days_txt} · {html.escape(h_name)}（<code>{h_date}</code>）")
-    lines.append("\n<i>过期日程会自动清理；晚报卡片中日程与节假将分区展示。</i>")
+    quote_lines.append("")
+    quote_lines.append("<b>下个节假</b>")
+    quote_lines.append(f"• {h_days_txt} · {html.escape(h_name)}（<code>{h_date}</code>）")
+
+    text = (
+        "<b>日程倒数看板</b>\n\n"
+        f"<blockquote>{chr(10).join(quote_lines)}</blockquote>\n\n"
+        "<i>过期日程会自动清理。</i>"
+    )
 
     action_row = [InlineKeyboardButton("添加日程", callback_data="i:add_target")]
     if upcoming:
@@ -1399,7 +1405,7 @@ def build_targets_panel() -> tuple[str, InlineKeyboardMarkup]:
             [InlineKeyboardButton("返回控制中心", callback_data="p:home")],
         ]
     )
-    return "\n".join(lines), kb
+    return text, kb
 
 
 def build_targets_del_panel() -> tuple[str, InlineKeyboardMarkup]:
@@ -1407,11 +1413,11 @@ def build_targets_del_panel() -> tuple[str, InlineKeyboardMarkup]:
     if not upcoming:
         return build_targets_panel()
 
-    text = "<b>删除日程</b>\n\n请点击要移除的日程（进入二次确认）："
+    text = "<b>删除日程</b>\n\n请点击要移除的日程："
     rows: list[list[InlineKeyboardButton]] = []
     for t in upcoming:
         short_d = t["target_date"][5:] if len(t["target_date"]) >= 10 else t["target_date"]
-        lbl = f"[{t['id']}] {_short_label(t['title'], 16)} ({short_d})"
+        lbl = f"{_short_label(t['title'], 18)} · {short_d}"
         rows.append([InlineKeyboardButton(lbl, callback_data=f"p:tdel_cf:{t['id']}")])
     rows.append([InlineKeyboardButton("返回日程看板", callback_data="p:targets")])
     return text, InlineKeyboardMarkup(rows)
@@ -1427,7 +1433,7 @@ def build_target_del_confirm_panel(target_id: int) -> tuple[str, InlineKeyboardM
 
     text = (
         "<b>确认删除日程</b>\n\n"
-        f"<b>[{row['id']}] {html.escape(row['title'])}</b>（<code>{row['target_date']}</code>）"
+        f"<b>{html.escape(row['title'])}</b>（<code>{row['target_date']}</code>）"
     )
     kb = InlineKeyboardMarkup(
         [
@@ -1967,7 +1973,7 @@ async def _execute_add_target(
 
     desc = "<b>就在今天</b>" if diff_days == 0 else f"<b>{diff_days}</b> 天后"
     await message.reply_text(
-        f"{action_desc}：\n<b>[{new_id}] {html.escape(title)}</b> · {desc}（<code>{target_date}</code>）",
+        f"{action_desc}：\n<b>{html.escape(title)}</b> · {desc}（<code>{target_date}</code>）",
         parse_mode=ParseMode.HTML,
         reply_markup=post_kb,
     )
@@ -2014,30 +2020,38 @@ async def cmd_deltarget(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     _clear_pending(context)
     if not context.args:
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("点选删除日程", callback_data="p:tdel")]])
         await update.effective_message.reply_text(
-            "格式错误，请使用：<code>/deltarget &lt;编号&gt;</code>（编号可通过 /targets 查看）",
+            "请使用：<code>/deltarget &lt;事项名称&gt;</code>，或点击下方按钮直接选择删除：",
             parse_mode=ParseMode.HTML,
+            reply_markup=kb,
         )
         return
-    raw_id = context.args[0].strip()
-    if not raw_id.isdigit():
-        await update.effective_message.reply_text("记录编号必须为纯数字，请发送 <code>/targets</code> 核对。", parse_mode=ParseMode.HTML)
-        return
-    t_id = int(raw_id)
 
+    query_str = " ".join(context.args).strip()
     with get_db() as conn:
-        row = conn.execute("SELECT title, target_date FROM countdown_targets WHERE id = ?", (t_id,)).fetchone()
+        row = conn.execute(
+            "SELECT id, title, target_date FROM countdown_targets WHERE lower(title) = lower(?)",
+            (query_str,),
+        ).fetchone()
+        if not row and query_str.isdigit():
+            row = conn.execute(
+                "SELECT id, title, target_date FROM countdown_targets WHERE id = ?",
+                (int(query_str),),
+            ).fetchone()
         if not row:
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("查看日程看板", callback_data="p:targets")]])
             await update.effective_message.reply_text(
-                f"未找到编号为 <code>{t_id}</code> 的记录，请发送 <code>/targets</code> 核对。",
+                f"未找到日程「<code>{html.escape(query_str)}</code>」，请打开看板核对。",
                 parse_mode=ParseMode.HTML,
+                reply_markup=kb,
             )
             return
-        conn.execute("DELETE FROM countdown_targets WHERE id = ?", (t_id,))
+        conn.execute("DELETE FROM countdown_targets WHERE id = ?", (row["id"],))
         conn.commit()
 
     await update.effective_message.reply_text(
-        f"已从看板中移除 <b>[{t_id}] {html.escape(row['title'])}</b>（<code>{row['target_date']}</code>）。",
+        f"已从看板中移除 <b>{html.escape(row['title'])}</b>（<code>{row['target_date']}</code>）。",
         parse_mode=ParseMode.HTML,
     )
 
