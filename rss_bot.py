@@ -3643,11 +3643,58 @@ def _group_articles_for_digest(valid_articles: list[dict]) -> list[dict]:
     return source_groups
 
 
+_WEB_SOURCE_ACCENTS: list[tuple[str, str]] = [
+    ("#3355c4", "#8fb4ff"),  # Indigo Cobalt
+    ("#0f766e", "#5eead4"),  # Emerald Teal
+    ("#b45309", "#fbbf24"),  # Warm Amber
+    ("#be3455", "#fda4af"),  # Coral Rose
+    ("#2f7a4d", "#86efac"),  # Sage Forest
+    ("#6d4aff", "#c4b5fd"),  # Deep Violet
+    ("#0369a1", "#7dd3fc"),  # Ocean Cyan
+    ("#9a3412", "#fdba74"),  # Terracotta
+]
+_WEB_MASTER_ACCENT: tuple[str, str] = ("#8b468c", "#d8b4f8")
+
+
+def _extract_web_domain(link: str) -> str:
+    try:
+        host = (urlparse(link or "").hostname or "").lower()
+        return host[4:] if host.startswith("www.") else host
+    except Exception:
+        return ""
+
+
+def _split_title_tag(title: str) -> tuple[str, str]:
+    """提取 Bangumi [小组名] 或 Show HN: / Ask HN: 等前置标签用于精致内联徽章展示"""
+    s = (title or "").strip()
+    if s.startswith("[") and "]" in s:
+        end = s.find("]")
+        tag = s[1:end].strip()
+        rest = s[end + 1 :].strip()
+        if 1 <= len(tag) <= 18 and rest:
+            return tag, rest
+    for prefix in ("Show HN:", "Ask HN:", "Launch HN:", "Tell HN:"):
+        if s.startswith(prefix):
+            rest = s[len(prefix) :].strip()
+            if rest:
+                return prefix[:-1], rest
+    return "", s
+
+
+def _source_monogram(name: str, is_master: bool) -> str:
+    if is_master:
+        return "主"
+    for ch in (name or "").strip():
+        if ch.isalnum() or "\u4e00" <= ch <= "\u9fff":
+            return ch.upper()
+    return "N"
+
+
 def render_web_digest_html(
     page_title: str,
     valid_articles: list[dict],
 ) -> str:
-    """生成精简高性能 Material 3 Expressive (M3E) 单页 WebApp 阅读器（零波浪线、共享 SVG 符号、严格零 Emoji）"""
+    """生成精雕版 Material 3 Expressive (M3E) 杂志感单页 WebApp 阅读器（双主题切换、分源色标、两行编辑排版、严格零 Emoji）"""
     source_groups = _group_articles_for_digest(valid_articles)
     total_articles = len(valid_articles)
     total_sources = len(source_groups)
@@ -3666,16 +3713,31 @@ def render_web_digest_html(
         '<symbol id="i-up" viewBox="0 0 24 24">'
         '<path d="M12 5.4 5.6 11.8l1.4 1.4 4-4V19h2V9.2l4 4 1.4-1.4z" fill="currentColor"/>'
         "</symbol>"
+        '<symbol id="i-ext" viewBox="0 0 18 18">'
+        '<path d="M5.2 12.8 11.6 6.4V11h1.5V3.9H6v1.5h4.6L4.2 11.8z" fill="currentColor"/>'
+        "</symbol>"
+        '<symbol id="i-chev" viewBox="0 0 20 20">'
+        '<path d="M5.7 7.7 10 12l4.3-4.3 1.1 1.1L10 14.2 4.6 8.8z" fill="currentColor"/>'
+        "</symbol>"
+        '<symbol id="i-sun" viewBox="0 0 24 24">'
+        '<path d="M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10zm0-4.5h-1v2.5h2V2.5h-1zm0 16.5h-1v2.5h2V19h-1zM4.2 5.6l1.8 1.8 1.4-1.4-1.8-1.8-1.4 1.4zm12.4 12.4 1.8 1.8 1.4-1.4-1.8-1.8-1.4 1.4zM2.5 11v2H5v-2H2.5zm16.5 0v2h2.5v-2H19zM5.6 19.8l1.8-1.8-1.4-1.4-1.8 1.8 1.4 1.4zm12.4-12.4 1.8-1.8-1.4-1.4-1.8 1.8 1.4 1.4z" fill="currentColor"/>'
+        "</symbol>"
+        '<symbol id="i-moon" viewBox="0 0 24 24">'
+        '<path d="M12.2 3.1a8.8 8.8 0 1 0 8.7 10.6 7.1 7.1 0 0 1-8.7-10.6z" fill="currentColor"/>'
+        "</symbol>"
         "</svg>"
     )
     pill_chk = '<svg class="pill-ico" aria-hidden="true"><use href="#i-chk"/></svg>'
     read_chk = '<svg class="read-ico" aria-hidden="true"><use href="#i-chk"/></svg>'
+    ext_ico = '<svg class="ext-ico" aria-hidden="true"><use href="#i-ext"/></svg>'
+    chev_ico = '<svg class="chev-ico" aria-hidden="true"><use href="#i-chev"/></svg>'
 
     filter_pills = [
         f'<button type="button" class="pill active" data-src="all" aria-pressed="true">'
         f'{pill_chk}<span class="pill-lbl">全部</span><span class="cnt">{total_articles}</span></button>'
     ]
     section_blocks: list[str] = []
+    accent_idx = 0
 
     for idx, group in enumerate(source_groups):
         src_key = f"s{idx}"
@@ -3683,18 +3745,36 @@ def render_web_digest_html(
         is_master = name == "主人专栏"
         items = group["items"]
 
+        if is_master:
+            acc_l, acc_d = _WEB_MASTER_ACCENT
+        else:
+            acc_l, acc_d = _WEB_SOURCE_ACCENTS[accent_idx % len(_WEB_SOURCE_ACCENTS)]
+            accent_idx += 1
+        acc_style = f"--al:{acc_l};--ad:{acc_d}"
+
         filter_pills.append(
-            f'<button type="button" class="pill{" pill-master" if is_master else ""}" data-src="{src_key}" aria-pressed="false">'
-            f'{pill_chk}<span class="pill-lbl">{html.escape(name)}</span><span class="cnt">{len(items)}</span></button>'
+            f'<button type="button" class="pill{" pill-master" if is_master else ""}" '
+            f'data-src="{src_key}" style="{acc_style}" aria-pressed="false">'
+            f'{pill_chk}<span class="pill-dot" aria-hidden="true"></span>'
+            f'<span class="pill-lbl">{html.escape(name)}</span>'
+            f'<span class="cnt">{len(items)}</span></button>'
         )
 
         li_html_parts: list[str] = []
         last_i = len(items) - 1
         for i_art, art in enumerate(items):
-            ts = format_article_timestamp(art.get("published_at", ""))
-            title = (art["art_title"] or "无标题").strip()
-            safe_title = html.escape(title)
+            ts_raw = format_article_timestamp(art.get("published_at", "")).strip("[]")
+            raw_title = (art["art_title"] or "无标题").strip()
+            tag_txt, clean_title = _split_title_tag(raw_title)
+            domain = _extract_web_domain(art.get("link", ""))
             safe_link = html.escape(art["link"], quote=True)
+            tag_html = f'<span class="inline-tag">{html.escape(tag_txt)}</span>' if tag_txt else ""
+            dom_html = (
+                f'<span class="meta-sep" aria-hidden="true">·</span>'
+                f'<span class="dom">{html.escape(domain)}</span>'
+                if domain
+                else ""
+            )
             seg_cls = "art-item"
             if i_art == 0:
                 seg_cls += " seg-first"
@@ -3703,16 +3783,31 @@ def render_web_digest_html(
             li_html_parts.append(
                 f'<li class="{seg_cls}">'
                 f'<a class="art-row" href="{safe_link}" target="_blank" rel="noopener noreferrer">'
-                f'<span class="ts">{html.escape(ts)}</span>'
-                f'<span class="art-title">{safe_title}</span>'
+                f'<span class="art-body">'
+                f'<span class="art-head">{tag_html}<span class="art-title">{html.escape(clean_title)}</span></span>'
+                f'<span class="art-meta"><span class="ts">{html.escape(ts_raw)}</span>{dom_html}</span>'
+                f"</span>"
+                f'<span class="art-tail">'
                 f'<span class="read-tag" title="点击可取消已读">{read_chk}已读</span>'
+                f"{ext_ico}"
+                f"</span>"
                 f"</a></li>"
             )
 
+        monogram = html.escape(_source_monogram(name, is_master))
         sec_cls = "feed-sec feed-master" if is_master else "feed-sec"
         section_blocks.append(
-            f'<section class="{sec_cls}" data-src="{src_key}" data-name="{html.escape(name.lower(), quote=True)}">'
-            f'<div class="sec-head"><h2>{html.escape(name)}</h2><span class="sec-cnt">{len(items)} 篇</span></div>'
+            f'<section class="{sec_cls}" data-src="{src_key}" data-name="{html.escape(name.lower(), quote=True)}" style="{acc_style}">'
+            f'<div class="sec-head">'
+            f'<div class="sec-id">'
+            f'<span class="sec-mono" aria-hidden="true">{monogram}</span>'
+            f'<div class="sec-titles"><h2>{html.escape(name)}</h2><span class="sec-read"></span></div>'
+            f"</div>"
+            f'<div class="sec-actions">'
+            f'<span class="sec-cnt">{len(items)} 篇</span>'
+            f'<button type="button" class="sec-fold" aria-expanded="true" aria-label="折叠或展开此来源">{chev_ico}</button>'
+            f"</div>"
+            f"</div>"
             f'<ul class="art-list">{"".join(li_html_parts)}</ul>'
             f"</section>"
         )
@@ -3720,16 +3815,19 @@ def render_web_digest_html(
     if not section_blocks:
         body_main = '<div class="empty-box" role="status">过去 24 小时各订阅源均很安静，暂无新的公开动态。</div>'
         controls_html = ""
-        hero_stats = '<span class="stat-chip">暂无新增动态</span>'
+        hero_sub = "今日暂无新增公开动态"
+        hero_right_html = ""
+        footer_html = ""
     else:
         controls_html = (
             '<div class="controls" id="controls">'
             '<div class="search-bar">'
             '<svg class="search-ico" aria-hidden="true"><use href="#i-srch"/></svg>'
-            '<input id="q" type="search" aria-label="筛选标题或来源" placeholder="筛选标题或来源..." autocomplete="off">'
+            '<input id="q" type="search" aria-label="搜索标题、来源或域名" placeholder="搜索标题、来源或域名..." autocomplete="off">'
             '<span id="match-stat" class="match-stat" aria-live="polite"></span>'
             '<button id="q-clear" type="button" class="clear-btn" aria-label="清除搜索" hidden>'
             '<svg aria-hidden="true"><use href="#i-clr"/></svg></button>'
+            '<kbd class="kbd-hint" aria-hidden="true">/</kbd>'
             "</div>"
             f'<nav class="pills" id="pills" aria-label="按订阅源筛选">{"".join(filter_pills)}</nav>'
             "</div>"
@@ -3739,11 +3837,30 @@ def render_web_digest_html(
             '<div id="no-match" class="empty-box" role="status" hidden>没有匹配当前筛选条件的文章。</div>'
             "</main>"
         )
-        hero_stats = (
-            f'<span class="stat-chip stat-primary">{total_articles} 篇文章</span>'
-            f'<span class="stat-chip">{total_sources} 个来源</span>'
-            '<span class="stat-chip" id="read-stat">已读 0</span>'
-            '<button type="button" class="stat-toggle" id="unread-toggle" aria-pressed="false">仅看未读</button>'
+        hero_sub = f"共收录 {total_articles} 篇精选动态 · 来自 {total_sources} 个订阅源"
+        hero_right_html = (
+            '<div class="hero-panel">'
+            '<div class="read-meter" title="本页阅读进度">'
+            '<svg class="read-ring" viewBox="0 0 36 36" aria-hidden="true">'
+            '<circle class="ring-bg" cx="18" cy="18" r="15.5"/>'
+            '<circle class="ring-fg" id="ring-fg" cx="18" cy="18" r="15.5" stroke-dasharray="97.4" stroke-dashoffset="97.4"/>'
+            "</svg>"
+            '<div class="meter-txt">'
+            f'<span class="meter-val" id="read-stat">0 / {total_articles}</span>'
+            '<span class="meter-lbl" id="read-pct">已读 0%</span>'
+            "</div>"
+            "</div>"
+            '<div class="seg-switch" role="group" aria-label="阅读状态筛选">'
+            '<button type="button" class="seg-btn active" id="mode-all" aria-pressed="true">全部</button>'
+            '<button type="button" class="seg-btn" id="unread-toggle" aria-pressed="false">仅看未读</button>'
+            "</div>"
+            "</div>"
+        )
+        footer_html = (
+            '<footer class="colophon">'
+            f'<span class="col-note">NewsFlash · 本期全部 {total_articles} 篇已呈现</span>'
+            '<button type="button" class="col-reset" id="clear-read">清空已读记录</button>'
+            "</footer>"
         )
 
     safe_page_title = html.escape(page_title)
@@ -3761,14 +3878,27 @@ def render_web_digest_html(
 (function(){{
   var tg = window.Telegram && window.Telegram.WebApp;
   var mq = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
-  function syncTheme(){{
-    var dark = (tg && tg.colorScheme)
-      ? tg.colorScheme === "dark"
-      : Boolean(mq && mq.matches);
-    var mode = dark ? "dark" : "light";
+  var THEME_KEY = "nf_theme_v1";
+  function getStored(){{
+    try {{ var v = localStorage.getItem(THEME_KEY); return (v === "dark" || v === "light") ? v : ""; }} catch (e) {{ return ""; }}
+  }}
+  function applyMode(mode){{
     document.documentElement.dataset.theme = mode;
     document.documentElement.style.colorScheme = mode;
   }}
+  function syncTheme(){{
+    var manual = getStored();
+    if (manual) {{ applyMode(manual); return; }}
+    var dark = (tg && tg.colorScheme) ? tg.colorScheme === "dark" : Boolean(mq && mq.matches);
+    applyMode(dark ? "dark" : "light");
+  }}
+  window.__nfSyncTheme = syncTheme;
+  window.__nfToggleTheme = function(){{
+    var next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+    try {{ localStorage.setItem(THEME_KEY, next); }} catch (e) {{}}
+    applyMode(next);
+    return next;
+  }};
   syncTheme();
   if (tg && typeof tg.onEvent === "function") tg.onEvent("themeChanged", syncTheme);
   if (mq && typeof mq.addEventListener === "function") mq.addEventListener("change", syncTheme);
@@ -3776,218 +3906,328 @@ def render_web_digest_html(
 </script>
 <style>
 :root {{
-  --seed-bg: var(--tg-theme-bg-color, #f6f8fc);
-  --seed-accent: var(--tg-theme-button-color, #1b5ec7);
-  --md-surface: var(--seed-bg);
-  --md-surface-low: color-mix(in srgb, var(--seed-bg) 94%, var(--seed-accent) 6%);
-  --md-surface-container: color-mix(in srgb, var(--seed-bg) 90%, var(--seed-accent) 10%);
-  --md-surface-high: color-mix(in srgb, var(--seed-bg) 84%, var(--seed-accent) 16%);
-  --md-surface-highest: color-mix(in srgb, var(--seed-bg) 78%, var(--seed-accent) 22%);
-  --md-on-surface: var(--tg-theme-text-color, #191c20);
-  --md-on-surface-variant: var(--tg-theme-hint-color, #44474e);
-  --md-primary: var(--seed-accent);
-  --md-on-primary: var(--tg-theme-button-text-color, #ffffff);
-  --md-primary-container: color-mix(in srgb, var(--seed-accent) 18%, var(--seed-bg));
-  --md-on-primary-container: color-mix(in srgb, var(--seed-accent) 78%, var(--md-on-surface));
-  --md-secondary-container: color-mix(in srgb, var(--seed-accent) 12%, var(--seed-bg));
-  --md-on-secondary-container: var(--md-on-surface);
-  --md-tertiary-container: color-mix(in srgb, #8e4a8c 16%, var(--seed-bg));
-  --md-on-tertiary-container: color-mix(in srgb, #743473 68%, var(--md-on-surface));
-  --md-outline-variant: color-mix(in srgb, var(--md-on-surface) 14%, transparent);
-  --md-link: var(--tg-theme-link-color, var(--md-primary));
+  --bg-canvas: #f2f4f8;
+  --bg-sticky: rgba(242, 244, 248, 0.84);
+  --card: #ffffff;
+  --card-hover: #f9fbff;
+  --card-read: #f7f8fb;
+  --card-border: rgba(15, 23, 42, 0.075);
+  --card-border-strong: rgba(15, 23, 42, 0.13);
+  --card-shadow: 0 1px 2px rgba(15, 23, 42, 0.045);
+  --card-shadow-lg: 0 8px 28px -12px rgba(15, 23, 42, 0.12), 0 1px 3px rgba(15, 23, 42, 0.04);
+  --ink: #111827;
+  --ink-2: #4b5568;
+  --ink-3: #808b9e;
+  --primary: #2b59c3;
+  --on-primary: #ffffff;
+  --primary-soft: #eaf0ff;
+  --primary-ink: #1e429f;
+  --track: #e6eaf2;
+  --master-bg: linear-gradient(135deg, #ffffff 0%, #fbf7fc 100%);
+  --hero-glow: radial-gradient(420px 220px at 94% -10%, rgba(51, 85, 196, 0.11), transparent 72%),
+               radial-gradient(300px 180px at 78% 115%, rgba(139, 70, 140, 0.08), transparent 70%);
+  --ring-track: rgba(15, 23, 42, 0.09);
   --md-spring-spatial: cubic-bezier(0.34, 1.24, 0.64, 1);
   --md-spring-shape: cubic-bezier(0.22, 1.08, 0.36, 1);
   --md-ease-effects: cubic-bezier(0.2, 0, 0, 1);
 }}
 :root[data-theme="dark"] {{
-  --seed-bg: var(--tg-theme-bg-color, #111318);
-  --seed-accent: var(--tg-theme-button-color, #a4c9fe);
-  --md-surface: var(--seed-bg);
-  --md-surface-low: color-mix(in srgb, var(--seed-bg) 92%, #ffffff 8%);
-  --md-surface-container: color-mix(in srgb, var(--seed-bg) 88%, #ffffff 12%);
-  --md-surface-high: color-mix(in srgb, var(--seed-bg) 82%, #ffffff 18%);
-  --md-surface-highest: color-mix(in srgb, var(--seed-bg) 75%, #ffffff 25%);
-  --md-on-surface: var(--tg-theme-text-color, #e3e7ee);
-  --md-on-surface-variant: var(--tg-theme-hint-color, #9ba5b4);
-  --md-primary: var(--seed-accent);
-  --md-on-primary: var(--tg-theme-button-text-color, #082342);
-  --md-primary-container: color-mix(in srgb, var(--seed-accent) 26%, var(--seed-bg));
-  --md-on-primary-container: color-mix(in srgb, var(--seed-accent) 35%, #ffffff 65%);
-  --md-secondary-container: color-mix(in srgb, var(--seed-accent) 16%, var(--md-surface-container));
-  --md-on-secondary-container: var(--md-on-surface);
-  --md-tertiary-container: color-mix(in srgb, #d8b9f2 20%, var(--seed-bg));
-  --md-on-tertiary-container: #ebd7ff;
-  --md-outline-variant: color-mix(in srgb, #ffffff 13%, transparent);
-  --md-link: var(--tg-theme-link-color, #9ecaff);
+  --bg-canvas: #0c0f15;
+  --bg-sticky: rgba(12, 15, 21, 0.84);
+  --card: #151a24;
+  --card-hover: #1b2230;
+  --card-read: #11151d;
+  --card-border: rgba(255, 255, 255, 0.072);
+  --card-border-strong: rgba(255, 255, 255, 0.14);
+  --card-shadow: 0 1px 3px rgba(0, 0, 0, 0.32);
+  --card-shadow-lg: 0 12px 32px -12px rgba(0, 0, 0, 0.55), 0 1px 2px rgba(0, 0, 0, 0.3);
+  --ink: #edf1f8;
+  --ink-2: #9ba6ba;
+  --ink-3: #6c778c;
+  --primary: #93b8ff;
+  --on-primary: #0a1f44;
+  --primary-soft: rgba(147, 184, 255, 0.15);
+  --primary-ink: #cfe0ff;
+  --track: #1f2635;
+  --master-bg: linear-gradient(135deg, #171a26 0%, #1d1828 100%);
+  --hero-glow: radial-gradient(460px 240px at 94% -10%, rgba(147, 184, 255, 0.14), transparent 72%),
+               radial-gradient(320px 180px at 78% 115%, rgba(216, 180, 248, 0.11), transparent 70%);
+  --ring-track: rgba(255, 255, 255, 0.11);
+}}
+.pill, .feed-sec {{
+  --acc: var(--al, var(--primary));
+}}
+:root[data-theme="dark"] .pill,
+:root[data-theme="dark"] .feed-sec {{
+  --acc: var(--ad, var(--primary));
 }}
 * {{ box-sizing: border-box; }}
 html, body {{
   margin: 0;
   padding: 0;
-  background: var(--md-surface);
-  color: var(--md-on-surface);
-  font-family: "Roboto Flex", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  background: var(--bg-canvas);
+  color: var(--ink);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   font-size: 15px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
 }}
 .wrap {{
-  max-width: 920px;
+  max-width: 880px;
   width: 100%;
   margin: 0 auto;
-  padding: clamp(14px, 2.5vw, 24px) clamp(12px, 3vw, 28px) 84px;
+  padding: clamp(16px, 3vw, 28px) clamp(12px, 3vw, 28px) 92px;
 }}
 
+/* ---- Masthead Hero ---- */
 .hero {{
-  background: var(--md-surface-low);
-  border-radius: 28px;
-  padding: clamp(18px, 3vw, 24px) clamp(18px, 3vw, 26px);
+  position: relative;
+  overflow: hidden;
+  background: var(--hero-glow), var(--card);
+  border: 1px solid var(--card-border);
+  border-radius: 26px;
+  padding: clamp(20px, 3.2vw, 28px) clamp(20px, 3.2vw, 30px);
+  box-shadow: var(--card-shadow-lg);
+}}
+.hero-top {{
   display: flex;
-  flex-direction: column;
-  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
 }}
 .eyebrow {{
-  font-size: 11.5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
   font-weight: 700;
-  letter-spacing: 0.12em;
+  letter-spacing: 0.14em;
   text-transform: uppercase;
-  color: var(--md-primary);
+  color: var(--primary);
+}}
+.eyebrow-dot {{
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--primary);
+}}
+.theme-btn {{
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border-radius: 14px;
+  border: 1px solid var(--card-border);
+  background: var(--bg-canvas);
+  color: var(--ink-2);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 160ms var(--md-ease-effects), color 160ms var(--md-ease-effects), transform 200ms var(--md-spring-spatial);
+}}
+.theme-btn:hover {{
+  color: var(--ink);
+  border-color: var(--card-border-strong);
+}}
+.theme-btn:active {{
+  transform: scale(0.94);
+}}
+.theme-btn svg {{
+  width: 14px;
+  height: 14px;
+}}
+.ico-sun {{ display: none; }}
+.ico-moon {{ display: block; }}
+:root[data-theme="dark"] .ico-sun {{ display: block; }}
+:root[data-theme="dark"] .ico-moon {{ display: none; }}
+
+.hero-main {{
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 18px 24px;
+}}
+.hero-copy {{
+  min-width: 220px;
+  flex: 1 1 280px;
 }}
 .hero h1 {{
   margin: 0;
-  font-size: clamp(22px, 3.2vw, 30px);
+  font-size: clamp(24px, 3.6vw, 32px);
   font-weight: 800;
-  letter-spacing: -0.025em;
+  letter-spacing: -0.03em;
   line-height: 1.18;
-  color: var(--md-on-surface);
+  color: var(--ink);
 }}
-.hero-stats {{
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-top: 2px;
-}}
-.stat-chip {{
-  display: inline-flex;
-  align-items: center;
-  padding: 4px 12px;
-  border-radius: 16px;
-  background: var(--md-surface-high);
-  color: var(--md-on-surface-variant);
-  font-size: 12.5px;
-  font-weight: 600;
+.hero-sub {{
+  margin: 8px 0 0;
+  font-size: 13.5px;
+  color: var(--ink-2);
   font-variant-numeric: tabular-nums;
 }}
-.stat-primary {{
-  background: var(--md-primary-container);
-  color: var(--md-on-primary-container);
+.hero-panel {{
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px;
 }}
-.stat-toggle {{
+.read-meter {{
   display: inline-flex;
   align-items: center;
-  padding: 4px 12px;
+  gap: 10px;
+  padding: 6px 14px 6px 8px;
+  border-radius: 18px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--card-border);
+}}
+.read-ring {{
+  width: 34px;
+  height: 34px;
+  transform: rotate(-90deg);
+}}
+.ring-bg {{
+  fill: none;
+  stroke: var(--ring-track);
+  stroke-width: 3.2;
+}}
+.ring-fg {{
+  fill: none;
+  stroke: var(--primary);
+  stroke-width: 3.2;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 380ms var(--md-ease-effects);
+}}
+.meter-txt {{
+  display: flex;
+  flex-direction: column;
+  line-height: 1.2;
+}}
+.meter-val {{
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}}
+.meter-lbl {{
+  font-size: 11px;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}}
+.seg-switch {{
+  display: inline-flex;
+  padding: 3px;
   border-radius: 16px;
-  border: 1px solid var(--md-outline-variant);
+  background: var(--track);
+  gap: 2px;
+}}
+.seg-btn {{
+  border: none;
   background: transparent;
-  color: var(--md-on-surface-variant);
+  color: var(--ink-2);
   font-family: inherit;
   font-size: 12.5px;
   font-weight: 600;
+  padding: 6px 13px;
+  border-radius: 13px;
   cursor: pointer;
-  transition:
-    border-radius 260ms var(--md-spring-shape),
-    transform 220ms var(--md-spring-spatial),
-    background 180ms var(--md-ease-effects),
-    color 180ms var(--md-ease-effects),
-    border-color 180ms var(--md-ease-effects);
+  transition: background 180ms var(--md-ease-effects), color 180ms var(--md-ease-effects), box-shadow 180ms var(--md-ease-effects);
 }}
-.stat-toggle:hover {{
-  background: var(--md-surface-high);
+.seg-btn:hover:not(.active) {{
+  color: var(--ink);
 }}
-.stat-toggle:active {{
-  transform: scale(0.95);
-}}
-.stat-toggle.active {{
-  border-radius: 9px;
-  border-color: transparent;
-  background: var(--md-primary);
-  color: var(--md-on-primary);
+.seg-btn.active {{
+  background: var(--card);
+  color: var(--ink);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
 }}
 
+/* ---- Sticky Controls ---- */
 .controls {{
   position: sticky;
   top: 0;
   z-index: 20;
-  background: color-mix(in srgb, var(--md-surface) 92%, transparent);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  padding: 14px 0 10px;
+  margin: 14px calc(-1 * clamp(12px, 3vw, 28px)) 0;
+  padding: 12px clamp(12px, 3vw, 28px) 12px;
+  background: transparent;
   border-bottom: 1px solid transparent;
-  transition: border-color 180ms var(--md-ease-effects);
+  transition: background 180ms var(--md-ease-effects), border-color 180ms var(--md-ease-effects), box-shadow 180ms var(--md-ease-effects);
 }}
 .controls.stuck {{
-  border-bottom-color: var(--md-outline-variant);
+  background: var(--bg-sticky);
+  backdrop-filter: blur(18px) saturate(1.4);
+  -webkit-backdrop-filter: blur(18px) saturate(1.4);
+  border-bottom-color: var(--card-border);
+  box-shadow: 0 6px 20px -12px rgba(15, 23, 42, 0.16);
 }}
 @media (max-height: 520px) {{
-  .controls {{
-    position: static;
-  }}
+  .controls {{ position: static; }}
 }}
 .search-bar {{
-  position: relative;
   display: flex;
   align-items: center;
-  background: var(--md-surface-high);
-  border-radius: 24px;
+  background: var(--card);
+  border: 1px solid var(--card-border);
+  box-shadow: var(--card-shadow);
+  border-radius: 18px;
   min-height: 46px;
-  padding: 0 12px 0 16px;
+  padding: 0 12px 0 15px;
   gap: 10px;
-  transition: background 180ms var(--md-ease-effects), box-shadow 200ms var(--md-ease-effects);
+  transition: border-color 180ms var(--md-ease-effects), box-shadow 200ms var(--md-ease-effects);
 }}
 .search-bar:hover {{
-  background: var(--md-surface-highest);
+  border-color: var(--card-border-strong);
 }}
 .search-bar:focus-within {{
-  background: var(--md-surface-highest);
-  box-shadow: inset 0 0 0 2px var(--md-primary);
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px var(--primary-soft);
 }}
 .search-ico {{
-  width: 19px;
-  height: 19px;
+  width: 18px;
+  height: 18px;
   flex: 0 0 auto;
-  color: var(--md-on-surface-variant);
+  color: var(--ink-3);
 }}
 #q {{
   flex: 1 1 auto;
   min-width: 0;
   border: none;
   background: transparent;
-  color: var(--md-on-surface);
+  color: var(--ink);
   font-size: 14.5px;
   font-family: inherit;
   outline: none;
   padding: 10px 0;
 }}
-#q::placeholder {{
-  color: var(--md-on-surface-variant);
+#q::placeholder {{ color: var(--ink-3); }}
+#q::-webkit-search-cancel-button {{ -webkit-appearance: none; }}
+.kbd-hint {{
+  flex: 0 0 auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-3);
+  background: var(--bg-canvas);
+  border: 1px solid var(--card-border);
+  border-radius: 6px;
+  padding: 1px 7px;
+  line-height: 1.5;
 }}
-#q::-webkit-search-cancel-button {{
-  -webkit-appearance: none;
-}}
+.search-bar:focus-within .kbd-hint {{ display: none; }}
 .match-stat {{
   flex: 0 0 auto;
   font-size: 12px;
   font-weight: 600;
-  color: var(--md-on-primary-container);
-  background: var(--md-primary-container);
+  color: var(--primary-ink);
+  background: var(--primary-soft);
   padding: 2px 10px;
-  border-radius: 12px;
+  border-radius: 10px;
   font-variant-numeric: tabular-nums;
 }}
-.match-stat:empty {{
-  display: none;
-}}
+.match-stat:empty {{ display: none; }}
 .clear-btn {{
   flex: 0 0 auto;
   width: 28px;
@@ -3995,93 +4235,96 @@ html, body {{
   border-radius: 14px;
   border: none;
   background: transparent;
-  color: var(--md-on-surface-variant);
+  color: var(--ink-3);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   padding: 0;
-  transition: background 150ms var(--md-ease-effects), transform 220ms var(--md-spring-spatial);
+  transition: background 150ms var(--md-ease-effects), color 150ms var(--md-ease-effects), transform 200ms var(--md-spring-spatial);
 }}
-.clear-btn[hidden] {{
-  display: none;
-}}
-.clear-btn svg {{
-  width: 16px;
-  height: 16px;
-}}
-.clear-btn:hover {{
-  background: var(--md-outline-variant);
-}}
-.clear-btn:active {{
-  transform: scale(0.88);
-}}
+.clear-btn[hidden] {{ display: none; }}
+.clear-btn svg {{ width: 15px; height: 15px; }}
+.clear-btn:hover {{ background: var(--track); color: var(--ink); }}
+.clear-btn:active {{ transform: scale(0.88); }}
 
 .pills {{
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
-  padding-top: 12px;
+  gap: 7px;
+  padding-top: 10px;
 }}
 .pill {{
   display: inline-flex;
   align-items: center;
-  gap: 0;
   flex: 0 1 auto;
   max-width: 100%;
-  border: 1px solid var(--md-outline-variant);
-  background: var(--md-surface-low);
-  color: var(--md-on-surface);
-  padding: 6px 14px;
+  border: 1px solid var(--card-border);
+  background: var(--card);
+  color: var(--ink-2);
+  padding: 5px 12px;
   border-radius: 18px;
-  font-size: 13px;
+  font-family: inherit;
+  font-size: 12.5px;
   font-weight: 500;
-  line-height: 1.3;
+  line-height: 1.35;
   cursor: pointer;
   user-select: none;
+  box-shadow: 0 1px 1px rgba(15, 23, 42, 0.025);
   transition:
-    border-radius 280ms var(--md-spring-shape),
-    transform 220ms var(--md-spring-spatial),
-    background 180ms var(--md-ease-effects),
-    color 180ms var(--md-ease-effects),
-    border-color 180ms var(--md-ease-effects);
+    border-radius 260ms var(--md-spring-shape),
+    transform 200ms var(--md-spring-spatial),
+    background 160ms var(--md-ease-effects),
+    color 160ms var(--md-ease-effects),
+    border-color 160ms var(--md-ease-effects);
 }}
 .pill:hover {{
-  background: var(--md-surface-high);
+  color: var(--ink);
+  border-color: var(--card-border-strong);
+  background: var(--card-hover);
 }}
-.pill:active {{
-  transform: scale(0.96);
-}}
-.pill:focus-visible {{
-  outline: 2px solid var(--md-primary);
-  outline-offset: 2px;
+.pill:active {{ transform: scale(0.96); }}
+.pill:focus-visible {{ outline: 2px solid var(--primary); outline-offset: 2px; }}
+.pill-dot {{
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--acc);
+  margin-right: 7px;
+  flex: 0 0 auto;
+  transition: width 200ms var(--md-ease-effects), margin 200ms var(--md-ease-effects), opacity 160ms var(--md-ease-effects);
 }}
 .pill-ico {{
   width: 0;
-  height: 15px;
+  height: 14px;
   opacity: 0;
   transform: scale(0.4);
   margin-right: 0;
   overflow: hidden;
   transition:
-    width 240ms var(--md-spring-shape),
-    margin-right 240ms var(--md-spring-shape),
-    transform 260ms var(--md-spring-spatial),
-    opacity 160ms var(--md-ease-effects);
+    width 220ms var(--md-spring-shape),
+    margin-right 220ms var(--md-spring-shape),
+    transform 240ms var(--md-spring-spatial),
+    opacity 150ms var(--md-ease-effects);
 }}
 .pill.active {{
-  background: var(--md-primary);
-  color: var(--md-on-primary);
+  background: var(--acc, var(--primary));
+  color: #ffffff;
   border-color: transparent;
   border-radius: 10px;
-  font-weight: 700;
+  font-weight: 650;
+  box-shadow: 0 3px 10px -4px color-mix(in srgb, var(--acc, var(--primary)) 55%, transparent);
 }}
-.pill.pill-master.active {{
-  background: var(--md-tertiary-container);
-  color: var(--md-on-tertiary-container);
+:root[data-theme="dark"] .pill.active {{
+  color: #0b1220;
+}}
+.pill.active .pill-dot {{
+  width: 0;
+  margin-right: 0;
+  opacity: 0;
 }}
 .pill.active .pill-ico {{
-  width: 15px;
+  width: 14px;
   margin-right: 5px;
   opacity: 1;
   transform: scale(1);
@@ -4092,47 +4335,111 @@ html, body {{
   white-space: nowrap;
 }}
 .pill .cnt {{
-  font-size: 12px;
-  opacity: 0.78;
-  margin-left: 5px;
+  font-size: 11.5px;
+  opacity: 0.72;
+  margin-left: 6px;
   font-variant-numeric: tabular-nums;
 }}
 
+/* ---- Feed Chapters ---- */
 .feed-sec {{
-  margin-top: 22px;
+  margin-top: 28px;
 }}
 .sec-head {{
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 0 6px 10px;
+  padding: 0 4px 10px;
+}}
+.sec-id {{
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}}
+.sec-mono {{
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--acc);
+  background: color-mix(in srgb, var(--acc) 13%, var(--card));
+  border: 1px solid color-mix(in srgb, var(--acc) 22%, transparent);
+}}
+.sec-titles {{
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 9px;
+  min-width: 0;
 }}
 .sec-head h2 {{
   margin: 0;
-  font-size: 17px;
-  font-weight: 700;
+  font-size: 16.5px;
+  font-weight: 750;
   letter-spacing: -0.015em;
-  color: var(--md-on-surface);
+  color: var(--ink);
 }}
-.feed-master .sec-head h2 {{
-  color: var(--md-on-tertiary-container);
+.sec-read {{
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}}
+.sec-read:empty {{ display: none; }}
+.sec-actions {{
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
 }}
 .sec-cnt {{
-  flex: 0 0 auto;
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 650;
   font-variant-numeric: tabular-nums;
-  padding: 3px 11px;
-  border-radius: 14px;
-  background: var(--md-secondary-container);
-  color: var(--md-on-secondary-container);
+  padding: 3px 10px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--acc) 11%, var(--card));
+  color: var(--acc);
 }}
-.feed-master .sec-cnt {{
-  background: var(--md-tertiary-container);
-  color: var(--md-on-tertiary-container);
+.sec-fold {{
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  transition: background 150ms var(--md-ease-effects), color 150ms var(--md-ease-effects);
+}}
+.sec-fold:hover {{
+  background: var(--card);
+  border-color: var(--card-border);
+  color: var(--ink);
+}}
+.chev-ico {{
+  width: 17px;
+  height: 17px;
+  transition: transform 240ms var(--md-spring-spatial);
+}}
+.feed-sec.folded .chev-ico {{
+  transform: rotate(-90deg);
+}}
+.feed-sec.folded .art-list {{
+  display: none;
 }}
 
+/* ---- Two-Line M3E Editorial Article Cards ---- */
 .art-list {{
   list-style: none;
   margin: 0;
@@ -4142,16 +4449,43 @@ html, body {{
   gap: 3px;
 }}
 .art-item {{
-  background: var(--md-surface-container);
+  position: relative;
+  background: var(--card);
+  border: 1px solid var(--card-border);
   border-radius: 6px;
+  box-shadow: var(--card-shadow);
   content-visibility: auto;
-  contain-intrinsic-size: auto 48px;
+  contain-intrinsic-size: auto 74px;
+  overflow: hidden;
   transition:
     background 160ms var(--md-ease-effects),
-    transform 220ms var(--md-spring-spatial);
+    border-color 160ms var(--md-ease-effects),
+    transform 200ms var(--md-spring-spatial);
+}}
+.art-item::before {{
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--acc);
+  opacity: 0;
+  transform: scaleY(0.35);
+  transition: opacity 180ms var(--md-ease-effects), transform 220ms var(--md-spring-spatial);
+}}
+.art-item:hover::before {{
+  opacity: 1;
+  transform: scaleY(1);
 }}
 .feed-master .art-item {{
-  background: color-mix(in srgb, var(--md-tertiary-container) 42%, var(--md-surface-container));
+  background: var(--master-bg);
+  border-color: color-mix(in srgb, var(--acc) 22%, var(--card-border));
+}}
+.feed-master .art-item::before {{
+  opacity: 0.72;
+  transform: scaleY(1);
 }}
 .art-item.seg-first {{
   border-top-left-radius: 20px;
@@ -4162,84 +4496,139 @@ html, body {{
   border-bottom-right-radius: 20px;
 }}
 .art-item:hover {{
-  background: var(--md-surface-high);
+  background: var(--card-hover);
+  border-color: var(--card-border-strong);
 }}
 .art-item:active {{
-  transform: scale(0.992);
+  transform: scale(0.994);
 }}
 .art-row {{
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 12px 16px;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 13px 18px;
   text-decoration: none;
-  color: var(--md-on-surface);
+  color: var(--ink);
   border-radius: inherit;
 }}
 .art-row:focus-visible {{
-  outline: 2px solid var(--md-primary);
+  outline: 2px solid var(--primary);
   outline-offset: -2px;
 }}
-.art-row:visited .art-title {{
-  color: var(--md-on-surface-variant);
+.art-body {{
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: transform 200ms var(--md-spring-spatial);
 }}
-.ts {{
+.art-item:hover .art-body {{
+  transform: translateX(2px);
+}}
+.art-head {{
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+}}
+.inline-tag {{
+  display: inline-flex;
+  align-items: center;
+  font-size: 11.5px;
+  font-weight: 650;
+  line-height: 1.3;
+  padding: 1.5px 8px;
+  border-radius: 7px;
+  color: var(--acc);
+  background: color-mix(in srgb, var(--acc) 12%, transparent);
   flex: 0 0 auto;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 12px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  color: var(--md-on-secondary-container);
-  background: var(--md-surface-highest);
-  padding: 3px 8px;
-  border-radius: 8px;
-  transition: opacity 180ms var(--md-ease-effects);
 }}
 .art-title {{
-  flex: 1 1 auto;
-  font-size: 15px;
-  font-weight: 500;
+  font-size: 15.25px;
+  font-weight: 560;
   line-height: 1.48;
-  color: var(--md-on-surface);
+  color: var(--ink);
   word-break: break-word;
   transition: color 160ms var(--md-ease-effects), opacity 180ms var(--md-ease-effects);
 }}
 .art-item:hover .art-title {{
-  color: var(--md-link);
+  color: var(--primary);
+}}
+.art-meta {{
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink-3);
+  line-height: 1.3;
+}}
+.ts {{
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.8px;
+  font-variant-numeric: tabular-nums;
+}}
+.meta-sep {{
+  opacity: 0.55;
+}}
+.dom {{
+  font-size: 11.8px;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}}
+.art-tail {{
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}}
+.ext-ico {{
+  width: 16px;
+  height: 16px;
+  color: var(--ink-3);
+  opacity: 0;
+  transform: translate(-3px, 3px);
+  transition: opacity 160ms var(--md-ease-effects), transform 220ms var(--md-spring-spatial), color 160ms var(--md-ease-effects);
+}}
+.art-item:hover .ext-ico {{
+  opacity: 0.85;
+  transform: translate(0, 0);
+  color: var(--primary);
 }}
 .read-tag {{
-  flex: 0 0 auto;
   display: none;
   align-items: center;
   gap: 3px;
   font-size: 11.5px;
   font-weight: 600;
-  color: var(--md-on-primary-container);
-  background: var(--md-primary-container);
-  padding: 2px 9px;
-  border-radius: 12px;
+  color: var(--primary-ink);
+  background: var(--primary-soft);
+  padding: 3px 9px;
+  border-radius: 10px;
   cursor: pointer;
   transition: opacity 150ms var(--md-ease-effects);
 }}
-.read-tag:hover {{
-  opacity: 0.8;
-}}
-.read-ico {{
-  width: 13px;
-  height: 13px;
-}}
+.read-tag:hover {{ opacity: 0.78; }}
+.read-ico {{ width: 12px; height: 12px; }}
+
 .art-item.read {{
-  background: var(--md-surface-low);
+  background: var(--card-read);
+  box-shadow: none;
 }}
 .art-item.read:hover {{
-  background: var(--md-surface-container);
+  background: var(--card);
 }}
 .art-item.read .art-title {{
-  color: var(--md-on-surface-variant);
-  opacity: 0.68;
+  color: var(--ink-2);
+  opacity: 0.66;
 }}
-.art-item.read .ts {{
-  opacity: 0.56;
+.art-item.read .inline-tag,
+.art-item.read .art-meta {{
+  opacity: 0.62;
 }}
 .art-item.read .read-tag {{
   display: inline-flex;
@@ -4247,15 +4636,51 @@ html, body {{
 
 .empty-box {{
   margin-top: 24px;
-  padding: 28px 20px;
+  padding: 34px 20px;
   text-align: center;
-  color: var(--md-on-surface-variant);
-  background: var(--md-surface-container);
-  border-radius: 24px;
+  color: var(--ink-2);
+  background: var(--card);
+  border: 1px solid var(--card-border);
+  border-radius: 22px;
   font-size: 14.5px;
   font-weight: 500;
 }}
 
+/* ---- Colophon Footer ---- */
+.colophon {{
+  margin-top: 38px;
+  padding-top: 20px;
+  border-top: 1px solid var(--card-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 12.5px;
+  color: var(--ink-3);
+}}
+.col-reset {{
+  border: none;
+  background: transparent;
+  color: var(--ink-3);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 4px 8px;
+  border-radius: 8px;
+  transition: background 150ms var(--md-ease-effects), color 150ms var(--md-ease-effects);
+}}
+.col-reset:hover {{
+  background: var(--card);
+  color: var(--ink);
+}}
+.col-reset.confirm {{
+  color: #be3455;
+  background: rgba(190, 52, 85, 0.1);
+}}
+
+/* ---- Floating Back-to-Top FAB ---- */
 #to-top {{
   position: fixed;
   right: clamp(14px, 3vw, 28px);
@@ -4266,20 +4691,20 @@ html, body {{
   gap: 6px;
   padding: 11px 18px;
   border-radius: 16px;
-  border: none;
-  background: var(--md-primary-container);
-  color: var(--md-on-primary-container);
+  border: 1px solid var(--card-border);
+  background: var(--card);
+  color: var(--ink);
   font-family: inherit;
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 700;
   cursor: pointer;
   opacity: 0;
-  transform: translateY(14px) scale(0.9);
+  transform: translateY(14px) scale(0.92);
   pointer-events: none;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.24);
+  box-shadow: var(--card-shadow-lg);
   transition:
     opacity 180ms var(--md-ease-effects),
-    transform 300ms var(--md-spring-spatial),
+    transform 280ms var(--md-spring-spatial),
     border-radius 260ms var(--md-spring-shape),
     background 180ms var(--md-ease-effects),
     color 180ms var(--md-ease-effects);
@@ -4291,38 +4716,20 @@ html, body {{
 }}
 #to-top:hover {{
   border-radius: 24px;
-  background: var(--md-primary);
-  color: var(--md-on-primary);
+  background: var(--primary);
+  color: var(--on-primary);
+  border-color: transparent;
 }}
-#to-top:active {{
-  transform: scale(0.94);
-}}
-.fab-ico {{
-  width: 18px;
-  height: 18px;
-}}
+#to-top:active {{ transform: scale(0.94); }}
+.fab-ico {{ width: 17px; height: 17px; }}
 
-@media (max-width: 560px) {{
-  .hero {{
-    border-radius: 22px;
-  }}
-  .art-row {{
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px 8px;
-    padding: 11px 14px;
-  }}
-  .art-title {{
-    flex-basis: 100%;
-    order: 2;
-  }}
-  .ts {{
-    order: 1;
-  }}
-  .read-tag {{
-    order: 1;
-    margin-left: auto;
-  }}
+@media (max-width: 600px) {{
+  .hero {{ border-radius: 22px; }}
+  .kbd-hint {{ display: none; }}
+  .ext-ico {{ display: none; }}
+  .art-row {{ padding: 12px 14px; gap: 10px; }}
+  .art-title {{ font-size: 14.8px; }}
+  .hero-panel {{ width: 100%; justify-content: space-between; }}
 }}
 @media (prefers-reduced-motion: reduce) {{
   *, *::before, *::after {{
@@ -4336,12 +4743,25 @@ html, body {{
 {symbol_sprite}
 <div class="wrap">
   <header class="hero">
-    <div class="eyebrow">NewsFlash</div>
-    <h1>{html.escape(display_title)}</h1>
-    <div class="hero-stats">{hero_stats}</div>
+    <div class="hero-top">
+      <div class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span><span>NewsFlash · Evening Edition</span></div>
+      <button type="button" class="theme-btn" id="theme-btn" aria-label="切换深色或浅色主题">
+        <svg class="ico-sun" aria-hidden="true"><use href="#i-sun"/></svg>
+        <svg class="ico-moon" aria-hidden="true"><use href="#i-moon"/></svg>
+        <span id="theme-lbl">深色</span>
+      </button>
+    </div>
+    <div class="hero-main">
+      <div class="hero-copy">
+        <h1>{html.escape(display_title)}</h1>
+        <p class="hero-sub">{hero_sub}</p>
+      </div>
+      {hero_right_html}
+    </div>
   </header>
   {controls_html}
   {body_main}
+  {footer_html}
 </div>
 <button id="to-top" type="button" aria-label="返回顶部"><svg class="fab-ico" aria-hidden="true"><use href="#i-up"/></svg><span>顶部</span></button>
 <script>
@@ -4350,6 +4770,20 @@ html, body {{
   var inTg = Boolean(tg && tg.platform && tg.platform !== "unknown");
   if (tg) {{
     try {{ tg.ready(); tg.expand(); }} catch (e) {{}}
+  }}
+
+  var themeBtn = document.getElementById("theme-btn");
+  var themeLbl = document.getElementById("theme-lbl");
+  function refreshThemeLabel() {{
+    if (!themeLbl) return;
+    themeLbl.textContent = document.documentElement.dataset.theme === "dark" ? "浅色" : "深色";
+  }}
+  refreshThemeLabel();
+  if (themeBtn) {{
+    themeBtn.addEventListener("click", function() {{
+      if (typeof window.__nfToggleTheme === "function") window.__nfToggleTheme();
+      refreshThemeLabel();
+    }});
   }}
 
   var READ_KEY = "nf_read_v1";
@@ -4367,35 +4801,59 @@ html, body {{
     }} catch (e) {{}}
   }}
 
+  var totalCount = {total_articles};
+  var RING_CIRC = 97.4;
   var readStatEl = document.getElementById("read-stat");
+  var readPctEl = document.getElementById("read-pct");
+  var ringFg = document.getElementById("ring-fg");
   var unreadOnly = false;
+
   var secRecords = Array.from(document.querySelectorAll(".feed-sec")).map(function(sec) {{
     var srcKey = sec.dataset.src || "";
     var srcName = sec.dataset.name || "";
     var cntEl = sec.querySelector(".sec-cnt");
+    var secReadEl = sec.querySelector(".sec-read");
+    var foldBtn = sec.querySelector(".sec-fold");
     var items = Array.from(sec.querySelectorAll(".art-item")).map(function(li) {{
       var a = li.querySelector(".art-row");
-      var titleEl = li.querySelector(".art-title");
+      var headEl = li.querySelector(".art-head");
+      var domEl = li.querySelector(".dom");
       var readBtn = li.querySelector(".read-tag");
       var url = a ? a.href : "";
-      var q = (srcName + " " + (titleEl ? titleEl.textContent : "")).toLowerCase();
+      var q = (srcName + " " + (headEl ? headEl.textContent : "") + " " + (domEl ? domEl.textContent : "")).toLowerCase();
       var isRead = Boolean(url && readSet.has(url));
       if (isRead) li.classList.add("read");
       return {{ li: li, a: a, readBtn: readBtn, url: url, q: q, isRead: isRead }};
     }});
-    return {{ sec: sec, srcKey: srcKey, cntEl: cntEl, items: items }};
+    if (foldBtn) {{
+      foldBtn.addEventListener("click", function() {{
+        var folded = sec.classList.toggle("folded");
+        foldBtn.setAttribute("aria-expanded", folded ? "false" : "true");
+      }});
+    }}
+    return {{ sec: sec, srcKey: srcKey, cntEl: cntEl, secReadEl: secReadEl, items: items }};
   }});
 
   function updateReadCount() {{
-    if (!readStatEl) return;
     var count = 0;
     for (var i = 0; i < secRecords.length; i++) {{
-      var items = secRecords[i].items;
-      for (var j = 0; j < items.length; j++) {{
-        if (items[j].isRead) count++;
+      var sr = secRecords[i];
+      var secRead = 0;
+      for (var j = 0; j < sr.items.length; j++) {{
+        if (sr.items[j].isRead) secRead++;
+      }}
+      count += secRead;
+      if (sr.secReadEl) {{
+        sr.secReadEl.textContent = secRead > 0 ? ("已读 " + secRead + "/" + sr.items.length) : "";
       }}
     }}
-    readStatEl.textContent = "已读 " + count;
+    if (readStatEl) readStatEl.textContent = count + " / " + totalCount;
+    var pct = totalCount > 0 ? Math.round((count / totalCount) * 100) : 0;
+    if (readPctEl) readPctEl.textContent = "已读 " + pct + "%";
+    if (ringFg) {{
+      var ratio = totalCount > 0 ? (count / totalCount) : 0;
+      ringFg.style.strokeDashoffset = (RING_CIRC * (1 - ratio)).toFixed(2);
+    }}
   }}
 
   function setItemRead(rec, state) {{
@@ -4438,7 +4896,19 @@ html, body {{
   var clearBtn = document.getElementById("q-clear");
   var statEl = document.getElementById("match-stat");
   var noMatchEl = document.getElementById("no-match");
+  var modeAllBtn = document.getElementById("mode-all");
   var unreadToggle = document.getElementById("unread-toggle");
+
+  function syncReadModeBtns() {{
+    if (modeAllBtn) {{
+      modeAllBtn.classList.toggle("active", !unreadOnly);
+      modeAllBtn.setAttribute("aria-pressed", unreadOnly ? "false" : "true");
+    }}
+    if (unreadToggle) {{
+      unreadToggle.classList.toggle("active", unreadOnly);
+      unreadToggle.setAttribute("aria-pressed", unreadOnly ? "true" : "false");
+    }}
+  }}
 
   function applyFilter() {{
     var kw = (qInput ? qInput.value : "").trim().toLowerCase();
@@ -4467,6 +4937,9 @@ html, body {{
       if (lastVis) lastVis.classList.add("seg-last");
       sr.sec.style.display = secVisible > 0 ? "" : "none";
       if (sr.cntEl) sr.cntEl.textContent = secVisible + " 篇";
+      if (kw && secVisible > 0 && sr.sec.classList.contains("folded")) {{
+        sr.sec.classList.remove("folded");
+      }}
       visibleTotal += secVisible;
     }}
 
@@ -4474,11 +4947,18 @@ html, body {{
     if (noMatchEl) noMatchEl.hidden = visibleTotal > 0;
   }}
 
+  if (modeAllBtn) {{
+    modeAllBtn.addEventListener("click", function() {{
+      if (!unreadOnly) return;
+      unreadOnly = false;
+      syncReadModeBtns();
+      applyFilter();
+    }});
+  }}
   if (unreadToggle) {{
     unreadToggle.addEventListener("click", function() {{
       unreadOnly = !unreadOnly;
-      unreadToggle.classList.toggle("active", unreadOnly);
-      unreadToggle.setAttribute("aria-pressed", unreadOnly ? "true" : "false");
+      syncReadModeBtns();
       applyFilter();
     }});
   }}
@@ -4514,10 +4994,7 @@ html, body {{
         qInput.value = "";
         activeSrc = "all";
         unreadOnly = false;
-        if (unreadToggle) {{
-          unreadToggle.classList.remove("active");
-          unreadToggle.setAttribute("aria-pressed", "false");
-        }}
+        syncReadModeBtns();
         if (pillsWrap) {{
           pillsWrap.querySelectorAll(".pill").forEach(function(p) {{
             var isAll = p.dataset.src === "all";
@@ -4531,6 +5008,36 @@ html, body {{
     }});
   }}
 
+  var clearReadBtn = document.getElementById("clear-read");
+  if (clearReadBtn) {{
+    var clearArmTimer = 0;
+    clearReadBtn.addEventListener("click", function() {{
+      if (!clearReadBtn.classList.contains("confirm")) {{
+        clearReadBtn.classList.add("confirm");
+        clearReadBtn.textContent = "再次点击确认清空";
+        clearArmTimer = window.setTimeout(function() {{
+          clearReadBtn.classList.remove("confirm");
+          clearReadBtn.textContent = "清空已读记录";
+        }}, 3500);
+        return;
+      }}
+      window.clearTimeout(clearArmTimer);
+      clearReadBtn.classList.remove("confirm");
+      clearReadBtn.textContent = "清空已读记录";
+      for (var i = 0; i < secRecords.length; i++) {{
+        var items = secRecords[i].items;
+        for (var j = 0; j < items.length; j++) {{
+          items[j].isRead = false;
+          items[j].li.classList.remove("read");
+          readSet.delete(items[j].url);
+        }}
+      }}
+      saveReadSet();
+      updateReadCount();
+      applyFilter();
+    }});
+  }}
+
   var toTop = document.getElementById("to-top");
   var controlsEl = document.getElementById("controls");
   var scrollRaf = 0;
@@ -4538,7 +5045,7 @@ html, body {{
   function onScroll() {{
     var y = window.scrollY;
     if (toTop) toTop.classList.toggle("show", y > 320);
-    if (controlsEl) controlsEl.classList.toggle("stuck", y > 100);
+    if (controlsEl) controlsEl.classList.toggle("stuck", y > 130);
   }}
 
   window.addEventListener("scroll", function() {{
