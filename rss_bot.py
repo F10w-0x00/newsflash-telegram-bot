@@ -1904,6 +1904,23 @@ def render_web_digest_html(
         '<path d="M12 5.4 5.6 11.8l1.4 1.4 4-4V19h2V9.2l4 4 1.4-1.4z" fill="currentColor"/>'
         "</svg>"
     )
+    read_check_svg = (
+        '<svg class="read-ico" viewBox="0 0 16 16" aria-hidden="true">'
+        '<path d="M6.2 11.8 2.6 8.2l1-1 2.6 2.6 6.2-6.2 1 1z" fill="currentColor"/>'
+        "</svg>"
+    )
+    # 无缝周期正弦波路径（波长 λ=28px，重复 42 周期=1176px，确保宽屏满载平移零接缝）
+    wave_d = "M 0 6 " + "q 7 -4.6 14 0 t 14 0 " * 42
+    hero_wave_svg = (
+        '<svg class="wave-svg" viewBox="0 0 1176 12" preserveAspectRatio="none" aria-hidden="true">'
+        f'<path class="wave-path" d="{wave_d}"/>'
+        "</svg>"
+    )
+    scroll_wave_svg = (
+        '<svg class="scroll-wave-svg" viewBox="0 0 1176 8" preserveAspectRatio="none" aria-hidden="true">'
+        f'<path class="scroll-wave-path" d="M 0 4 {"q 7 -2.8 14 0 t 14 0 " * 42}"/>'
+        "</svg>"
+    )
 
     filter_pills = [
         f'<button type="button" class="pill active" data-src="all" aria-pressed="true">'
@@ -1940,7 +1957,7 @@ def render_web_digest_html(
                 f'<a class="art-row" href="{safe_link}" target="_blank" rel="noopener noreferrer">'
                 f'<span class="ts">{html.escape(ts)}</span>'
                 f'<span class="art-title">{safe_title}</span>'
-                f'<span class="read-tag" aria-hidden="true">已读</span>'
+                f'<span class="read-tag" aria-hidden="true">{read_check_svg}已读</span>'
                 f"</a></li>"
             )
 
@@ -1956,6 +1973,7 @@ def render_web_digest_html(
         body_main = '<div class="empty-box" role="status">过去 24 小时各订阅源均很安静，暂无新的公开动态。</div>'
         controls_html = ""
         hero_stats = '<span class="stat-chip">暂无新增动态</span>'
+        hero_progress_html = ""
     else:
         controls_html = (
             '<div class="controls">'
@@ -1966,6 +1984,10 @@ def render_web_digest_html(
             f'<button id="q-clear" type="button" class="clear-btn" aria-label="清除搜索" hidden>{clear_svg}</button>'
             "</div>"
             f'<nav class="pills" id="pills" aria-label="按订阅源筛选">{"".join(filter_pills)}</nav>'
+            '<div class="scroll-progress" aria-hidden="true">'
+            f'<div class="scroll-wave-fill" id="scroll-fill">{scroll_wave_svg}</div>'
+            '<div class="scroll-track"></div>'
+            "</div>"
             "</div>"
         )
         body_main = (
@@ -1976,7 +1998,19 @@ def render_web_digest_html(
         hero_stats = (
             f'<span class="stat-chip stat-primary">{total_articles} 篇文章</span>'
             f'<span class="stat-chip">{total_sources} 个来源</span>'
-            f'<span class="stat-chip stat-read" id="read-stat">已读 0</span>'
+            '<button type="button" class="stat-toggle" id="unread-toggle" aria-pressed="false">仅看未读</button>'
+        )
+        hero_progress_html = (
+            '<div class="read-progress" aria-label="今日阅读进度">'
+            '<div class="read-meta">'
+            '<span class="read-label">阅读进度</span>'
+            f'<span class="read-ratio" id="read-stat">已读 0 / {total_articles} · 0%</span>'
+            "</div>"
+            '<div class="wavy-bar" id="read-wavy">'
+            f'<div class="wave-fill" id="read-fill" style="width:0%">{hero_wave_svg}</div>'
+            '<div class="wave-track"><span class="wave-stop"></span></div>'
+            "</div>"
+            "</div>"
         )
 
     safe_page_title = html.escape(page_title)
@@ -2012,8 +2046,9 @@ def render_web_digest_html(
   --md-on-tertiary-container: color-mix(in srgb, #743473 68%, var(--md-on-surface));
   --md-outline-variant: color-mix(in srgb, var(--md-on-surface) 14%, transparent);
   --md-link: var(--tg-theme-link-color, var(--md-primary));
-  --md-spring-spatial: cubic-bezier(0.34, 1.56, 0.64, 1);
-  --md-spring-fast: cubic-bezier(0.28, 1.38, 0.52, 1);
+  /* Official M3E Motion Roles: gentle spatial spring + smooth shape morph + zero-overshoot effects */
+  --md-spring-spatial: cubic-bezier(0.34, 1.24, 0.64, 1);
+  --md-spring-shape: cubic-bezier(0.22, 1.08, 0.36, 1);
   --md-ease-effects: cubic-bezier(0.2, 0, 0, 1);
 }}
 @media (prefers-color-scheme: dark) {{
@@ -2061,7 +2096,7 @@ html, body {{
 .hero {{
   background: var(--md-surface-low);
   border-radius: 28px;
-  padding: clamp(18px, 3vw, 26px) clamp(18px, 3vw, 28px);
+  padding: clamp(18px, 3vw, 24px) clamp(18px, 3vw, 26px);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -2084,6 +2119,7 @@ html, body {{
 .hero-stats {{
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
   margin-top: 2px;
 }}
@@ -2091,7 +2127,7 @@ html, body {{
   display: inline-flex;
   align-items: center;
   padding: 4px 12px;
-  border-radius: 9999px;
+  border-radius: 16px;
   background: var(--md-surface-high);
   color: var(--md-on-surface-variant);
   font-size: 12.5px;
@@ -2102,8 +2138,123 @@ html, body {{
   background: var(--md-primary-container);
   color: var(--md-on-primary-container);
 }}
+.stat-toggle {{
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 12px;
+  border-radius: 16px;
+  border: 1px solid var(--md-outline-variant);
+  background: transparent;
+  color: var(--md-on-surface-variant);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    border-radius 260ms var(--md-spring-shape),
+    transform 220ms var(--md-spring-spatial),
+    background 180ms var(--md-ease-effects),
+    color 180ms var(--md-ease-effects),
+    border-color 180ms var(--md-ease-effects);
+}}
+.stat-toggle:hover {{
+  background: var(--md-surface-high);
+}}
+.stat-toggle:active {{
+  transform: scale(0.95);
+}}
+.stat-toggle.active {{
+  border-radius: 9px;
+  border-color: transparent;
+  background: var(--md-primary);
+  color: var(--md-on-primary);
+}}
 
-/* M3E Sticky Controls: Docked Pill Search Bar + Shape-Morphing Chips */
+/* M3E Linear Wavy Progress Indicator (Reading Completion) */
+@keyframes md-wave-flow {{
+  from {{ transform: translateX(0); }}
+  to {{ transform: translateX(-28px); }}
+}}
+.read-progress {{
+  margin-top: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}}
+.read-meta {{
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}}
+.read-label {{
+  font-weight: 600;
+  color: var(--md-on-surface-variant);
+}}
+.read-ratio {{
+  font-weight: 700;
+  color: var(--md-primary);
+  font-variant-numeric: tabular-nums;
+}}
+.wavy-bar {{
+  display: flex;
+  align-items: center;
+  height: 12px;
+  gap: 0;
+}}
+.wavy-bar.has-progress {{
+  gap: 6px;
+}}
+.wave-fill {{
+  height: 12px;
+  min-width: 0;
+  overflow: hidden;
+  flex: 0 0 auto;
+  transition: width 460ms var(--md-spring-spatial);
+}}
+.wave-svg {{
+  display: block;
+  width: 1176px;
+  height: 12px;
+  animation: md-wave-flow 1.35s linear infinite;
+  will-change: transform;
+}}
+.wave-path {{
+  fill: none;
+  stroke: var(--md-primary);
+  stroke-width: 3.2;
+  stroke-linecap: round;
+}}
+.wavy-bar.complete {{
+  gap: 0;
+}}
+.wavy-bar.complete .wave-svg {{
+  animation-play-state: paused;
+}}
+.wave-track {{
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 4px;
+  border-radius: 4px;
+  background: var(--md-surface-highest);
+  overflow: hidden;
+}}
+.wavy-bar.complete .wave-track {{
+  display: none;
+}}
+.wave-stop {{
+  position: absolute;
+  right: 0;
+  top: 0;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--md-primary);
+}}
+
+/* M3E Sticky Controls: Docked Pill Search Bar + Smooth Shape-Morphing Chips + Wavy Scroll Edge */
 .controls {{
   position: sticky;
   top: 0;
@@ -2111,7 +2262,7 @@ html, body {{
   background: color-mix(in srgb, var(--md-surface) 92%, transparent);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
-  padding: 14px 0 12px;
+  padding: 14px 0 0;
 }}
 @media (max-height: 520px) {{
   .controls {{
@@ -2123,11 +2274,11 @@ html, body {{
   display: flex;
   align-items: center;
   background: var(--md-surface-high);
-  border-radius: 9999px;
+  border-radius: 24px;
   min-height: 46px;
   padding: 0 12px 0 16px;
   gap: 10px;
-  transition: background 180ms var(--md-ease-effects), box-shadow 220ms var(--md-ease-effects);
+  transition: background 180ms var(--md-ease-effects), box-shadow 200ms var(--md-ease-effects);
 }}
 .search-bar:hover {{
   background: var(--md-surface-highest);
@@ -2166,7 +2317,7 @@ html, body {{
   color: var(--md-on-primary-container);
   background: var(--md-primary-container);
   padding: 2px 10px;
-  border-radius: 9999px;
+  border-radius: 12px;
   font-variant-numeric: tabular-nums;
 }}
 .match-stat:empty {{
@@ -2176,7 +2327,7 @@ html, body {{
   flex: 0 0 auto;
   width: 28px;
   height: 28px;
-  border-radius: 9999px;
+  border-radius: 14px;
   border: none;
   background: transparent;
   color: var(--md-on-surface-variant);
@@ -2185,7 +2336,7 @@ html, body {{
   justify-content: center;
   cursor: pointer;
   padding: 0;
-  transition: background 150ms var(--md-ease-effects), transform 260ms var(--md-spring-fast);
+  transition: background 150ms var(--md-ease-effects), transform 220ms var(--md-spring-spatial);
 }}
 .clear-btn[hidden] {{
   display: none;
@@ -2201,32 +2352,32 @@ html, body {{
   transform: scale(0.88);
 }}
 
-/* M3E Shape-Morphing Filter Chips (Wrap Responsively) */
+/* M3E Shape-Morphing Filter Chips (Real 18px <-> 10px interpolation, zero 9999px snap!) */
 .pills {{
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  padding-top: 12px;
+  padding: 12px 0 10px;
 }}
 .pill {{
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 0;
   flex: 0 1 auto;
   max-width: 100%;
   border: 1px solid var(--md-outline-variant);
   background: var(--md-surface-low);
   color: var(--md-on-surface);
   padding: 6px 14px;
-  border-radius: 9999px;
+  border-radius: 18px;
   font-size: 13px;
   font-weight: 500;
   line-height: 1.3;
   cursor: pointer;
   user-select: none;
   transition:
-    border-radius 360ms var(--md-spring-spatial),
-    transform 280ms var(--md-spring-fast),
+    border-radius 280ms var(--md-spring-shape),
+    transform 220ms var(--md-spring-spatial),
     background 180ms var(--md-ease-effects),
     color 180ms var(--md-ease-effects),
     border-color 180ms var(--md-ease-effects);
@@ -2235,8 +2386,7 @@ html, body {{
   background: var(--md-surface-high);
 }}
 .pill:active {{
-  transform: scale(0.95);
-  border-radius: 14px;
+  transform: scale(0.96);
 }}
 .pill:focus-visible {{
   outline: 2px solid var(--md-primary);
@@ -2246,21 +2396,27 @@ html, body {{
   width: 0;
   height: 15px;
   opacity: 0;
-  margin-right: -5px;
+  transform: scale(0.4);
+  margin-right: 0;
   overflow: hidden;
-  transition: width 320ms var(--md-spring-spatial), opacity 180ms var(--md-ease-effects), margin 320ms var(--md-spring-spatial);
+  transition:
+    width 240ms var(--md-spring-shape),
+    margin-right 240ms var(--md-spring-shape),
+    transform 260ms var(--md-spring-spatial),
+    opacity 160ms var(--md-ease-effects);
 }}
 .pill.active {{
   background: var(--md-primary);
   color: var(--md-on-primary);
   border-color: transparent;
-  border-radius: 12px;
+  border-radius: 10px;
   font-weight: 700;
 }}
 .pill.active .pill-ico {{
   width: 15px;
+  margin-right: 5px;
   opacity: 1;
-  margin-right: 0;
+  transform: scale(1);
 }}
 .pill-lbl {{
   overflow: hidden;
@@ -2270,12 +2426,50 @@ html, body {{
 .pill .cnt {{
   font-size: 12px;
   opacity: 0.78;
+  margin-left: 5px;
   font-variant-numeric: tabular-nums;
+}}
+
+/* Sleek Wavy Scroll Progress Bar along sticky controls bottom edge */
+.scroll-progress {{
+  display: flex;
+  align-items: center;
+  height: 8px;
+  gap: 0;
+}}
+.scroll-progress.scrolling {{
+  gap: 4px;
+}}
+.scroll-wave-fill {{
+  height: 8px;
+  width: 0%;
+  overflow: hidden;
+  flex: 0 0 auto;
+}}
+.scroll-wave-svg {{
+  display: block;
+  width: 1176px;
+  height: 8px;
+  animation: md-wave-flow 1.6s linear infinite;
+  will-change: transform;
+}}
+.scroll-wave-path {{
+  fill: none;
+  stroke: var(--md-primary);
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  opacity: 0.85;
+}}
+.scroll-track {{
+  flex: 1 1 auto;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--md-outline-variant);
 }}
 
 /* M3E Section Headers + Segmented Rounded List Cards */
 .feed-sec {{
-  margin-top: 24px;
+  margin-top: 22px;
 }}
 .sec-head {{
   display: flex;
@@ -2300,7 +2494,7 @@ html, body {{
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   padding: 3px 11px;
-  border-radius: 9999px;
+  border-radius: 14px;
   background: var(--md-secondary-container);
   color: var(--md-on-secondary-container);
 }}
@@ -2309,7 +2503,7 @@ html, body {{
   color: var(--md-on-tertiary-container);
 }}
 
-/* Signature M3E Segmented List Container */
+/* Signature M3E Segmented List Container (Stable geometry on hover, clean tactile press) */
 .art-list {{
   list-style: none;
   margin: 0;
@@ -2322,9 +2516,8 @@ html, body {{
   background: var(--md-surface-container);
   border-radius: 6px;
   transition:
-    border-radius 340ms var(--md-spring-spatial),
     background 160ms var(--md-ease-effects),
-    transform 260ms var(--md-spring-fast);
+    transform 220ms var(--md-spring-spatial);
 }}
 .feed-master .art-item {{
   background: color-mix(in srgb, var(--md-tertiary-container) 42%, var(--md-surface-container));
@@ -2339,15 +2532,13 @@ html, body {{
 }}
 .art-item:hover {{
   background: var(--md-surface-high);
-  border-radius: 16px;
 }}
 .art-item:active {{
   transform: scale(0.992);
-  border-radius: 18px;
 }}
 .art-row {{
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 12px;
   padding: 12px 16px;
   text-decoration: none;
@@ -2357,6 +2548,9 @@ html, body {{
 .art-row:focus-visible {{
   outline: 2px solid var(--md-primary);
   outline-offset: -2px;
+}}
+.art-row:visited .art-title {{
+  color: var(--md-on-surface-variant);
 }}
 .ts {{
   flex: 0 0 auto;
@@ -2385,21 +2579,31 @@ html, body {{
 .read-tag {{
   flex: 0 0 auto;
   display: none;
-  font-size: 11px;
+  align-items: center;
+  gap: 3px;
+  font-size: 11.5px;
   font-weight: 600;
-  color: var(--md-on-surface-variant);
-  background: var(--md-surface-low);
-  padding: 2px 8px;
-  border-radius: 9999px;
+  color: var(--md-on-primary-container);
+  background: var(--md-primary-container);
+  padding: 2px 9px;
+  border-radius: 12px;
+}}
+.read-ico {{
+  width: 13px;
+  height: 13px;
 }}
 .art-item.read {{
   background: var(--md-surface-low);
 }}
+.art-item.read:hover {{
+  background: var(--md-surface-container);
+}}
 .art-item.read .art-title {{
-  opacity: 0.48;
+  color: var(--md-on-surface-variant);
+  opacity: 0.68;
 }}
 .art-item.read .ts {{
-  opacity: 0.52;
+  opacity: 0.56;
 }}
 .art-item.read .read-tag {{
   display: inline-flex;
@@ -2416,7 +2620,7 @@ html, body {{
   font-weight: 500;
 }}
 
-/* M3E Expressive Extended FAB */
+/* M3E Expressive Extended FAB (Real 16px <-> 24px radius interpolation) */
 #to-top {{
   position: fixed;
   right: clamp(14px, 3vw, 28px);
@@ -2425,8 +2629,8 @@ html, body {{
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 12px 18px;
-  border-radius: 18px;
+  padding: 11px 18px;
+  border-radius: 16px;
   border: none;
   background: var(--md-primary-container);
   color: var(--md-on-primary-container);
@@ -2435,14 +2639,15 @@ html, body {{
   font-weight: 700;
   cursor: pointer;
   opacity: 0;
-  transform: translateY(16px) scale(0.88);
+  transform: translateY(14px) scale(0.9);
   pointer-events: none;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.24);
   transition:
-    opacity 200ms var(--md-ease-effects),
-    transform 380ms var(--md-spring-spatial),
-    border-radius 320ms var(--md-spring-spatial),
-    background 160ms var(--md-ease-effects);
+    opacity 180ms var(--md-ease-effects),
+    transform 300ms var(--md-spring-spatial),
+    border-radius 260ms var(--md-spring-shape),
+    background 180ms var(--md-ease-effects),
+    color 180ms var(--md-ease-effects);
 }}
 #to-top.show {{
   opacity: 1;
@@ -2450,13 +2655,12 @@ html, body {{
   pointer-events: auto;
 }}
 #to-top:hover {{
-  border-radius: 28px;
+  border-radius: 24px;
   background: var(--md-primary);
   color: var(--md-on-primary);
 }}
 #to-top:active {{
-  transform: scale(0.93);
-  border-radius: 12px;
+  transform: scale(0.94);
 }}
 .fab-ico {{
   width: 18px;
@@ -2469,6 +2673,7 @@ html, body {{
   }}
   .art-row {{
     flex-wrap: wrap;
+    align-items: center;
     gap: 6px 8px;
     padding: 11px 14px;
   }}
@@ -2498,6 +2703,7 @@ html, body {{
     <div class="eyebrow">NewsFlash</div>
     <h1>{html.escape(display_title)}</h1>
     <div class="hero-stats">{hero_stats}</div>
+    {hero_progress_html}
   </header>
   {controls_html}
   {body_main}
@@ -2519,24 +2725,36 @@ html, body {{
   }} catch (e) {{}}
 
   var readStatEl = document.getElementById("read-stat");
+  var readFillEl = document.getElementById("read-fill");
+  var readWavyEl = document.getElementById("read-wavy");
   var allItems = Array.from(document.querySelectorAll(".art-item"));
+  var totalCount = allItems.length;
+  var unreadOnly = false;
 
-  function updateReadCounter() {{
-    if (!readStatEl) return;
+  function updateReadProgress() {{
     var count = 0;
     allItems.forEach(function(li) {{
       if (li.classList.contains("read")) count++;
     }});
-    readStatEl.textContent = "已读 " + count;
+    var rawPct = totalCount > 0 ? (count / totalCount) * 100 : 0;
+    var pctLabel = count === 0 ? "0%" : (rawPct < 1 ? "<1%" : Math.round(rawPct) + "%");
+    var visualPct = count === 0 ? 0 : (count >= totalCount ? 100 : Math.max(4, rawPct));
+    if (readStatEl) readStatEl.textContent = "已读 " + count + " / " + totalCount + " · " + pctLabel;
+    if (readFillEl) readFillEl.style.width = visualPct.toFixed(1) + "%";
+    if (readWavyEl) {{
+      readWavyEl.classList.toggle("has-progress", count > 0 && count < totalCount);
+      readWavyEl.classList.toggle("complete", totalCount > 0 && count >= totalCount);
+    }}
   }}
 
   function markRead(url, itemEl) {{
     if (itemEl) itemEl.classList.add("read");
     readSet.add(url);
-    updateReadCounter();
+    updateReadProgress();
+    if (unreadOnly) applyFilter();
     try {{
       var arr = Array.from(readSet);
-      if (arr.length > 1500) arr = arr.slice(arr.length - 1500);
+      if (arr.length > 2000) arr = arr.slice(arr.length - 2000);
       localStorage.setItem(READ_KEY, JSON.stringify(arr));
     }} catch (e) {{}}
   }}
@@ -2552,14 +2770,17 @@ html, body {{
         try {{ tg.openLink(a.href); }} catch (e) {{ window.open(a.href, "_blank", "noopener"); }}
       }}
     }});
+    a.addEventListener("auxclick", function(ev) {{
+      if (ev.button === 1) markRead(a.href, li);
+    }});
   }});
-  updateReadCounter();
 
   var activeSrc = "all";
   var qInput = document.getElementById("q");
   var clearBtn = document.getElementById("q-clear");
   var statEl = document.getElementById("match-stat");
   var noMatchEl = document.getElementById("no-match");
+  var unreadToggle = document.getElementById("unread-toggle");
   var sections = Array.from(document.querySelectorAll(".feed-sec"));
 
   function applyFilter() {{
@@ -2571,7 +2792,8 @@ html, body {{
       var srcMatch = (activeSrc === "all" || sec.dataset.src === activeSrc);
       var visibleItems = [];
       sec.querySelectorAll(".art-item").forEach(function(li) {{
-        var ok = srcMatch && (!kw || (li.dataset.q || "").indexOf(kw) !== -1);
+        var unreadOk = !unreadOnly || !li.classList.contains("read");
+        var ok = srcMatch && unreadOk && (!kw || (li.dataset.q || "").indexOf(kw) !== -1);
         li.style.display = ok ? "" : "none";
         li.classList.remove("seg-first", "seg-last");
         if (ok) visibleItems.push(li);
@@ -2586,8 +2808,20 @@ html, body {{
       visibleTotal += visibleItems.length;
     }});
 
-    if (statEl) statEl.textContent = (kw || activeSrc !== "all") ? ("显示 " + visibleTotal + " 篇") : "";
+    if (statEl) statEl.textContent = (kw || activeSrc !== "all" || unreadOnly) ? ("显示 " + visibleTotal + " 篇") : "";
     if (noMatchEl) noMatchEl.hidden = visibleTotal > 0;
+    updateScrollProgress();
+  }}
+
+  updateReadProgress();
+
+  if (unreadToggle) {{
+    unreadToggle.addEventListener("click", function() {{
+      unreadOnly = !unreadOnly;
+      unreadToggle.classList.toggle("active", unreadOnly);
+      unreadToggle.setAttribute("aria-pressed", unreadOnly ? "true" : "false");
+      applyFilter();
+    }});
   }}
 
   var pillsWrap = document.getElementById("pills");
@@ -2617,9 +2851,14 @@ html, body {{
       if (ev.key === "/" && document.activeElement !== qInput) {{
         ev.preventDefault();
         qInput.focus();
-      }} else if (ev.key === "Escape" && (qInput.value || activeSrc !== "all")) {{
+      }} else if (ev.key === "Escape" && (qInput.value || activeSrc !== "all" || unreadOnly)) {{
         qInput.value = "";
         activeSrc = "all";
+        unreadOnly = false;
+        if (unreadToggle) {{
+          unreadToggle.classList.remove("active");
+          unreadToggle.setAttribute("aria-pressed", "false");
+        }}
         if (pillsWrap) {{
           pillsWrap.querySelectorAll(".pill").forEach(function(p) {{
             var isAll = p.dataset.src === "all";
@@ -2634,14 +2873,32 @@ html, body {{
   }}
 
   var toTop = document.getElementById("to-top");
+  var scrollFill = document.getElementById("scroll-fill");
+  var scrollBar = scrollFill ? scrollFill.parentElement : null;
+  var scrollRaf = 0;
+
+  function updateScrollProgress() {{
+    var docH = document.documentElement.scrollHeight - window.innerHeight;
+    var pct = docH > 8 ? Math.min(100, Math.max(0, (window.scrollY / docH) * 100)) : 0;
+    if (scrollFill) scrollFill.style.width = pct.toFixed(1) + "%";
+    if (scrollBar) scrollBar.classList.toggle("scrolling", pct > 0.5 && pct < 99.5);
+    if (toTop) toTop.classList.toggle("show", window.scrollY > 320);
+  }}
+
+  window.addEventListener("scroll", function() {{
+    if (scrollRaf) return;
+    scrollRaf = window.requestAnimationFrame(function() {{
+      scrollRaf = 0;
+      updateScrollProgress();
+    }});
+  }}, {{ passive: true }});
+
   if (toTop) {{
-    window.addEventListener("scroll", function() {{
-      toTop.classList.toggle("show", window.scrollY > 320);
-    }}, {{ passive: true }});
     toTop.addEventListener("click", function() {{
       window.scrollTo({{ top: 0, behavior: "smooth" }});
     }});
   }}
+  updateScrollProgress();
 }})();
 </script>
 </body>
