@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import random
+import secrets
 import sqlite3
 import sys
 import time
@@ -46,6 +47,7 @@ from telegram import (
     MenuButtonCommands,
     ReplyKeyboardRemove,
     Update,
+    WebAppInfo,
 )
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
@@ -102,6 +104,8 @@ POLL_INTERVAL_MINUTES = max(5, int(os.getenv("POLL_INTERVAL_MINUTES", "30") or "
 EVENING_DIGEST_HOUR = int(os.getenv("EVENING_DIGEST_HOUR", "22") or "22")
 EVENING_DIGEST_MINUTE = int(os.getenv("EVENING_DIGEST_MINUTE", "0") or "0")
 ARTICLE_RETENTION_DAYS = max(7, int(os.getenv("ARTICLE_RETENTION_DAYS", "35") or "35"))
+DIGEST_WEB_DIR = os.getenv("DIGEST_WEB_DIR", "").strip()
+DIGEST_WEB_BASE_URL = os.getenv("DIGEST_WEB_BASE_URL", "").strip().rstrip("/")
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -1851,7 +1855,484 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         await handler(update, context)
 
 
-# ==================== Telegra.ph 分卷排版与可靠发布 ====================
+# ==================== 自托管单页静态长报引擎（原生 WebApp · 零 Cocoon · 零分卷） ====================
+def is_web_digest_enabled() -> bool:
+    return bool(DIGEST_WEB_DIR and DIGEST_WEB_BASE_URL)
+
+
+def _group_articles_for_digest(valid_articles: list[dict]) -> list[dict]:
+    master_articles: list[dict] = []
+    grouped: dict[int, dict] = {}
+    for art in valid_articles:
+        f_id = art["feed_id"]
+        if is_master_feed(f_id, art["feed_url"]):
+            master_articles.append(art)
+            continue
+        if f_id not in grouped:
+            grouped[f_id] = {"name": art["feed_title"], "items": []}
+        grouped[f_id]["items"].append(art)
+
+    source_groups: list[dict] = []
+    if master_articles:
+        source_groups.append({"name": "主人专栏", "items": master_articles})
+    for _, data in sorted(grouped.items(), key=lambda kv: kv[0]):
+        source_groups.append(data)
+    return source_groups
+
+
+def render_web_digest_html(
+    page_title: str,
+    valid_articles: list[dict],
+) -> str:
+    """生成单文件、零外部字体依赖、自适应 Telegram 主题色的极简杂志阅读页（严格零 Emoji）"""
+    source_groups = _group_articles_for_digest(valid_articles)
+    total_articles = len(valid_articles)
+    total_sources = len(source_groups)
+
+    filter_pills = [
+        f'<button type="button" class="pill active" data-src="all">全部 <span class="cnt">{total_articles}</span></button>'
+    ]
+    section_blocks: list[str] = []
+
+    for idx, group in enumerate(source_groups):
+        src_key = f"s{idx}"
+        name = group["name"]
+        short_name = name if len(name) <= 18 else (name[:17] + "…")
+        items = group["items"]
+
+        filter_pills.append(
+            f'<button type="button" class="pill" data-src="{src_key}">'
+            f'{html.escape(short_name)} <span class="cnt">{len(items)}</span></button>'
+        )
+
+        li_html_parts: list[str] = []
+        for art in items:
+            ts = format_article_timestamp(art.get("published_at", ""))
+            title = (art["art_title"] or "无标题").strip()
+            safe_title = html.escape(title)
+            safe_link = html.escape(art["link"], quote=True)
+            search_haystack = html.escape(f"{name} {title}".lower(), quote=True)
+            li_html_parts.append(
+                f'<li class="art-item" data-q="{search_haystack}">'
+                f'<span class="ts">{html.escape(ts)}</span>'
+                f'<a class="art-link" href="{safe_link}" target="_blank" rel="noopener noreferrer">{safe_title}</a>'
+                f"</li>"
+            )
+
+        section_blocks.append(
+            f'<section class="feed-sec" data-src="{src_key}">'
+            f'<div class="sec-head"><h2>{html.escape(name)}</h2><span class="sec-cnt">{len(items)} 篇</span></div>'
+            f'<ul class="art-list">{"".join(li_html_parts)}</ul>'
+            f"</section>"
+        )
+
+    if not section_blocks:
+        body_main = '<div class="empty-box">过去 24 小时各订阅源均很安静，暂无新的公开动态。</div>'
+        controls_html = ""
+    else:
+        controls_html = (
+            '<div class="controls">'
+            '<div class="search-wrap">'
+            '<input id="q" type="search" placeholder="筛选标题或来源..." autocomplete="off">'
+            '<span id="match-stat" class="match-stat"></span>'
+            "</div>"
+            f'<div class="pills" id="pills">{"".join(filter_pills)}</div>'
+            "</div>"
+        )
+        body_main = (
+            f'<main id="list">{"".join(section_blocks)}'
+            '<div id="no-match" class="empty-box" hidden>没有匹配当前筛选条件的文章。</div>'
+            "</main>"
+        )
+
+    safe_page_title = html.escape(page_title)
+    subtitle_text = f"共 {total_articles} 篇 · {total_sources} 个来源" if total_articles else "暂无新增动态"
+
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow, noarchive">
+<title>{safe_page_title}</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root {{
+  --bg: var(--tg-theme-bg-color, #ffffff);
+  --bg-sec: var(--tg-theme-secondary-bg-color, #f4f5f7);
+  --text: var(--tg-theme-text-color, #181a1f);
+  --hint: var(--tg-theme-hint-color, #6b7280);
+  --link: var(--tg-theme-link-color, #2563eb);
+  --accent: var(--tg-theme-button-color, #2563eb);
+  --accent-text: var(--tg-theme-button-text-color, #ffffff);
+  --border: rgba(128, 128, 128, 0.2);
+  --code-bg: rgba(128, 128, 128, 0.12);
+}}
+@media (prefers-color-scheme: dark) {{
+  :root {{
+    --bg: var(--tg-theme-bg-color, #17212b);
+    --bg-sec: var(--tg-theme-secondary-bg-color, #1f2c3a);
+    --text: var(--tg-theme-text-color, #e8edf2);
+    --hint: var(--tg-theme-hint-color, #8b9bb0);
+    --link: var(--tg-theme-link-color, #6ab3f3);
+    --accent: var(--tg-theme-button-color, #5288c1);
+    --accent-text: var(--tg-theme-button-text-color, #ffffff);
+    --border: rgba(255, 255, 255, 0.1);
+    --code-bg: rgba(255, 255, 255, 0.08);
+  }}
+}}
+* {{ box-sizing: border-box; }}
+html, body {{
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  font-size: 15px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}}
+.wrap {{
+  max-width: 780px;
+  margin: 0 auto;
+  padding: 18px 16px 64px;
+}}
+header {{
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}}
+h1 {{
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}}
+.sub {{
+  margin-top: 4px;
+  font-size: 13px;
+  color: var(--hint);
+}}
+.controls {{
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  background: var(--bg);
+  padding: 12px 0 10px;
+  border-bottom: 1px solid var(--border);
+}}
+.search-wrap {{
+  position: relative;
+  display: flex;
+  align-items: center;
+}}
+#q {{
+  width: 100%;
+  padding: 8px 86px 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-sec);
+  color: var(--text);
+  font-size: 14px;
+  outline: none;
+}}
+#q:focus {{
+  border-color: var(--link);
+}}
+.match-stat {{
+  position: absolute;
+  right: 12px;
+  font-size: 12px;
+  color: var(--hint);
+  pointer-events: none;
+}}
+.pills {{
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding-top: 10px;
+  scrollbar-width: none;
+}}
+.pills::-webkit-scrollbar {{ display: none; }}
+.pill {{
+  flex: 0 0 auto;
+  border: 1px solid var(--border);
+  background: var(--bg-sec);
+  color: var(--text);
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}}
+.pill .cnt {{
+  opacity: 0.72;
+  margin-left: 2px;
+  font-variant-numeric: tabular-nums;
+}}
+.pill.active {{
+  background: var(--accent);
+  color: var(--accent-text);
+  border-color: var(--accent);
+}}
+.feed-sec {{
+  margin-top: 22px;
+}}
+.sec-head {{
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 8px;
+}}
+.sec-head h2 {{
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}}
+.sec-cnt {{
+  font-size: 12.5px;
+  color: var(--hint);
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}}
+.art-list {{
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}}
+.art-item {{
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 6px 0;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.08);
+}}
+.art-item:last-child {{
+  border-bottom: none;
+}}
+.ts {{
+  flex: 0 0 auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--hint);
+  background: var(--code-bg);
+  padding: 1px 6px;
+  border-radius: 4px;
+}}
+.art-link {{
+  color: var(--link);
+  text-decoration: none;
+  word-break: break-word;
+}}
+.art-link:hover {{
+  text-decoration: underline;
+}}
+.art-item.read .art-link {{
+  opacity: 0.48;
+}}
+.empty-box {{
+  margin-top: 28px;
+  padding: 20px;
+  text-align: center;
+  color: var(--hint);
+  background: var(--bg-sec);
+  border-radius: 10px;
+  font-size: 14px;
+}}
+#to-top {{
+  position: fixed;
+  right: 16px;
+  bottom: 20px;
+  padding: 7px 13px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-sec);
+  color: var(--text);
+  font-size: 12.5px;
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.18);
+}}
+#to-top.show {{
+  opacity: 0.92;
+  pointer-events: auto;
+}}
+@media (max-width: 520px) {{
+  .art-item {{
+    flex-direction: column;
+    gap: 3px;
+    padding: 8px 0;
+  }}
+}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>{safe_page_title}</h1>
+    <div class="sub">{html.escape(subtitle_text)}</div>
+  </header>
+  {controls_html}
+  {body_main}
+</div>
+<button id="to-top" type="button">顶部</button>
+<script>
+(function() {{
+  var tg = window.Telegram && window.Telegram.WebApp;
+  var inTg = Boolean(tg && tg.platform && tg.platform !== "unknown");
+  if (tg) {{
+    try {{ tg.ready(); tg.expand(); }} catch (e) {{}}
+  }}
+
+  var READ_KEY = "nf_read_v1";
+  var readSet = new Set();
+  try {{
+    var saved = JSON.parse(localStorage.getItem(READ_KEY) || "[]");
+    if (Array.isArray(saved)) saved.forEach(function(u) {{ readSet.add(u); }});
+  }} catch (e) {{}}
+
+  function markRead(url, itemEl) {{
+    if (itemEl) itemEl.classList.add("read");
+    readSet.add(url);
+    try {{
+      var arr = Array.from(readSet);
+      if (arr.length > 1500) arr = arr.slice(arr.length - 1500);
+      localStorage.setItem(READ_KEY, JSON.stringify(arr));
+    }} catch (e) {{}}
+  }}
+
+  document.querySelectorAll(".art-item").forEach(function(li) {{
+    var a = li.querySelector(".art-link");
+    if (!a) return;
+    if (readSet.has(a.href)) li.classList.add("read");
+    a.addEventListener("click", function(ev) {{
+      markRead(a.href, li);
+      if (inTg && typeof tg.openLink === "function") {{
+        ev.preventDefault();
+        try {{ tg.openLink(a.href); }} catch (e) {{ window.open(a.href, "_blank", "noopener"); }}
+      }}
+    }});
+  }});
+
+  var activeSrc = "all";
+  var qInput = document.getElementById("q");
+  var statEl = document.getElementById("match-stat");
+  var noMatchEl = document.getElementById("no-match");
+  var sections = Array.from(document.querySelectorAll(".feed-sec"));
+
+  function applyFilter() {{
+    var kw = (qInput ? qInput.value : "").trim().toLowerCase();
+    var visibleTotal = 0;
+    sections.forEach(function(sec) {{
+      var srcMatch = (activeSrc === "all" || sec.dataset.src === activeSrc);
+      var secVisible = 0;
+      sec.querySelectorAll(".art-item").forEach(function(li) {{
+        var ok = srcMatch && (!kw || (li.dataset.q || "").indexOf(kw) !== -1);
+        li.style.display = ok ? "" : "none";
+        if (ok) secVisible++;
+      }});
+      sec.style.display = secVisible > 0 ? "" : "none";
+      var cntEl = sec.querySelector(".sec-cnt");
+      if (cntEl) cntEl.textContent = secVisible + " 篇";
+      visibleTotal += secVisible;
+    }});
+    if (statEl) statEl.textContent = (kw || activeSrc !== "all") ? ("显示 " + visibleTotal + " 篇") : "";
+    if (noMatchEl) noMatchEl.hidden = visibleTotal > 0;
+  }}
+
+  var pillsWrap = document.getElementById("pills");
+  if (pillsWrap) {{
+    pillsWrap.addEventListener("click", function(ev) {{
+      var btn = ev.target.closest(".pill");
+      if (!btn) return;
+      activeSrc = btn.dataset.src || "all";
+      pillsWrap.querySelectorAll(".pill").forEach(function(p) {{
+        p.classList.toggle("active", p === btn);
+      }});
+      applyFilter();
+    }});
+  }}
+  if (qInput) qInput.addEventListener("input", applyFilter);
+
+  var toTop = document.getElementById("to-top");
+  if (toTop) {{
+    window.addEventListener("scroll", function() {{
+      toTop.classList.toggle("show", window.scrollY > 360);
+    }}, {{ passive: true }});
+    toTop.addEventListener("click", function() {{
+      window.scrollTo({{ top: 0, behavior: "smooth" }});
+    }});
+  }}
+}})();
+</script>
+</body>
+</html>
+"""
+
+
+def publish_web_digest_page(
+    page_title: str,
+    valid_articles: list[dict],
+    now: datetime | None = None,
+) -> str | None:
+    """将单页 HTML 晚报写入自托管静态目录，采用不可枚举随机文件名与无目录浏览保护"""
+    if not is_web_digest_enabled():
+        return None
+    now = now or datetime.now(TIMEZONE)
+    try:
+        os.makedirs(DIGEST_WEB_DIR, exist_ok=True)
+        index_guard = os.path.join(DIGEST_WEB_DIR, "index.html")
+        if not os.path.exists(index_guard):
+            with open(index_guard, "w", encoding="utf-8") as gf:
+                gf.write("<!DOCTYPE html><meta name=\"robots\" content=\"noindex,nofollow\"><title>404</title>")
+
+        token = secrets.token_hex(8)
+        filename = f"{now.strftime('%Y%m%d')}_{token}.html"
+        target_path = os.path.join(DIGEST_WEB_DIR, filename)
+        html_doc = render_web_digest_html(page_title, valid_articles)
+
+        tmp_path = target_path + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(html_doc)
+        os.replace(tmp_path, target_path)
+        os.chmod(target_path, 0o644)
+        return f"{DIGEST_WEB_BASE_URL}/{filename}"
+    except Exception as exc:
+        logger.exception("写入自托管静态长报失败，将回退 Telegra.ph: %s", exc)
+        return None
+
+
+def prune_old_web_digests(retention_days: int = ARTICLE_RETENTION_DAYS) -> int:
+    """清理超出保留天数的历史静态长报 HTML 文件"""
+    if not DIGEST_WEB_DIR or not os.path.isdir(DIGEST_WEB_DIR):
+        return 0
+    cutoff_ts = time.time() - retention_days * 86400
+    removed = 0
+    try:
+        for name in os.listdir(DIGEST_WEB_DIR):
+            if name == "index.html" or not name.endswith(".html"):
+                continue
+            fpath = os.path.join(DIGEST_WEB_DIR, name)
+            try:
+                if os.path.isfile(fpath) and os.path.getmtime(fpath) < cutoff_ts:
+                    os.remove(fpath)
+                    removed += 1
+            except OSError:
+                continue
+    except OSError:
+        return 0
+    if removed:
+        logger.info("已清理 %d 份超过 %d 天的历史静态晚报页面", removed, retention_days)
+    return removed
+
+
+# ==================== Telegra.ph 分卷排版与可靠发布（自动降级兜底） ====================
 def format_article_timestamp(published_at: str) -> str:
     """将数据库时间戳格式化为等宽紧凑时间点，例如 [2026.11.25 13:19]"""
     raw = (published_at or "").strip()
@@ -2239,14 +2720,15 @@ def build_digest_card_html(
     if article_count > 0:
         digest_summary = f"过去 24h 共收录 <code>{article_count}</code> 篇（<code>{feed_count}</code> 源）"
         if len(page_urls) == 1:
-            digest_summary += f' · <a href="{page_urls[0]}">阅读全文</a>'
+            link_label = "浏览器打开" if is_web_digest_enabled() and page_urls[0].startswith(DIGEST_WEB_BASE_URL) else "阅读全文"
+            digest_summary += f' · <a href="{page_urls[0]}">{link_label}</a>'
         elif len(page_urls) > 1:
             part_links = " · ".join(
                 f'<a href="{u}">第 {i + 1} 卷</a>' for i, u in enumerate(page_urls)
             )
             digest_summary += f" · {part_links}"
         else:
-            digest_summary += "\n<i>Telegra.ph 服务暂时繁忙，稍后可发送 /digest 重试</i>"
+            digest_summary += "\n<i>长报页面生成暂时受阻，稍后可发送 /digest 重试</i>"
     else:
         digest_summary = "过去 24h 各订阅源均无新动态"
     sections.append(f"<b>今日特刊</b>\n{digest_summary}")
@@ -2353,48 +2835,56 @@ async def send_digest_dispatch(
 
     page_title = f"NewsFlash {period_name} · {title_date}"
     page_urls: list[str] = []
+    web_app_url: str | None = None
 
-    if not valid_articles:
-        empty_nodes = [
-            {
-                "tag": "p",
-                "children": ["今天关注的各博客源均很安静，没有新的公开动态。难得清闲一晚，请主人安心歇息。"],
-            }
-        ]
-        url = await publish_telegraph_page(page_title, empty_nodes, client=http_client)
-        if url:
-            page_urls.append(url)
-    else:
-        pages_nodes = build_telegraph_pages(valid_articles)
-        total_parts = len(pages_nodes)
-        next_url: str | None = None
+    if is_web_digest_enabled():
+        hosted_url = publish_web_digest_page(page_title, valid_articles, now=now)
+        if hosted_url:
+            page_urls = [hosted_url]
+            web_app_url = hosted_url
 
-        for idx in range(total_parts - 1, -1, -1):
-            p_nodes = list(pages_nodes[idx])
-            part_num = idx + 1
-            if next_url:
-                p_nodes.append({"tag": "hr"})
-                p_nodes.append(
-                    {
-                        "tag": "p",
-                        "children": [
-                            {"tag": "b", "children": ["继续阅读 · "]},
-                            {
-                                "tag": "a",
-                                "attrs": {"href": next_url},
-                                "children": [f"前往第 {part_num + 1}/{total_parts} 卷"],
-                            },
-                        ],
-                    }
-                )
+    if not page_urls:
+        if not valid_articles:
+            empty_nodes = [
+                {
+                    "tag": "p",
+                    "children": ["今天关注的各博客源均很安静，没有新的公开动态。难得清闲一晚，请主人安心歇息。"],
+                }
+            ]
+            url = await publish_telegraph_page(page_title, empty_nodes, client=http_client)
+            if url:
+                page_urls.append(url)
+        else:
+            pages_nodes = build_telegraph_pages(valid_articles)
+            total_parts = len(pages_nodes)
+            next_url: str | None = None
 
-            p_title = f"{page_title} ({part_num}/{total_parts})" if total_parts > 1 else page_title
-            p_url = await publish_telegraph_page(p_title, p_nodes, client=http_client)
-            if p_url:
-                page_urls.insert(0, p_url)
-                next_url = p_url
-            else:
-                logger.error("Telegra.ph 第 %d/%d 卷发布失败", part_num, total_parts)
+            for idx in range(total_parts - 1, -1, -1):
+                p_nodes = list(pages_nodes[idx])
+                part_num = idx + 1
+                if next_url:
+                    p_nodes.append({"tag": "hr"})
+                    p_nodes.append(
+                        {
+                            "tag": "p",
+                            "children": [
+                                {"tag": "b", "children": ["继续阅读 · "]},
+                                {
+                                    "tag": "a",
+                                    "attrs": {"href": next_url},
+                                    "children": [f"前往第 {part_num + 1}/{total_parts} 卷"],
+                                },
+                            ],
+                        }
+                    )
+
+                p_title = f"{page_title} ({part_num}/{total_parts})" if total_parts > 1 else page_title
+                p_url = await publish_telegraph_page(p_title, p_nodes, client=http_client)
+                if p_url:
+                    page_urls.insert(0, p_url)
+                    next_url = p_url
+                else:
+                    logger.error("Telegra.ph 第 %d/%d 卷发布失败", part_num, total_parts)
 
     final_card = build_digest_card_html(
         report_type=rt,
@@ -2413,11 +2903,25 @@ async def send_digest_dispatch(
         is_preview=is_preview,
     )
 
+    reply_markup = None
+    if web_app_url and valid_articles:
+        reply_markup = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        f"阅读{period_name}（共 {len(valid_articles)} 篇）",
+                        web_app=WebAppInfo(url=web_app_url),
+                    )
+                ]
+            ]
+        )
+
     await context.bot.send_message(
         chat_id=ADMIN_USER_ID,
         text=final_card,
         parse_mode=ParseMode.HTML,
         link_preview_options=LinkPreviewOptions(is_disabled=True),
+        reply_markup=reply_markup,
     )
 
 
@@ -2429,6 +2933,7 @@ async def job_poll_feeds(context: ContextTypes.DEFAULT_TYPE) -> None:
 async def job_evening_digest(context: ContextTypes.DEFAULT_TYPE) -> None:
     await send_digest_dispatch(context, report_type="auto", is_preview=False)
     prune_old_articles(ARTICLE_RETENTION_DAYS)
+    prune_old_web_digests(ARTICLE_RETENTION_DAYS)
 
 
 async def _run_digest_preview(
