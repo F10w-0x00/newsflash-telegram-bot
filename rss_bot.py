@@ -107,7 +107,10 @@ EVENING_DIGEST_MINUTE = int(os.getenv("EVENING_DIGEST_MINUTE", "0") or "0")
 ARTICLE_RETENTION_DAYS = max(7, int(os.getenv("ARTICLE_RETENTION_DAYS", "35") or "35"))
 DIGEST_WEB_DIR = os.getenv("DIGEST_WEB_DIR", "").strip()
 DIGEST_WEB_BASE_URL = os.getenv("DIGEST_WEB_BASE_URL", "").strip().rstrip("/")
-DEFAULT_RSSHUB_INSTANCES = "https://rsshub.ktachibana.party,https://rsshub.rssforever.com,https://rsshub.app"
+DEFAULT_RSSHUB_INSTANCES = (
+    "https://rsshub.isrss.com,https://rsshub.cups.moe,"
+    "https://rsshub.ktachibana.party,https://rsshub.app"
+)
 RSSHUB_INSTANCES = [
     u.strip().rstrip("/")
     for u in (os.getenv("RSSHUB_INSTANCES", DEFAULT_RSSHUB_INSTANCES) or DEFAULT_RSSHUB_INSTANCES).split(",")
@@ -115,6 +118,8 @@ RSSHUB_INSTANCES = [
 ]
 RSSHUB_ACCESS_KEY = os.getenv("RSSHUB_ACCESS_KEY", "").strip()
 BANGUMI_API_USER_AGENT = "NewsFlashBot/1.0 (Telegram RSS Digest Bot)"
+RSSHUB_MIN_INTERVAL_SECONDS = 0.6
+RSSHUB_COOLDOWN_SECONDS = 300.0
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -129,6 +134,9 @@ PANEL_FILTERS_PAGE_SIZE = 10
 PENDING_INPUT_TTL_SECONDS = 300
 
 _POLL_LOCK: asyncio.Lock | None = None
+_RSSHUB_LOCK: asyncio.Lock | None = None
+_RSSHUB_LAST_REQ: dict[str, float] = {}
+_RSSHUB_COOLDOWN: dict[str, float] = {}
 _MASTER_BLOG_CACHE: dict = {"ts": 0.0, "date": "", "etag": "", "last_modified": "", "stats": None}
 
 logger = logging.getLogger("newsflash")
@@ -139,6 +147,13 @@ def _get_poll_lock() -> asyncio.Lock:
     if _POLL_LOCK is None:
         _POLL_LOCK = asyncio.Lock()
     return _POLL_LOCK
+
+
+def _get_rsshub_lock() -> asyncio.Lock:
+    global _RSSHUB_LOCK
+    if _RSSHUB_LOCK is None:
+        _RSSHUB_LOCK = asyncio.Lock()
+    return _RSSHUB_LOCK
 
 
 def invalidate_master_blog_cache() -> None:
@@ -565,6 +580,25 @@ def is_supported_feed_url(url: str) -> bool:
     return (url or "").strip().lower().startswith(SUPPORTED_FEED_SCHEMES)
 
 
+def extract_feed_urls(raw_text: str) -> list[str]:
+    """从单行或多行消息中提取全部合法订阅链接（兼容多行重复 /add、空格、换行与逗号分隔）"""
+    if not raw_text:
+        return []
+    urls: list[str] = []
+    seen: set[str] = set()
+    cleaned = raw_text.replace(",", " ").replace("，", " ").replace(";", " ")
+    for token in cleaned.split():
+        tok = token.strip().strip("<>\"'()")
+        if not tok or tok.lower().startswith("/add"):
+            continue
+        if is_supported_feed_url(tok):
+            norm = normalize_feed_url(tok)
+            if norm and norm not in seen:
+                seen.add(norm)
+                urls.append(norm)
+    return urls
+
+
 def normalize_feed_url(raw_url: str) -> str:
     """规范化订阅地址：自动识别 Bangumi 原生协议/网页链接，以及将 rsshub.app 转为多节点容灾的 rsshub://"""
     url = (raw_url or "").strip()
@@ -863,24 +897,41 @@ async def fetch_feed(
             route = canonical[9:].lstrip("/")
             if not RSSHUB_INSTANCES:
                 return FeedFetchResult(status="error", error="未配置可用的 RSSHUB_INSTANCES 节点")
-            last_err = "未知错误"
-            for idx, base in enumerate(RSSHUB_INSTANCES):
+            mono_now = time.monotonic()
+            ready_bases = [b for b in RSSHUB_INSTANCES if _RSSHUB_COOLDOWN.get(b, 0.0) <= mono_now]
+            cooled_bases = [b for b in RSSHUB_INSTANCES if _RSSHUB_COOLDOWN.get(b, 0.0) > mono_now]
+            ordered_bases = ready_bases + cooled_bases
+
+            err_notes: list[str] = []
+            for idx, base in enumerate(ordered_bases):
                 target = _build_rsshub_target_url(base, route)
+                async with _get_rsshub_lock():
+                    last_t = _RSSHUB_LAST_REQ.get(base, 0.0)
+                    wait_s = RSSHUB_MIN_INTERVAL_SECONDS - (time.monotonic() - last_t)
+                    if wait_s > 0:
+                        await asyncio.sleep(wait_s)
+                    _RSSHUB_LAST_REQ[base] = time.monotonic()
                 res = await _fetch_single_xml_feed(
                     target,
                     active_client,
-                    etag=etag if idx == 0 else "",
-                    last_modified=last_modified if idx == 0 else "",
-                    timeout=min(timeout, 9.0),
+                    etag=etag if (idx == 0 and base == RSSHUB_INSTANCES[0]) else "",
+                    last_modified=last_modified if (idx == 0 and base == RSSHUB_INSTANCES[0]) else "",
+                    timeout=max(timeout, 12.0),
                 )
                 if res.status in ("ok", "not_modified"):
-                    if idx > 0:
-                        logger.info("RSSHub 路由 /%s 已自动故障转移至节点 %s", route, base)
+                    _RSSHUB_COOLDOWN.pop(base, None)
+                    if base != RSSHUB_INSTANCES[0]:
+                        logger.info("RSSHub 路由 /%s 已使用备用节点 %s", route, base)
                     return res
-                last_err = res.error or last_err
+                err_txt = res.error or "未知错误"
+                if "429" in err_txt or "403" in err_txt:
+                    _RSSHUB_COOLDOWN[base] = time.monotonic() + RSSHUB_COOLDOWN_SECONDS
+                host_label = urlparse(base).hostname or base
+                err_notes.append(f"{host_label}: {err_txt}")
+            detail = "；".join(err_notes[:3])
             return FeedFetchResult(
                 status="error",
-                error=f"RSSHub 全部 {len(RSSHUB_INSTANCES)} 个节点均不可用（最后错误：{last_err}）",
+                error=f"RSSHub 全部 {len(ordered_bases)} 个节点均不可用（{detail}）",
             )
 
         return await _fetch_single_xml_feed(
@@ -2082,27 +2133,124 @@ async def _execute_add_feed(
         await msg.edit_text("该订阅源已在列表中，无需重复添加。", reply_markup=post_kb)
 
 
+async def _execute_add_feeds_batch(
+    message,
+    context: ContextTypes.DEFAULT_TYPE,
+    urls: list[str],
+    post_kb: InlineKeyboardMarkup | None = None,
+) -> None:
+    """支持单条与多条订阅链接统一添加（自动去重、跳过已有、防 RSSHub 突发限流）"""
+    if len(urls) == 1:
+        await _execute_add_feed(message, context, urls[0], post_kb=post_kb)
+        return
+
+    with get_db() as conn:
+        existing_urls = {row["url"] for row in conn.execute("SELECT url FROM feeds").fetchall()}
+
+    to_add = [u for u in urls if u not in existing_urls]
+    skipped_cnt = len(urls) - len(to_add)
+    if not to_add:
+        await message.reply_text(
+            f"共识别出 {len(urls)} 个订阅链接，均已在订阅列表中，无需重复添加。",
+            reply_markup=post_kb,
+        )
+        return
+
+    status_msg = await message.reply_text(
+        f"共识别出 {len(urls)} 个订阅链接（已有 {skipped_cnt} 个跳过），正在探测新增的 {len(to_add)} 个订阅源..."
+    )
+
+    http_client = get_http_client(context)
+    sem = asyncio.Semaphore(POLL_CONCURRENCY)
+
+    async def _probe_one(u: str) -> tuple[str, FeedFetchResult]:
+        async with sem:
+            return u, await fetch_feed(u, client=http_client)
+
+    results = await asyncio.gather(*(_probe_one(u) for u in to_add))
+
+    added_items: list[tuple[int, str, int]] = []
+    failed_items: list[tuple[str, str]] = []
+    now = datetime.now(TIMEZONE)
+    now_str = now.strftime("%Y-%m-%d %H:%M:%S")
+    since_24h = now - timedelta(days=1)
+
+    with get_db() as conn:
+        cur = conn.cursor()
+        filters_map = load_filters_map(conn)
+        for u, res in results:
+            if res.status == "ok" and res.feed is not None:
+                title = (getattr(res.feed.feed, "title", None) or u).strip()
+                try:
+                    cur.execute(
+                        """
+                        INSERT INTO feeds (title, url, etag, last_modified, last_fetched_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (title, u, res.etag, res.last_modified, now_str),
+                    )
+                    fid = cur.lastrowid
+                    art_cnt = _save_feed_entries(
+                        conn, fid, res.feed.entries, now, since_24h, filters_map
+                    )
+                    added_items.append((fid, title, art_cnt))
+                except sqlite3.IntegrityError:
+                    skipped_cnt += 1
+            else:
+                failed_items.append((u, res.error or "未知错误"))
+        conn.commit()
+
+    total_arts = sum(x[2] for x in added_items)
+    lines = [
+        "<b>批量添加订阅完成</b>",
+        f"• 成功入库：<b>{len(added_items)}</b> 个源（同步收录过去 24h 共 {total_arts} 篇）",
+    ]
+    if skipped_cnt:
+        lines.append(f"• 已在库中跳过：{skipped_cnt} 个源")
+    if failed_items:
+        lines.append(f"• 添加失败：{len(failed_items)} 个源")
+
+    if added_items:
+        lines.append("")
+        lines.append("<b>新增清单：</b>")
+        for fid, title, art_cnt in added_items:
+            lines.append(f"• <b>[{fid}]</b> {html.escape(title)}（24h 新文 {art_cnt} 篇）")
+    if failed_items:
+        lines.append("")
+        lines.append("<b>失败明细：</b>")
+        for u, err in failed_items[:6]:
+            lines.append(f"• <code>{html.escape(u)}</code>\n  <i>{html.escape(err)}</i>")
+
+    await status_msg.edit_text(
+        "\n".join(lines),
+        parse_mode=ParseMode.HTML,
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+        reply_markup=post_kb,
+    )
+
+
 async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await auth_check(update):
         return
     _clear_pending(context)
-    if not context.args:
-        await update.effective_message.reply_text(
-            "格式错误，请使用：\n"
-            "• <code>/add https://example.com/feed.xml</code>\n"
-            "• <code>/add rsshub://路由路径</code>（多镜像自动容灾）\n"
-            "• <code>/add bgm://groups</code>（Bangumi 全部小组直连）",
-            parse_mode=ParseMode.HTML,
-        )
+    raw_msg = update.effective_message.text or ""
+    urls = extract_feed_urls(raw_msg)
+    if not urls:
+        if not context.args:
+            await update.effective_message.reply_text(
+                "格式错误，请使用（支持一次粘贴多行批量添加）：\n"
+                "• <code>/add https://example.com/feed.xml</code>\n"
+                "• <code>/add rsshub://路由路径</code>（多镜像自动容灾）\n"
+                "• <code>/add bgm://groups</code>（Bangumi 全部小组直连）",
+                parse_mode=ParseMode.HTML,
+            )
+        else:
+            await update.effective_message.reply_text(
+                "未识别到有效订阅链接，请输入 <code>http://</code>、<code>https://</code>、<code>rsshub://</code> 或 <code>bgm://</code> 开头的地址。",
+                parse_mode=ParseMode.HTML,
+            )
         return
-    url = context.args[0].strip()
-    if not is_supported_feed_url(url):
-        await update.effective_message.reply_text(
-            "链接格式无效，请输入 <code>http://</code>、<code>https://</code>、<code>rsshub://</code> 或 <code>bgm://</code> 开头的地址。",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-    await _execute_add_feed(update.effective_message, context, url)
+    await _execute_add_feeds_batch(update.effective_message, context, urls)
 
 
 async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2680,12 +2828,13 @@ async def handle_pending_text_input(update: Update, context: ContextTypes.DEFAUL
 
     action_type = pending.get("type")
     if action_type == "add_feed":
-        if not is_supported_feed_url(raw_text):
+        urls = extract_feed_urls(raw_text)
+        if not urls:
             cancel_kb = InlineKeyboardMarkup(
                 [[InlineKeyboardButton("取消并返回订阅管理", callback_data="i:cancel:feeds")]]
             )
             await update.effective_message.reply_text(
-                "链接需以 <code>http://</code>、<code>https://</code>、<code>rsshub://</code> 或 <code>bgm://</code> 开头，请重新发送，或点击下方取消：",
+                "未识别到有效链接（需以 <code>http://</code>、<code>https://</code>、<code>rsshub://</code> 或 <code>bgm://</code> 开头，支持一次发送多行），请重新发送或点击取消：",
                 parse_mode=ParseMode.HTML,
                 reply_markup=cancel_kb,
             )
@@ -2700,7 +2849,7 @@ async def handle_pending_text_input(update: Update, context: ContextTypes.DEFAUL
                 [InlineKeyboardButton("返回控制中心", callback_data="p:home")],
             ]
         )
-        await _execute_add_feed(update.effective_message, context, raw_text, post_kb=post_kb)
+        await _execute_add_feeds_batch(update.effective_message, context, urls, post_kb=post_kb)
         return
 
     if action_type == "add_target":
