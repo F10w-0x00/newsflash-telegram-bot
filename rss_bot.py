@@ -9,7 +9,7 @@ NewsFlash Telegram Bot
 - 主人个人博客专享 ID = 1（列表置顶、专栏置顶、全周期写作活跃度陪伴）
 - 倒数日与历程双分区看板：支持完整年份 YYYY-MM-DD，到期自动沉淀为历程记事
 - 智能时序晋级周期特刊：日报 / 周报 / 月报 / 年报，每晚 22:00 仅推最高层级 1 张精编卡片
-- Telegra.ph 全量收录与多卷防爆分卷引擎：零精选截断、零重复、无缝翻页、稳定触发原生即时预览
+- Telegra.ph 全量收录与多卷防爆分卷引擎：零精选截断、零重复、等宽精确时间戳、卡片内直达阅读（关闭底部冗赘预览框）
 - 并发 RSS/Atom 静默轮询（支持 ETag / Last-Modified 条件请求、源健康度监控、自动清理过期缓存）
 - 动态 + 追溯双重严格关键词屏蔽、OPML 拖拽并发导入导出、一键导出复刻 Skill 归档包
 - 原生零依赖 .env 环境变量加载，代码库与生产环境完全同源、零硬编码凭据
@@ -881,8 +881,7 @@ def get_all_targets(today: date | None = None) -> tuple[list[dict], list[dict]]:
     now = today or datetime.now(TIMEZONE).date()
     with get_db() as conn:
         rows = conn.execute(
-            "SELECT id, title, target_date, COALESCE(remark, '') AS remark "
-            "FROM countdown_targets ORDER BY target_date ASC, id ASC"
+            "SELECT id, title, target_date FROM countdown_targets ORDER BY target_date ASC, id ASC"
         ).fetchall()
 
     upcoming: list[dict] = []
@@ -897,7 +896,6 @@ def get_all_targets(today: date | None = None) -> tuple[list[dict], list[dict]]:
             "id": r["id"],
             "title": r["title"],
             "target_date": r["target_date"],
-            "remark": (r["remark"] or "").strip(),
             "days": diff,
         }
         if diff >= 0:
@@ -958,8 +956,8 @@ HELP_TEXT = (
     "• <code>/poll</code> - 立即并发抓取全部订阅源最新动态\n"
     "• <code>/status</code> - 查看运行状态、源健康度与下次推送倒计时\n\n"
     "<b>三、 倒数日与历程看板</b>\n"
-    "• <code>/target &lt;日期&gt; &lt;事项&gt; [| 备注]</code> - 新增或更新目标（到期自动沉淀为历程）\n"
-    "  <i>例：<code>/target 2026-12-20 研究生初试 | 核对准考证与考场</code></i>\n"
+    "• <code>/target &lt;日期&gt; &lt;事项&gt;</code> - 新增或更新目标（到期自动沉淀为历程）\n"
+    "  <i>例：<code>/target 2026-12-20 研究生初试</code></i>\n"
     "• <code>/targets</code> - 查看【未来征途】与【历程记事】双分区看板\n"
     "• <code>/deltarget &lt;编号&gt;</code> - 移除指定日程或历程记录\n\n"
     "<b>四、 订阅管理</b>\n"
@@ -1294,29 +1292,19 @@ async def cmd_export(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 
 # ==================== 倒数日与历程记事指令 ====================
-def parse_target_title_and_remark(raw_rest: str) -> tuple[str, str]:
-    for sep in ("|", "备注:", "备注：", "附:", "附："):
-        if sep in raw_rest:
-            title, remark = raw_rest.split(sep, 1)
-            return title.strip(), remark.strip()
-    return raw_rest.strip(), ""
-
-
 async def cmd_target(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await auth_check(update):
         return
     if not context.args or len(context.args) < 2:
         await update.effective_message.reply_text(
-            "格式错误，请使用：<code>/target &lt;日期&gt; &lt;事项名称&gt; [| 备注内容]</code>\n"
-            "<i>示例：<code>/target 2026-12-20 期末考试 | 提前打印准考证</code></i>\n"
-            "<i>提示：再次发送同日期同名事项可直接覆盖更新备注内容。</i>",
+            "格式错误，请使用：<code>/target &lt;日期&gt; &lt;事项名称&gt;</code>\n"
+            "<i>示例：<code>/target 2026-12-20 期末考试</code></i>",
             parse_mode=ParseMode.HTML,
         )
         return
 
     date_str = context.args[0].strip()
-    raw_rest = " ".join(context.args[1:]).strip()
-    title, remark = parse_target_title_and_remark(raw_rest)
+    title = " ".join(context.args[1:]).strip()
     if not title:
         await update.effective_message.reply_text("事项名称不能为空，请补充后重试。")
         return
@@ -1333,18 +1321,21 @@ async def cmd_target(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     with get_db() as conn:
         cur = conn.cursor()
         existing = cur.execute(
-            "SELECT id FROM countdown_targets WHERE title = ? AND target_date = ?",
-            (title, target_date),
+            "SELECT id FROM countdown_targets WHERE title = ?",
+            (title,),
         ).fetchone()
         if existing:
             new_id = existing["id"]
-            cur.execute("UPDATE countdown_targets SET remark = ? WHERE id = ?", (remark, new_id))
+            cur.execute(
+                "UPDATE countdown_targets SET target_date = ?, remark = '' WHERE id = ?",
+                (target_date, new_id),
+            )
             conn.commit()
             action_desc = "已为主人更新日程看板中的记录"
         else:
             cur.execute(
-                "INSERT INTO countdown_targets (title, target_date, remark) VALUES (?, ?, ?)",
-                (title, target_date, remark),
+                "INSERT INTO countdown_targets (title, target_date, remark) VALUES (?, ?, '')",
+                (title, target_date),
             )
             conn.commit()
             new_id = cur.lastrowid
@@ -1357,14 +1348,10 @@ async def cmd_target(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     else:
         desc = f"历程记事 · 距今已过 <b>{abs(diff_days)}</b> 天"
 
-    msg_lines = [
-        f"{action_desc}：",
-        f"<b>[{new_id}] {html.escape(title)}</b> · <code>{target_date}</code>（{desc}）",
-    ]
-    if remark:
-        msg_lines.append(f"<b>备注：</b>{html.escape(remark)}")
-
-    await update.effective_message.reply_text("\n".join(msg_lines), parse_mode=ParseMode.HTML)
+    await update.effective_message.reply_text(
+        f"{action_desc}：\n<b>[{new_id}] {html.escape(title)}</b> · <code>{target_date}</code>（{desc}）",
+        parse_mode=ParseMode.HTML,
+    )
 
 
 async def cmd_targets(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1374,7 +1361,7 @@ async def cmd_targets(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not upcoming and not passed:
         await update.effective_message.reply_text(
             "当前日程看板为空。\n"
-            "发送 <code>/target &lt;日期&gt; &lt;事项名称&gt; [| 备注]</code> 即可添加。",
+            "发送 <code>/target &lt;日期&gt; &lt;事项名称&gt;</code> 即可添加。",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -1384,23 +1371,19 @@ async def cmd_targets(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         lines.append("<b>未来征途：</b>")
         for t in upcoming:
             day_label = "就在今天" if t["days"] == 0 else f"倒计时 <b>{t['days']}</b> 天"
-            t_line = f"• <b>[{t['id']}]</b> {html.escape(t['title'])} · <code>{t['target_date']}</code>（{day_label}）"
-            if t["remark"]:
-                t_line += f"\n  <i>备注：{html.escape(t['remark'])}</i>"
-            lines.append(t_line)
+            lines.append(
+                f"• <b>[{t['id']}]</b> {html.escape(t['title'])} · <code>{t['target_date']}</code>（{day_label}）"
+            )
 
     if passed:
         if upcoming:
             lines.append("")
         lines.append("<b>历程记事：</b>")
         for t in passed:
-            t_line = (
+            lines.append(
                 f"• <b>[{t['id']}]</b> {html.escape(t['title'])} · <code>{t['target_date']}</code>"
                 f"（距今已过 <b>{t['passed_days']}</b> 天）"
             )
-            if t["remark"]:
-                t_line += f"\n  <i>备注：{html.escape(t['remark'])}</i>"
-            lines.append(t_line)
 
     lines.append("\n<i>彻底移除指令：<code>/deltarget &lt;编号&gt;</code></i>")
     await send_html_chunked(update.effective_message, lines, separator="\n")
@@ -1912,23 +1895,14 @@ def _format_section_heading(name: str, start_idx: int, chunk_len: int, total: in
     return f"{name} · 续（第 {start_idx + 1}-{end_idx} 篇 / 共 {total} 篇）"
 
 
-def _format_toc_entry(name: str, start_idx: int, chunk_len: int, total: int) -> str:
-    short_name = name if len(name) <= 18 else (name[:17] + "…")
-    if chunk_len == total:
-        return f"{short_name}({total})"
-    return f"{short_name}({start_idx + 1}-{start_idx + chunk_len})"
-
-
 def build_telegraph_pages(
     valid_articles: list[dict],
-    window_start: datetime | None = None,
-    window_end: datetime | None = None,
     max_page_bytes: int = MAX_TELEGRAPH_PAGE_BYTES,
 ) -> list[list[dict]]:
     """
-    组装杂志级 Telegra.ph 分卷节点列表：
+    组装纯净全量 Telegra.ph 分卷节点列表：
     - 逐条动态装箱分页，避免同页内任意截断单源，确保 100% 全量收录且严格控容
-    - 每卷顶部生成 <aside> 编辑导语（含采集窗口与本卷目录），同步美化 Telegram 预览卡片
+    - 无开头采集窗口与导语废话，直入专栏与文章列表
     - 每篇文章前置等宽精确时间戳 <code>[YYYY.MM.DD HH:MM]</code>，去除粗糙符号与内部 ID
     - 主人博客独立置顶且严格去重
     """
@@ -1950,25 +1924,20 @@ def build_telegraph_pages(
     for _, data in sorted(grouped.items(), key=lambda kv: kv[0]):
         source_groups.append(data)
 
-    total_articles = len(valid_articles)
-    total_sources = len(source_groups)
     body_budget = max(4096, max_page_bytes - TELEGRAPH_OVERHEAD_RESERVE)
 
-    # 每卷结构：{"nodes": [...], "toc": [...], "size": int}
-    raw_volumes: list[dict] = []
+    pages: list[list[dict]] = []
     curr_nodes: list[dict] = []
-    curr_toc: list[str] = []
     curr_size = 0
 
     def _flush_volume() -> None:
-        nonlocal curr_nodes, curr_toc, curr_size
+        nonlocal curr_nodes, curr_size
         if not curr_nodes:
             return
         if curr_nodes[-1].get("tag") == "hr":
             curr_nodes.pop()
-        raw_volumes.append({"nodes": curr_nodes, "toc": curr_toc})
+        pages.append(curr_nodes)
         curr_nodes = []
-        curr_toc = []
         curr_size = 0
 
     for group in source_groups:
@@ -1978,7 +1947,6 @@ def build_telegraph_pages(
         offset = 0
 
         while offset < total:
-            # 预留标题 + ul外壳 + hr 包装字节
             shell_overhead = _json_bytes(
                 [
                     {"tag": "h3", "children": [_format_section_heading(name, offset, total - offset, total)]},
@@ -1995,10 +1963,8 @@ def build_telegraph_pages(
                 item_bytes = _json_bytes(li) + 2
                 if curr_size + shell_overhead + li_bytes + item_bytes > body_budget:
                     if not li_nodes and curr_nodes:
-                        # 当前卷已满，先落盘本卷再在新卷放入当前源
                         break
                     if not li_nodes:
-                        # 极端超长单条：强制单独放入防止死循环
                         li_nodes.append(li)
                         li_bytes += item_bytes
                         idx += 1
@@ -2019,7 +1985,6 @@ def build_telegraph_pages(
                 {"tag": "hr"},
             ]
             curr_nodes.extend(sec)
-            curr_toc.append(_format_toc_entry(name, offset, chunk_len, total))
             curr_size += _json_bytes(sec)
             offset = idx
 
@@ -2027,28 +1992,7 @@ def build_telegraph_pages(
                 _flush_volume()
 
     _flush_volume()
-
-    now_end = window_end or datetime.now(TIMEZONE)
-    now_start = window_start or (now_end - timedelta(days=1))
-    window_label = f"{now_start.strftime('%Y.%m.%d %H:%M')} — {now_end.strftime('%Y.%m.%d %H:%M')}"
-
-    total_parts = len(raw_volumes)
-    final_pages: list[list[dict]] = []
-    for idx, vol in enumerate(raw_volumes):
-        part_prefix = f"第 {idx + 1}/{total_parts} 卷 · " if total_parts > 1 else ""
-        toc_label = "本卷目录：" if total_parts > 1 else "收录目录："
-        toc_str = " · ".join(vol["toc"])
-        standfirst_node = {
-            "tag": "aside",
-            "children": [
-                f"{part_prefix}采集窗口 {window_label} · 共 {total_articles} 篇（{total_sources} 源）",
-                {"tag": "br"},
-                f"{toc_label}{toc_str}",
-            ],
-        }
-        final_pages.append([standfirst_node, {"tag": "hr"}, *vol["nodes"]])
-
-    return final_pages
+    return pages
 
 
 async def _create_telegraph_account(client: httpx.AsyncClient) -> str | None:
@@ -2227,7 +2171,7 @@ def _format_dashboard_blog_line(
 
     if blog_days == 0:
         if latest_title:
-            extra = f" 等 <code>{master_today_count}</code> 篇" if master_today_count > 1 else ""
+            extra = f"等 <code>{master_today_count}</code> 篇" if master_today_count > 1 else ""
             return f"今日更新《{latest_title}》{extra}"
         return "今日已有新文章发布"
     if blog_days > 0:
@@ -2236,13 +2180,10 @@ def _format_dashboard_blog_line(
 
 
 def _format_milestone_line(item: dict) -> str:
-    line = (
+    return (
         f"• 历程 · {html.escape(item['title'])} · "
         f"已过 <code>{item['passed_days']}</code> 天（<code>{item['target_date']}</code>）"
     )
-    if item.get("remark"):
-        line += f"\n  <i>备注：{html.escape(item['remark'])}</i>"
-    return line
 
 
 def build_digest_card_html(
@@ -2262,10 +2203,10 @@ def build_digest_card_html(
     is_preview: bool = False,
 ) -> str:
     """
-    方案 A · 杂志双层卡片排版：
-    1. 顶部标题栏 + <blockquote> 速览仪表盘（博客动态 / 时间刻度 / 今日特刊）
+    方案 A · 杂志双层卡片排版（无底部冗赘链接预览框）：
+    1. 顶部标题栏 + <blockquote> 速览仪表盘（博客动态 / 时间刻度 / 今日特刊直达链接）
        当历程记事超过 3 条时自动收纳至 <blockquote expandable> 折叠卡片
-    2. 底部伴侣私语（纯净开场 + 晚安收尾，无冗余过渡废话）
+    2. 底部伴侣私语（纯净开场 + 晚安收尾）
     """
     preview_badge = "  <i>[预览]</i>" if is_preview else ""
     header_line = f"<b>NewsFlash · {html.escape(header_date_label)} {html.escape(period_name)}</b>{preview_badge}"
@@ -2284,10 +2225,9 @@ def build_digest_card_html(
     ]
     for t in upcoming_targets:
         t_status = "<b>就在今天</b>" if t["days"] == 0 else f"剩余 <code>{t['days']}</code> 天"
-        t_line = f"• 目标 · {html.escape(t['title'])} · {t_status}（<code>{t['target_date']}</code>）"
-        if t.get("remark"):
-            t_line += f"\n  <i>备注：{html.escape(t['remark'])}</i>"
-        time_lines.append(t_line)
+        time_lines.append(
+            f"• 目标 · {html.escape(t['title'])} · {t_status}（<code>{t['target_date']}</code>）"
+        )
 
     collapse_passed = len(passed_targets) > 3
     if passed_targets and not collapse_passed:
@@ -2298,12 +2238,14 @@ def build_digest_card_html(
 
     if article_count > 0:
         digest_summary = f"过去 24h 共收录 <code>{article_count}</code> 篇（<code>{feed_count}</code> 源）"
-        if len(page_urls) > 1:
+        if len(page_urls) == 1:
+            digest_summary += f' · <a href="{page_urls[0]}">阅读全文</a>'
+        elif len(page_urls) > 1:
             part_links = " · ".join(
                 f'<a href="{u}">第 {i + 1} 卷</a>' for i, u in enumerate(page_urls)
             )
             digest_summary += f" · {part_links}"
-        elif not page_urls:
+        else:
             digest_summary += "\n<i>Telegra.ph 服务暂时繁忙，稍后可发送 /digest 重试</i>"
     else:
         digest_summary = "过去 24h 各订阅源均无新动态"
@@ -2321,11 +2263,7 @@ def build_digest_card_html(
     blocks.append(opening_text)
     blocks.append(closing_text)
 
-    final_card = "\n\n".join(blocks)
-    if page_urls:
-        # 零宽锚点 + LinkPreviewOptions 锁定 Telegram 原生即时预览按钮
-        final_card += f'<a href="{page_urls[0]}">&#x200b;</a>'
-    return final_card
+    return "\n\n".join(blocks)
 
 
 # ==================== 晚报生成与推送调度引擎 ====================
@@ -2427,9 +2365,7 @@ async def send_digest_dispatch(
         if url:
             page_urls.append(url)
     else:
-        pages_nodes = build_telegraph_pages(
-            valid_articles, window_start=since_24h, window_end=now
-        )
+        pages_nodes = build_telegraph_pages(valid_articles)
         total_parts = len(pages_nodes)
         next_url: str | None = None
 
@@ -2477,26 +2413,12 @@ async def send_digest_dispatch(
         is_preview=is_preview,
     )
 
-    if page_urls:
-        preview_opts = LinkPreviewOptions(
-            url=page_urls[0],
-            is_disabled=False,
-            prefer_large_media=False,
-            show_above_text=False,
-        )
-        await context.bot.send_message(
-            chat_id=ADMIN_USER_ID,
-            text=final_card,
-            parse_mode=ParseMode.HTML,
-            link_preview_options=preview_opts,
-        )
-    else:
-        await context.bot.send_message(
-            chat_id=ADMIN_USER_ID,
-            text=final_card,
-            parse_mode=ParseMode.HTML,
-            disable_web_page_preview=True,
-        )
+    await context.bot.send_message(
+        chat_id=ADMIN_USER_ID,
+        text=final_card,
+        parse_mode=ParseMode.HTML,
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
 
 
 # ==================== 定时任务与预览指令 ====================
@@ -2577,7 +2499,7 @@ async def post_init(application: Application) -> None:
         BotCommand("poll", "立即抓取全部订阅"),
         BotCommand("status", "系统运行与源健康状态"),
         BotCommand("targets", "日程与历程双分区看板"),
-        BotCommand("target", "添加日程: /target 日期 事项 | 备注"),
+        BotCommand("target", "添加日程: /target 日期 事项"),
         BotCommand("list", "已订阅博客列表"),
         BotCommand("blocklist", "关键词屏蔽列表"),
         BotCommand("export", "导出 OPML 订阅文件"),
