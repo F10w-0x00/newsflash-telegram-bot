@@ -32,6 +32,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from logging.handlers import RotatingFileHandler
+from types import SimpleNamespace
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 import feedparser
@@ -105,6 +107,14 @@ EVENING_DIGEST_MINUTE = int(os.getenv("EVENING_DIGEST_MINUTE", "0") or "0")
 ARTICLE_RETENTION_DAYS = max(7, int(os.getenv("ARTICLE_RETENTION_DAYS", "35") or "35"))
 DIGEST_WEB_DIR = os.getenv("DIGEST_WEB_DIR", "").strip()
 DIGEST_WEB_BASE_URL = os.getenv("DIGEST_WEB_BASE_URL", "").strip().rstrip("/")
+DEFAULT_RSSHUB_INSTANCES = "https://rsshub.ktachibana.party,https://rsshub.rssforever.com,https://rsshub.app"
+RSSHUB_INSTANCES = [
+    u.strip().rstrip("/")
+    for u in (os.getenv("RSSHUB_INSTANCES", DEFAULT_RSSHUB_INSTANCES) or DEFAULT_RSSHUB_INSTANCES).split(",")
+    if u.strip().startswith(("http://", "https://"))
+]
+RSSHUB_ACCESS_KEY = os.getenv("RSSHUB_ACCESS_KEY", "").strip()
+BANGUMI_API_USER_AGENT = "NewsFlashBot/1.0 (Telegram RSS Digest Bot)"
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -537,9 +547,258 @@ def get_http_client(context: ContextTypes.DEFAULT_TYPE | None) -> httpx.AsyncCli
     return None
 
 
-async def fetch_feed(
+SUPPORTED_FEED_SCHEMES = ("http://", "https://", "rsshub://", "bgm://")
+BANGUMI_HOSTS = ("bgm.tv", "bangumi.tv", "chii.in")
+BANGUMI_RESERVED_GROUP_SLUGS = {
+    "",
+    "all",
+    "discover",
+    "topic",
+    "my_groups",
+    "my_reply",
+    "my_topic",
+    "category",
+}
+
+
+def is_supported_feed_url(url: str) -> bool:
+    return (url or "").strip().lower().startswith(SUPPORTED_FEED_SCHEMES)
+
+
+def normalize_feed_url(raw_url: str) -> str:
+    """规范化订阅地址：自动识别 Bangumi 原生协议/网页链接，以及将 rsshub.app 转为多节点容灾的 rsshub://"""
+    url = (raw_url or "").strip()
+    if not url:
+        return ""
+    lower = url.lower()
+
+    # 1. bgm:// 简写协议 -> 规范 Bangumi HTTPS 地址（方便导出 OPML 与浏览器打开）
+    if lower.startswith("bgm://"):
+        path = url[6:].strip().strip("/")
+        parts = [p for p in path.split("/") if p]
+        if not parts or parts[0].lower() in ("groups", "discover"):
+            return "https://bgm.tv/group/discover"
+        if parts[0].lower() == "calendar":
+            return "https://bgm.tv/calendar"
+        if parts[0].lower() == "group":
+            if len(parts) == 1 or parts[1].lower() in ("all", "discover"):
+                return "https://bgm.tv/group/discover"
+            return f"https://bgm.tv/group/{parts[1]}"
+        return f"https://bgm.tv/{path}"
+
+    # 2. rsshub:// 协议规整
+    if lower.startswith("rsshub://"):
+        route = url[9:].lstrip("/")
+        return f"rsshub://{route}"
+
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    path_parts = [p for p in parsed.path.split("/") if p]
+
+    # 3. 官方 rsshub.app 链接自动升级为 rsshub:// 走多实例自动容灾
+    if host == "rsshub.app" and parsed.path.strip("/"):
+        route = parsed.path.lstrip("/")
+        if parsed.query:
+            route = f"{route}?{parsed.query}"
+        return f"rsshub://{route}"
+
+    # 4. Bangumi 原站小组/放送表链接自动规整，触发原生官方 API 直连
+    if host in BANGUMI_HOSTS:
+        if path_parts == ["calendar"]:
+            return "https://bgm.tv/calendar"
+        if path_parts and path_parts[0] == "group":
+            if len(path_parts) == 1 or path_parts[1].lower() in ("discover", "all"):
+                return "https://bgm.tv/group/discover"
+            slug = path_parts[1]
+            if slug.lower() not in BANGUMI_RESERVED_GROUP_SLUGS:
+                return f"https://bgm.tv/group/{slug}"
+
+    return url
+
+
+def _detect_bangumi_route(url: str) -> tuple[str, str] | None:
+    """识别是否为内置 Bangumi 官方 API 直连源，返回 (kind, param)"""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host not in BANGUMI_HOSTS:
+        return None
+    parts = [p for p in parsed.path.split("/") if p]
+    if parts == ["calendar"]:
+        return ("calendar", "")
+    if parts and parts[0] == "group":
+        if len(parts) == 1 or parts[1].lower() in ("discover", "all"):
+            return ("all_groups", "")
+        slug = parts[1]
+        if slug.lower() not in BANGUMI_RESERVED_GROUP_SLUGS:
+            return ("group", slug)
+    return None
+
+
+def _build_rsshub_target_url(base_url: str, route: str) -> str:
+    clean_base = base_url.rstrip("/")
+    clean_route = route.lstrip("/")
+    target = f"{clean_base}/{clean_route}"
+    if RSSHUB_ACCESS_KEY and "key=" not in target:
+        sep = "&" if "?" in target else "?"
+        target = f"{target}{sep}key={RSSHUB_ACCESS_KEY}"
+    return target
+
+
+async def _fetch_bangumi_native(
+    kind: str,
+    param: str,
+    client: httpx.AsyncClient,
+    timeout: float,
+) -> FeedFetchResult:
+    """Bangumi 官方开放 JSON API 直连适配器（免 RSSHub、免防爬、按发帖时间精准收录）"""
+    headers = {
+        "User-Agent": BANGUMI_API_USER_AGENT,
+        "Accept": "application/json",
+    }
+    try:
+        if kind == "all_groups":
+            resp = await client.get(
+                "https://next.bgm.tv/p1/groups/-/topics",
+                params={"mode": "all", "limit": 100},
+                headers=headers,
+                timeout=timeout,
+            )
+            if resp.status_code != 200:
+                return FeedFetchResult(
+                    status="error",
+                    error=f"Bangumi 接口返回 HTTP {resp.status_code}",
+                )
+            payload = resp.json()
+            entries = []
+            for item in payload.get("data") or []:
+                if item.get("display") == 0:
+                    continue
+                tid = item.get("id")
+                raw_title = (item.get("title") or "").strip()
+                created_at = item.get("createdAt")
+                if not tid or not raw_title or not created_at:
+                    continue
+                g_title = ((item.get("group") or {}).get("title") or "").strip()
+                title = f"[{g_title}] {raw_title}" if g_title else raw_title
+                entries.append(
+                    SimpleNamespace(
+                        id=f"bgm:topic:{tid}",
+                        title=title,
+                        link=f"https://bgm.tv/group/topic/{tid}",
+                        published_parsed=time.gmtime(int(created_at)),
+                    )
+                )
+            fake_feed = SimpleNamespace(
+                feed=SimpleNamespace(title="Bangumi 全部小组"),
+                entries=entries,
+            )
+            return FeedFetchResult(status="ok", feed=fake_feed)
+
+        if kind == "group":
+            meta_req = client.get(
+                f"https://next.bgm.tv/p1/groups/{param}",
+                headers=headers,
+                timeout=timeout,
+            )
+            topics_req = client.get(
+                f"https://next.bgm.tv/p1/groups/{param}/topics",
+                params={"limit": 50},
+                headers=headers,
+                timeout=timeout,
+            )
+            meta_resp, topics_resp = await asyncio.gather(meta_req, topics_req)
+            if topics_resp.status_code != 200:
+                return FeedFetchResult(
+                    status="error",
+                    error=f"Bangumi 小组「{param}」接口返回 HTTP {topics_resp.status_code}",
+                )
+            group_title = param
+            if meta_resp.status_code == 200:
+                try:
+                    group_title = (meta_resp.json().get("title") or param).strip()
+                except Exception:
+                    pass
+            entries = []
+            for item in (topics_resp.json().get("data") or []):
+                if item.get("display") == 0:
+                    continue
+                tid = item.get("id")
+                raw_title = (item.get("title") or "").strip()
+                created_at = item.get("createdAt")
+                if not tid or not raw_title or not created_at:
+                    continue
+                entries.append(
+                    SimpleNamespace(
+                        id=f"bgm:topic:{tid}",
+                        title=raw_title,
+                        link=f"https://bgm.tv/group/topic/{tid}",
+                        published_parsed=time.gmtime(int(created_at)),
+                    )
+                )
+            fake_feed = SimpleNamespace(
+                feed=SimpleNamespace(title=f"Bangumi · {group_title}"),
+                entries=entries,
+            )
+            return FeedFetchResult(status="ok", feed=fake_feed)
+
+        if kind == "calendar":
+            resp = await client.get(
+                "https://api.bgm.tv/calendar",
+                headers=headers,
+                timeout=timeout,
+            )
+            if resp.status_code != 200:
+                return FeedFetchResult(
+                    status="error",
+                    error=f"Bangumi 放送表返回 HTTP {resp.status_code}",
+                )
+            now = datetime.now(TIMEZONE)
+            today_iso = now.date().isoformat()
+            weekday_id = now.isoweekday()  # 1=Mon .. 7=Sun
+            today_start_utc = (
+                now.replace(hour=0, minute=0, second=0, microsecond=0)
+                .astimezone(ZoneInfo("UTC"))
+                .timetuple()
+            )
+            entries = []
+            for day_block in resp.json() or []:
+                if (day_block.get("weekday") or {}).get("id") != weekday_id:
+                    continue
+                for subj in day_block.get("items") or []:
+                    sid = subj.get("id")
+                    name_cn = (subj.get("name_cn") or "").strip()
+                    name_orig = (subj.get("name") or "").strip()
+                    if not sid or not (name_cn or name_orig):
+                        continue
+                    title = (
+                        f"{name_cn} ({name_orig})"
+                        if (name_cn and name_orig and name_cn != name_orig)
+                        else (name_cn or name_orig)
+                    )
+                    entries.append(
+                        SimpleNamespace(
+                            id=f"bgm:cal:{today_iso}:{sid}",
+                            title=title,
+                            link=f"https://bgm.tv/subject/{sid}",
+                            published_parsed=today_start_utc,
+                        )
+                    )
+            fake_feed = SimpleNamespace(
+                feed=SimpleNamespace(title="Bangumi 每日放送"),
+                entries=entries,
+            )
+            return FeedFetchResult(status="ok", feed=fake_feed)
+
+        return FeedFetchResult(status="error", error="不支持的 Bangumi 路由类型")
+    except httpx.TimeoutException:
+        return FeedFetchResult(status="error", error="Bangumi 官方接口请求超时")
+    except Exception as exc:
+        return FeedFetchResult(status="error", error=f"Bangumi 接口解析异常: {exc}")
+
+
+async def _fetch_single_xml_feed(
     url: str,
-    client: httpx.AsyncClient | None = None,
+    active_client: httpx.AsyncClient,
     etag: str = "",
     last_modified: str = "",
     timeout: float = 12.0,
@@ -553,8 +812,6 @@ async def fetch_feed(
     if last_modified:
         headers["If-Modified-Since"] = last_modified
 
-    owns_client = client is None
-    active_client = client or create_http_client()
     try:
         resp = await active_client.get(url, headers=headers, timeout=timeout)
         if resp.status_code == 304:
@@ -584,6 +841,55 @@ async def fetch_feed(
         return FeedFetchResult(status="error", error="请求超时，目标服务器未能在限时内响应")
     except Exception as exc:
         return FeedFetchResult(status="error", error=f"网络请求异常: {exc}")
+
+
+async def fetch_feed(
+    url: str,
+    client: httpx.AsyncClient | None = None,
+    etag: str = "",
+    last_modified: str = "",
+    timeout: float = 12.0,
+) -> FeedFetchResult:
+    """统一订阅抓取器：原生支持标准 RSS/Atom、Bangumi 官方 JSON 接口直连与 rsshub:// 多实例自动容灾"""
+    canonical = normalize_feed_url(url)
+    owns_client = client is None
+    active_client = client or create_http_client()
+    try:
+        bgm_route = _detect_bangumi_route(canonical)
+        if bgm_route is not None:
+            return await _fetch_bangumi_native(bgm_route[0], bgm_route[1], active_client, timeout)
+
+        if canonical.lower().startswith("rsshub://"):
+            route = canonical[9:].lstrip("/")
+            if not RSSHUB_INSTANCES:
+                return FeedFetchResult(status="error", error="未配置可用的 RSSHUB_INSTANCES 节点")
+            last_err = "未知错误"
+            for idx, base in enumerate(RSSHUB_INSTANCES):
+                target = _build_rsshub_target_url(base, route)
+                res = await _fetch_single_xml_feed(
+                    target,
+                    active_client,
+                    etag=etag if idx == 0 else "",
+                    last_modified=last_modified if idx == 0 else "",
+                    timeout=min(timeout, 9.0),
+                )
+                if res.status in ("ok", "not_modified"):
+                    if idx > 0:
+                        logger.info("RSSHub 路由 /%s 已自动故障转移至节点 %s", route, base)
+                    return res
+                last_err = res.error or last_err
+            return FeedFetchResult(
+                status="error",
+                error=f"RSSHub 全部 {len(RSSHUB_INSTANCES)} 个节点均不可用（最后错误：{last_err}）",
+            )
+
+        return await _fetch_single_xml_feed(
+            canonical,
+            active_client,
+            etag=etag,
+            last_modified=last_modified,
+            timeout=timeout,
+        )
     finally:
         if owns_client:
             await active_client.aclose()
@@ -1025,7 +1331,7 @@ HELP_TEXT = (
     "• <code>/status</code> - 查看运行状态、源健康度与下次推送倒计时\n\n"
     "<b>三、 订阅管理</b>\n"
     "• <code>/list</code> - 查看订阅列表与健康状态（主人博客置顶第 1 位）\n"
-    "• <code>/add &lt;URL&gt;</code> - 添加 RSS/Atom 订阅源\n"
+    "• <code>/add &lt;URL&gt;</code> - 添加订阅（支持 RSS/Atom、<code>rsshub://路由</code>、<code>bgm://groups</code> 或 Bangumi 链接）\n"
     "• <code>/del &lt;编号&gt;</code> - 取消指定订阅及关联屏蔽规则\n"
     "• <code>/export</code> - 导出标准 .opml 订阅文件\n"
     "• <b>直接发送 .opml 文件</b> - 并发探测连通性并批量导入\n\n"
@@ -1730,8 +2036,9 @@ async def _execute_add_feed(
     url: str,
     post_kb: InlineKeyboardMarkup | None = None,
 ) -> None:
+    canonical_url = normalize_feed_url(url)
     msg = await message.reply_text("正在探测订阅源连通性...")
-    res = await fetch_feed(url, client=get_http_client(context))
+    res = await fetch_feed(canonical_url, client=get_http_client(context))
     if res.status != "ok" or res.feed is None:
         await msg.edit_text(
             f"无法添加该订阅源。\n\n原因：<code>{html.escape(res.error or '未知错误')}</code>",
@@ -1740,7 +2047,7 @@ async def _execute_add_feed(
         )
         return
 
-    title = (getattr(res.feed.feed, "title", None) or url).strip()
+    title = (getattr(res.feed.feed, "title", None) or canonical_url).strip()
     now = datetime.now(TIMEZONE)
     now_str = now.strftime("%Y-%m-%d %H:%M:%S")
     since_24h = now - timedelta(days=1)
@@ -1753,7 +2060,7 @@ async def _execute_add_feed(
                 INSERT INTO feeds (title, url, etag, last_modified, last_fetched_at)
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                (title, url, res.etag, res.last_modified, now_str),
+                (title, canonical_url, res.etag, res.last_modified, now_str),
             )
             feed_id = cur.lastrowid
             filters_map = load_filters_map(conn)
@@ -1765,7 +2072,7 @@ async def _execute_add_feed(
         await msg.edit_text(
             f"已为主人添加订阅源：\n\n"
             f"<b>[{feed_id}]</b> {html.escape(title)}\n"
-            f"<code>{html.escape(url)}</code>\n\n"
+            f"<code>{html.escape(canonical_url)}</code>\n\n"
             f"<i>已同步收录过去 24 小时内的 {inserted_count} 篇最新文章，将在今晚 {EVENING_DIGEST_HOUR:02d}:{EVENING_DIGEST_MINUTE:02d} 晚报中呈现。</i>",
             parse_mode=ParseMode.HTML,
             link_preview_options=LinkPreviewOptions(is_disabled=True),
@@ -1781,14 +2088,17 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _clear_pending(context)
     if not context.args:
         await update.effective_message.reply_text(
-            "格式错误，请使用：<code>/add https://example.com/feed.xml</code>",
+            "格式错误，请使用：\n"
+            "• <code>/add https://example.com/feed.xml</code>\n"
+            "• <code>/add rsshub://路由路径</code>（多镜像自动容灾）\n"
+            "• <code>/add bgm://groups</code>（Bangumi 全部小组直连）",
             parse_mode=ParseMode.HTML,
         )
         return
     url = context.args[0].strip()
-    if not url.startswith(("http://", "https://")):
+    if not is_supported_feed_url(url):
         await update.effective_message.reply_text(
-            "链接格式无效，请输入以 <code>http://</code> 或 <code>https://</code> 开头的订阅地址。",
+            "链接格式无效，请输入 <code>http://</code>、<code>https://</code>、<code>rsshub://</code> 或 <code>bgm://</code> 开头的地址。",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -2236,13 +2546,15 @@ async def handle_opml_document(update: Update, context: ContextTypes.DEFAULT_TYP
         extracted_feeds = []
         seen_urls = set()
         for outline in root.iter("outline"):
-            xml_url = (
+            raw_xml_url = (
                 outline.get("xmlUrl") or outline.get("xmlurl") or outline.get("url") or ""
             ).strip()
-            if xml_url.startswith(("http://", "https://")) and xml_url not in seen_urls:
-                seen_urls.add(xml_url)
-                title = (outline.get("title") or outline.get("text") or xml_url).strip()
-                extracted_feeds.append({"title": title, "url": xml_url})
+            if is_supported_feed_url(raw_xml_url):
+                xml_url = normalize_feed_url(raw_xml_url)
+                if xml_url not in seen_urls:
+                    seen_urls.add(xml_url)
+                    title = (outline.get("title") or outline.get("text") or xml_url).strip()
+                    extracted_feeds.append({"title": title, "url": xml_url})
 
         if not extracted_feeds:
             await status_msg.edit_text("未能在该文件中找到有效的 RSS/Atom 订阅节点。")
@@ -2368,12 +2680,12 @@ async def handle_pending_text_input(update: Update, context: ContextTypes.DEFAUL
 
     action_type = pending.get("type")
     if action_type == "add_feed":
-        if not raw_text.startswith(("http://", "https://")):
+        if not is_supported_feed_url(raw_text):
             cancel_kb = InlineKeyboardMarkup(
                 [[InlineKeyboardButton("取消并返回订阅管理", callback_data="i:cancel:feeds")]]
             )
             await update.effective_message.reply_text(
-                "链接需以 <code>http://</code> 或 <code>https://</code> 开头，请重新发送，或点击下方取消：",
+                "链接需以 <code>http://</code>、<code>https://</code>、<code>rsshub://</code> 或 <code>bgm://</code> 开头，请重新发送，或点击下方取消：",
                 parse_mode=ParseMode.HTML,
                 reply_markup=cancel_kb,
             )
@@ -2623,9 +2935,11 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         _set_pending(context, "add_feed")
         text = (
             "<b>添加订阅源</b>\n\n"
-            "请直接发送 RSS / Atom 链接（以 <code>http://</code> 或 <code>https://</code> 开头），\n"
-            "也可以直接把 <code>.opml</code> 文件拖入聊天批量导入。\n\n"
-            "<i>示例：<code>https://example.com/feed.xml</code>（5 分钟内有效）</i>"
+            "请直接发送订阅地址，支持以下格式（也可直接拖入 <code>.opml</code> 文件）：\n"
+            "• 标准 RSS/Atom：<code>https://example.com/feed.xml</code>\n"
+            "• RSSHub 多节点容灾：<code>rsshub://路由路径</code>\n"
+            "• Bangumi 全部小组直连：<code>bgm://groups</code>（或 <code>https://bgm.tv/group/discover</code>）\n\n"
+            "<i>5 分钟内有效。</i>"
         )
         kb = InlineKeyboardMarkup(
             [[InlineKeyboardButton("取消并返回订阅管理", callback_data="i:cancel:feeds")]]
