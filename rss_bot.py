@@ -7,11 +7,12 @@ NewsFlash Telegram Bot
 - 33 套二次元伴侣人设无重复袋式轮换（纯净台词，绝无设定标签与自我标称）
 - 全局 100% 纯文本极简排版，严格零 Emoji，唯一称谓「主人」
 - 主人个人博客专享 ID = 1（列表置顶、专栏置顶、全周期写作活跃度陪伴）
+- 每日 06:00 早报与 ACM 竞赛台：日程倒数 + 节假 + Codeforces / AtCoder 战绩、精确到秒赛程倒计时、今日阶梯题与赛前 30 分钟温和提醒
 - 日程倒数看板：支持完整年份 YYYY-MM-DD，到期自动清理，与节假分区清晰展示
 - 智能时序晋级周期特刊：日报 / 周报 / 月报 / 年报，每晚 22:00 仅推最高层级 1 张精编卡片
 - 自托管 M3E 单页 WebApp 长报引擎 + Telegra.ph 多卷自动降级：零分卷、零重复、等宽精确时间戳、卡片内直达阅读
 - 并发 RSS/Atom 静默轮询（支持 ETag / Last-Modified 条件请求、源健康度监控、自动清理过期缓存）
-- 原地切换式交互控制中心与全功能原生菜单：订阅增删、OPML 拖拽导入导出、日程增删、关键词动态 + 追溯屏蔽一步直达
+- 原地切换式交互控制中心与全功能原生菜单：订阅增删、OPML 拖拽导入导出、日程增删、关键词动态 + 追溯屏蔽、ACM 账号管理一步直达
 - 原生零依赖 .env 环境变量加载，代码库与生产环境完全同源、零硬编码凭据
 """
 
@@ -23,6 +24,7 @@ import json
 import logging
 import os
 import random
+import re
 import secrets
 import sqlite3
 import sys
@@ -102,8 +104,13 @@ DB_PATH = os.getenv("DB_PATH", os.path.join(BASE_DIR, "rss_bot.db"))
 PERSONAS_PATH = os.getenv("PERSONAS_PATH", os.path.join(BASE_DIR, "personas.json"))
 LOG_PATH = os.getenv("LOG_PATH", os.path.join(BASE_DIR, "run.log"))
 POLL_INTERVAL_MINUTES = max(5, int(os.getenv("POLL_INTERVAL_MINUTES", "30") or "30"))
+MORNING_DIGEST_HOUR = int(os.getenv("MORNING_DIGEST_HOUR", "6") or "6")
+MORNING_DIGEST_MINUTE = int(os.getenv("MORNING_DIGEST_MINUTE", "0") or "0")
 EVENING_DIGEST_HOUR = int(os.getenv("EVENING_DIGEST_HOUR", "22") or "22")
 EVENING_DIGEST_MINUTE = int(os.getenv("EVENING_DIGEST_MINUTE", "0") or "0")
+CONTEST_REMINDER_MINUTES = max(5, int(os.getenv("CONTEST_REMINDER_MINUTES", "30") or "30"))
+CODEFORCES_HANDLE = os.getenv("CODEFORCES_HANDLE", "").strip()
+ATCODER_HANDLE = os.getenv("ATCODER_HANDLE", "").strip()
 ARTICLE_RETENTION_DAYS = max(7, int(os.getenv("ARTICLE_RETENTION_DAYS", "35") or "35"))
 DIGEST_WEB_DIR = os.getenv("DIGEST_WEB_DIR", "").strip()
 DIGEST_WEB_BASE_URL = os.getenv("DIGEST_WEB_BASE_URL", "").strip().rstrip("/")
@@ -132,12 +139,18 @@ MASTER_BLOG_CACHE_TTL_SECONDS = 600
 PANEL_FEEDS_PAGE_SIZE = 10
 PANEL_FILTERS_PAGE_SIZE = 10
 PENDING_INPUT_TTL_SECONDS = 300
+CF_CONTESTS_CACHE_TTL_SECONDS = 300
+CF_PROBLEMSET_CACHE_TTL_SECONDS = 21600
+AC_CONTESTS_CACHE_TTL_SECONDS = 900
 
 _POLL_LOCK: asyncio.Lock | None = None
 _RSSHUB_LOCK: asyncio.Lock | None = None
 _RSSHUB_LAST_REQ: dict[str, float] = {}
 _RSSHUB_COOLDOWN: dict[str, float] = {}
 _MASTER_BLOG_CACHE: dict = {"ts": 0.0, "date": "", "etag": "", "last_modified": "", "stats": None}
+_CF_CONTESTS_CACHE: dict = {"ts": 0.0, "data": None}
+_CF_PROBLEMSET_CACHE: dict = {"ts": 0.0, "data": None}
+_AC_CONTESTS_CACHE: dict = {"ts": 0.0, "data": None}
 
 logger = logging.getLogger("newsflash")
 
@@ -228,6 +241,9 @@ DEFAULT_FALLBACK_PERSONA = {
     "annual_countdown_remark": "旧岁将尽，新元初启。过去一整年的执着与等待都已沉淀为底气，而未来更辽阔的版图正等着主人去开启。无论岁月如何流转，我的目光永远只追随主人一人。",
     "annual_transition": "展开这一整年的长卷，过往的刻度与新岁的期许都为您整理妥当了：",
     "annual_closing": "跨年的钟声就在耳畔了。靠在我怀里闭上眼吧，把一整年的风霜都留在旧岁里。主人，{year} 年辛苦了，新年安康，明天的黎明我们依然在一起。",
+    "morning_opening_active": "晨光刚漫过窗台，我便看见主人昨日又稳稳拿下了 {ac_yesterday} 道新题。清晨脑子最清爽，先喝口温水醒醒神，今天这份步调我替你稳稳守着。",
+    "morning_opening_quiet": "天刚蒙蒙亮，主人醒了吗？昨日难得让手指歇了一日，养足了精神才好打硬仗。今日那道 {prob_rating} 分的热身题我已经挑好放在案头了，不急，吃完早饭再看。",
+    "morning_closing": "早上的风还有些凉，出门记得把领口拢紧些。主人早安，愿你今日所向披靡，晚上回来我再听你慢慢讲。",
 }
 
 _PERSONAS_CACHE: dict = {"path": None, "mtime": None, "data": None}
@@ -1718,6 +1734,942 @@ def parse_target_date(date_str: str, today: date | None = None) -> tuple[str | N
         return None, f"日期解析失败：{exc}"
 
 
+# ==================== ACM 竞赛引擎（Codeforces + AtCoder）与 06:00 早报排版 ====================
+WEEKDAY_CN = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
+
+
+def is_valid_oj_handle(handle: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9_.\-]{1,40}", (handle or "").strip()))
+
+
+def get_cf_handle() -> str:
+    val = get_setting("cf_handle", None)
+    if val is not None:
+        return val.strip()
+    return CODEFORCES_HANDLE
+
+
+def set_cf_handle(handle: str) -> None:
+    set_setting("cf_handle", (handle or "").strip())
+
+
+def get_atcoder_handle() -> str:
+    val = get_setting("atcoder_handle", None)
+    if val is not None:
+        return val.strip()
+    return ATCODER_HANDLE
+
+
+def set_atcoder_handle(handle: str) -> None:
+    set_setting("atcoder_handle", (handle or "").strip())
+
+
+def format_countdown_exact(seconds: float) -> str:
+    """精确到秒的比赛倒计时格式"""
+    total = max(0, int(seconds))
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, secs = divmod(rem, 60)
+    if days > 0:
+        return f"{days} 天 {hours:02d} 时 {minutes:02d} 分 {secs:02d} 秒"
+    if hours > 0:
+        return f"{hours} 时 {minutes:02d} 分 {secs:02d} 秒"
+    if minutes > 0:
+        return f"{minutes} 分 {secs:02d} 秒"
+    return f"{secs} 秒"
+
+
+def cf_rank_label_cn(rank: str, rating: int = 0) -> str:
+    if rating <= 0:
+        return "Unrated · 新人起步"
+    r_low = (rank or "").strip().lower()
+    mapping = {
+        "newbie": "Newbie · 灰名",
+        "pupil": "Pupil · 绿名",
+        "specialist": "Specialist · 青名",
+        "expert": "Expert · 蓝名",
+        "candidate master": "Candidate Master · 紫名",
+        "master": "Master · 橙名",
+        "international master": "International Master · 橙名",
+        "grandmaster": "Grandmaster · 红名",
+        "international grandmaster": "International GM · 红名",
+        "legendary grandmaster": "Legendary GM · 黑红名",
+    }
+    if r_low in mapping:
+        return mapping[r_low]
+    if rating < 1200:
+        return "Newbie · 灰名"
+    if rating < 1400:
+        return "Pupil · 绿名"
+    if rating < 1600:
+        return "Specialist · 青名"
+    if rating < 1900:
+        return "Expert · 蓝名"
+    if rating < 2100:
+        return "Candidate Master · 紫名"
+    if rating < 2400:
+        return "Master · 橙名"
+    return "Grandmaster · 红名"
+
+
+def atcoder_rating_tier(rating: int) -> str:
+    if rating <= 0:
+        return "Unrated · 新人起步"
+    if rating < 400:
+        return "灰名"
+    if rating < 800:
+        return "棕名"
+    if rating < 1200:
+        return "绿名"
+    if rating < 1600:
+        return "青名"
+    if rating < 2000:
+        return "蓝名"
+    if rating < 2400:
+        return "黄名"
+    if rating < 2800:
+        return "橙名"
+    return "红名"
+
+
+def classify_cf_contest(name: str, user_rating: int = 0) -> tuple[str, bool]:
+    """根据赛制与用户当前分数，返回 (中文标签, 是否推荐计分参赛)"""
+    low = (name or "").lower()
+    if "div. 4" in low or "div.4" in low:
+        if user_rating <= 0 or user_rating < 1400:
+            return "计分 · 新人友好", True
+        return "Div.4 · 非计分", False
+    if "div. 3" in low or "div.3" in low:
+        if user_rating <= 0 or user_rating < 1600:
+            return "计分 · 新人推荐", True
+        return "Div.3 · 非计分", False
+    if "div. 1 + div. 2" in low or "div.1 + div.2" in low or "global round" in low:
+        return "全员计分", True
+    if "educational" in low:
+        if user_rating <= 0 or user_rating < 2100:
+            return "Edu · 计分推荐", True
+        return "Edu · 练习场", False
+    if "div. 2" in low or "div.2" in low:
+        if user_rating <= 0 or user_rating < 1900:
+            return "计分推荐", True
+        return "Div.2 · 非计分", False
+    if "div. 1" in low or "div.1" in low:
+        if user_rating >= 1900:
+            return "Div.1 · 计分", True
+        return "高段专场", False
+    if "kotlin" in low or "april" in low:
+        return "趣味专场", False
+    return "公开赛", True
+
+
+def _shorten_cf_contest_name(name: str) -> str:
+    s = " ".join((name or "").split())
+    s = re.sub(r"^Educational Codeforces Round\b", "Edu CF Round", s)
+    s = re.sub(r"^Codeforces Round\b", "CF Round", s)
+    s = re.sub(r"^Codeforces Global Round\b", "CF Global", s)
+    s = s.replace("(Rated for Div. 2)", "(Div. 2)")
+    return s
+
+
+async def fetch_cf_user_summary(
+    handle: str,
+    client: httpx.AsyncClient | None = None,
+    now: datetime | None = None,
+) -> dict:
+    """并发拉取 Codeforces 用户资料、分数曲线与近 1000 条提交，计算昨日 AC 与连续刷题天数"""
+    clean_handle = (handle or "").strip()
+    if not clean_handle:
+        return {"ok": False, "error": "未提供 Handle"}
+
+    now = now or datetime.now(TIMEZONE)
+    today_date = now.date()
+    yesterday_date = today_date - timedelta(days=1)
+
+    owns_client = client is None
+    active_client = client or create_http_client()
+    try:
+        info_req = active_client.get(
+            "https://codeforces.com/api/user.info",
+            params={"handles": clean_handle},
+            timeout=10.0,
+        )
+        rating_req = active_client.get(
+            "https://codeforces.com/api/user.rating",
+            params={"handle": clean_handle},
+            timeout=10.0,
+        )
+        status_req = active_client.get(
+            "https://codeforces.com/api/user.status",
+            params={"handle": clean_handle, "from": 1, "count": 1000},
+            timeout=12.0,
+        )
+        info_resp, rating_resp, status_resp = await asyncio.gather(
+            info_req, rating_req, status_req, return_exceptions=True
+        )
+    finally:
+        if owns_client:
+            await active_client.aclose()
+
+    if isinstance(info_resp, Exception):
+        return {"ok": False, "error": f"Codeforces 接口请求失败：{info_resp}"}
+    if info_resp.status_code == 400:
+        try:
+            comment = info_resp.json().get("comment", "未找到该用户")
+        except Exception:
+            comment = "未找到该用户"
+        return {"ok": False, "error": comment}
+    if info_resp.status_code != 200:
+        return {"ok": False, "error": f"Codeforces 接口返回 HTTP {info_resp.status_code}"}
+
+    try:
+        info_payload = info_resp.json()
+        if info_payload.get("status") != "OK" or not info_payload.get("result"):
+            return {"ok": False, "error": info_payload.get("comment") or "未找到该 Codeforces 用户"}
+        u = info_payload["result"][0]
+    except Exception as exc:
+        return {"ok": False, "error": f"解析 Codeforces 用户资料失败：{exc}"}
+
+    canon_handle = u.get("handle") or clean_handle
+    rating = int(u.get("rating", 0) or 0)
+    max_rating = int(u.get("maxRating", 0) or 0)
+    rank = (u.get("rank") or "").strip()
+
+    last_delta: int | None = None
+    contest_count = 0
+    if not isinstance(rating_resp, Exception) and rating_resp.status_code == 200:
+        try:
+            r_payload = rating_resp.json()
+            if r_payload.get("status") == "OK":
+                r_list = r_payload.get("result") or []
+                contest_count = len(r_list)
+                if r_list:
+                    last_r = r_list[-1]
+                    last_delta = int(last_r.get("newRating", 0)) - int(last_r.get("oldRating", 0))
+        except Exception:
+            pass
+
+    solved_keys: set[str] = set()
+    yesterday_solved: set[str] = set()
+    today_solved: set[str] = set()
+    ok_dates: set[date] = set()
+
+    if not isinstance(status_resp, Exception) and status_resp.status_code == 200:
+        try:
+            s_payload = status_resp.json()
+            if s_payload.get("status") == "OK":
+                for sub in s_payload.get("result") or []:
+                    if sub.get("verdict") != "OK":
+                        continue
+                    prob = sub.get("problem") or {}
+                    cid = prob.get("contestId")
+                    p_idx = prob.get("index") or ""
+                    p_key = f"{cid}-{p_idx}" if cid is not None else (prob.get("name") or "")
+                    if p_key:
+                        solved_keys.add(p_key)
+                    cts = sub.get("creationTimeSeconds")
+                    if cts:
+                        sub_date = datetime.fromtimestamp(int(cts), tz=TIMEZONE).date()
+                        ok_dates.add(sub_date)
+                        if sub_date == yesterday_date and p_key:
+                            yesterday_solved.add(p_key)
+                        elif sub_date == today_date and p_key:
+                            today_solved.add(p_key)
+        except Exception:
+            pass
+
+    streak_days = 0
+    cur_d: date | None = None
+    if today_date in ok_dates:
+        cur_d = today_date
+    elif yesterday_date in ok_dates:
+        cur_d = yesterday_date
+    while cur_d is not None and cur_d in ok_dates:
+        streak_days += 1
+        cur_d -= timedelta(days=1)
+
+    return {
+        "ok": True,
+        "handle": canon_handle,
+        "rating": rating,
+        "max_rating": max_rating,
+        "rank": rank,
+        "rank_cn": cf_rank_label_cn(rank, rating),
+        "last_delta": last_delta,
+        "contest_count": contest_count,
+        "ac_yesterday": len(yesterday_solved),
+        "ac_today": len(today_solved),
+        "streak_days": streak_days,
+        "total_ac": len(solved_keys),
+        "solved_keys": solved_keys,
+    }
+
+
+async def fetch_cf_upcoming_contests(
+    client: httpx.AsyncClient | None = None,
+    user_rating: int = 0,
+    bypass_cache: bool = False,
+    now: datetime | None = None,
+) -> list[dict]:
+    """拉取 Codeforces 即将开始的官方比赛（带 5 分钟缓存，倒计时每次动态精确到秒）"""
+    now = now or datetime.now(TIMEZONE)
+    now_ts = now.timestamp()
+    mono_now = time.monotonic()
+
+    raw_list = _CF_CONTESTS_CACHE["data"]
+    if (
+        bypass_cache
+        or raw_list is None
+        or (mono_now - _CF_CONTESTS_CACHE["ts"]) >= CF_CONTESTS_CACHE_TTL_SECONDS
+    ):
+        owns_client = client is None
+        active_client = client or create_http_client()
+        try:
+            resp = await active_client.get(
+                "https://codeforces.com/api/contest.list",
+                params={"gym": "false"},
+                timeout=12.0,
+            )
+            if resp.status_code == 200:
+                payload = resp.json()
+                if payload.get("status") == "OK":
+                    raw_list = [
+                        c for c in (payload.get("result") or []) if c.get("phase") == "BEFORE"
+                    ]
+                    _CF_CONTESTS_CACHE["ts"] = mono_now
+                    _CF_CONTESTS_CACHE["data"] = raw_list
+        except Exception as exc:
+            logger.warning("拉取 Codeforces 赛程失败: %s", exc)
+        finally:
+            if owns_client:
+                await active_client.aclose()
+
+    if not raw_list:
+        return []
+
+    contests: list[dict] = []
+    for c in raw_list:
+        start_ts = int(c.get("startTimeSeconds") or 0)
+        if start_ts <= now_ts:
+            continue
+        cid = c.get("id")
+        name = (c.get("name") or f"CF #{cid}").strip()
+        tag, is_rec = classify_cf_contest(name, user_rating=user_rating)
+        start_dt = datetime.fromtimestamp(start_ts, tz=TIMEZONE)
+        contests.append(
+            {
+                "platform": "CF",
+                "kind": "cf",
+                "key": f"cf:{cid}",
+                "id": str(cid),
+                "name": name,
+                "short_name": _shorten_cf_contest_name(name),
+                "start_ts": start_ts,
+                "start_dt": start_dt,
+                "duration_sec": int(c.get("durationSeconds") or 7200),
+                "seconds_left": max(0, int(start_ts - now_ts)),
+                "url": f"https://codeforces.com/contest/{cid}",
+                "tag": tag,
+                "recommended": is_rec,
+            }
+        )
+    contests.sort(key=lambda item: item["start_ts"])
+    return contests
+
+
+def parse_atcoder_upcoming_html(html_text: str, now: datetime | None = None) -> list[dict]:
+    """解析 AtCoder 官网即将开始的比赛列表（#contest-table-upcoming）"""
+    now = now or datetime.now(TIMEZONE)
+    now_ts = now.timestamp()
+    if not html_text:
+        return []
+
+    m_sec = re.search(
+        r'id=["\']contest-table-upcoming["\']([\s\S]*?)</table>',
+        html_text,
+        re.IGNORECASE,
+    )
+    if not m_sec:
+        return []
+
+    block = m_sec.group(1)
+    tbody_m = re.search(r"<tbody>([\s\S]*?)</tbody>", block, re.IGNORECASE)
+    rows_html = tbody_m.group(1) if tbody_m else block
+
+    contests: list[dict] = []
+    seen_slugs: set[str] = set()
+    for tr_m in re.finditer(r"<tr[^>]*>([\s\S]*?)</tr>", rows_html, re.IGNORECASE):
+        row = tr_m.group(1)
+        time_m = re.search(
+            r"<time[^>]*>\s*(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}[+-]\d{4})\s*</time>",
+            row,
+            re.IGNORECASE,
+        )
+        link_m = re.search(
+            r'<a\s+href="/contests/([A-Za-z0-9_\-]+)"[^>]*>([^<]+)</a>',
+            row,
+            re.IGNORECASE,
+        )
+        if not time_m or not link_m:
+            continue
+
+        slug = link_m.group(1).strip()
+        if not slug or slug in seen_slugs:
+            continue
+        raw_name = html.unescape(link_m.group(2)).strip()
+        try:
+            start_dt = datetime.strptime(time_m.group(1).strip(), "%Y-%m-%d %H:%M:%S%z").astimezone(
+                TIMEZONE
+            )
+        except ValueError:
+            continue
+
+        start_ts = int(start_dt.timestamp())
+        if start_ts <= now_ts:
+            continue
+
+        seen_slugs.add(slug)
+        slug_low = slug.lower()
+        name_low = raw_name.lower()
+        if slug_low.startswith("abc") or "beginner contest" in name_low:
+            kind, tag, is_rec = "abc", "ABC · 新人必打", True
+            short_name = f"AtCoder {slug.upper()}" if slug_low.startswith("abc") else raw_name
+        elif slug_low.startswith("arc") or "regular contest" in name_low:
+            kind, tag, is_rec = "arc", "ARC · 思维进阶", True
+            short_name = f"AtCoder {slug.upper()}" if slug_low.startswith("arc") else raw_name
+        elif slug_low.startswith("agc") or "grand contest" in name_low:
+            kind, tag, is_rec = "agc", "AGC · 高段专场", False
+            short_name = f"AtCoder {slug.upper()}" if slug_low.startswith("agc") else raw_name
+        elif slug_low.startswith("ahc") or "heuristic" in name_low:
+            kind, tag, is_rec = "ahc", "AHC · 启发式", False
+            short_name = f"AtCoder {slug.upper()}" if slug_low.startswith("ahc") else raw_name
+        else:
+            kind, tag, is_rec = "other", "AtCoder 公开赛", False
+            short_name = raw_name
+
+        dur_sec = 6000
+        dur_m = re.search(r"<td[^>]*>\s*(\d{1,3}):(\d{2})\s*</td>", row)
+        if dur_m:
+            dur_sec = int(dur_m.group(1)) * 3600 + int(dur_m.group(2)) * 60
+
+        contests.append(
+            {
+                "platform": "AtCoder",
+                "kind": kind,
+                "key": f"ac:{slug}",
+                "id": slug,
+                "name": raw_name,
+                "short_name": short_name,
+                "start_ts": start_ts,
+                "start_dt": start_dt,
+                "duration_sec": dur_sec,
+                "seconds_left": max(0, int(start_ts - now_ts)),
+                "url": f"https://atcoder.jp/contests/{slug}",
+                "tag": tag,
+                "recommended": is_rec,
+            }
+        )
+
+    contests.sort(key=lambda item: item["start_ts"])
+    return contests
+
+
+async def fetch_atcoder_upcoming_contests(
+    client: httpx.AsyncClient | None = None,
+    bypass_cache: bool = False,
+    now: datetime | None = None,
+) -> list[dict]:
+    """拉取 AtCoder 即将开始的比赛（带 15 分钟缓存，倒计时每次动态精确到秒）"""
+    now = now or datetime.now(TIMEZONE)
+    now_ts = now.timestamp()
+    mono_now = time.monotonic()
+
+    cached = _AC_CONTESTS_CACHE["data"]
+    if (
+        bypass_cache
+        or cached is None
+        or (mono_now - _AC_CONTESTS_CACHE["ts"]) >= AC_CONTESTS_CACHE_TTL_SECONDS
+    ):
+        owns_client = client is None
+        active_client = client or create_http_client()
+        try:
+            resp = await active_client.get(
+                "https://atcoder.jp/contests/",
+                params={"lang": "en"},
+                timeout=12.0,
+            )
+            if resp.status_code == 200:
+                cached = parse_atcoder_upcoming_html(resp.text, now=now)
+                _AC_CONTESTS_CACHE["ts"] = mono_now
+                _AC_CONTESTS_CACHE["data"] = cached
+        except Exception as exc:
+            logger.warning("拉取 AtCoder 赛程失败: %s", exc)
+        finally:
+            if owns_client:
+                await active_client.aclose()
+
+    if not cached:
+        return []
+
+    refreshed: list[dict] = []
+    for item in cached:
+        if item["start_ts"] <= now_ts:
+            continue
+        copy_item = dict(item)
+        copy_item["seconds_left"] = max(0, int(item["start_ts"] - now_ts))
+        refreshed.append(copy_item)
+    return refreshed
+
+
+async def fetch_atcoder_user_summary(
+    handle: str,
+    client: httpx.AsyncClient | None = None,
+    verify_profile: bool = False,
+) -> dict:
+    """拉取 AtCoder 账号历史分数；绑定时开启 verify_profile 校验主页 200 防止输错"""
+    clean_handle = (handle or "").strip()
+    if not clean_handle:
+        return {"ok": False, "error": "未提供 AtCoder Handle"}
+
+    owns_client = client is None
+    active_client = client or create_http_client()
+    try:
+        if verify_profile:
+            prof_resp = await active_client.get(
+                f"https://atcoder.jp/users/{clean_handle}",
+                timeout=10.0,
+            )
+            if prof_resp.status_code == 404:
+                return {"ok": False, "error": f"AtCoder 上不存在用户「{clean_handle}」"}
+            if prof_resp.status_code != 200:
+                return {"ok": False, "error": f"AtCoder 主页返回 HTTP {prof_resp.status_code}"}
+
+        hist_resp = await active_client.get(
+            f"https://atcoder.jp/users/{clean_handle}/history/json",
+            timeout=10.0,
+        )
+        if hist_resp.status_code != 200:
+            return {"ok": False, "error": f"AtCoder 历史接口返回 HTTP {hist_resp.status_code}"}
+        history = hist_resp.json()
+        if not isinstance(history, list):
+            return {"ok": False, "error": "AtCoder 历史数据格式异常"}
+    except Exception as exc:
+        return {"ok": False, "error": f"AtCoder 接口请求失败：{exc}"}
+    finally:
+        if owns_client:
+            await active_client.aclose()
+
+    rated = [e for e in history if e.get("IsRated")]
+    if rated:
+        last_e = rated[-1]
+        rating = int(last_e.get("NewRating", 0) or 0)
+        max_rating = max(int(e.get("NewRating", 0) or 0) for e in rated)
+        last_delta: int | None = rating - int(last_e.get("OldRating", 0) or 0)
+    else:
+        rating = 0
+        max_rating = 0
+        last_delta = None
+
+    return {
+        "ok": True,
+        "handle": clean_handle,
+        "rating": rating,
+        "max_rating": max_rating,
+        "tier": atcoder_rating_tier(rating),
+        "last_delta": last_delta,
+        "contest_count": len(rated),
+    }
+
+
+async def pick_daily_cf_problem(
+    solved_keys: set[str] | None = None,
+    user_rating: int = 0,
+    client: httpx.AsyncClient | None = None,
+    force_new: bool = False,
+    today: date | None = None,
+) -> dict | None:
+    """每日挑 1 道最适合当前分段的未 AC Codeforces 阶梯题（当日持久化，支持一键换题）"""
+    today_iso = (today or datetime.now(TIMEZONE).date()).isoformat()
+    solved = solved_keys or set()
+
+    if user_rating <= 0:
+        lo, hi = 800, 1000
+    elif user_rating < 900:
+        lo, hi = 900, 1100
+    else:
+        base = (user_rating // 100) * 100
+        lo = min(base + 100, 2600)
+        hi = min(base + 200, 2800)
+
+    prev_key = ""
+    saved_date = get_setting("daily_cf_problem_date", "")
+    saved_raw = get_setting("daily_cf_problem_json", "")
+    if saved_raw:
+        try:
+            saved_obj = json.loads(saved_raw)
+            prev_key = saved_obj.get("key", "")
+            saved_rating = int(saved_obj.get("rating", 0) or 0)
+            if (
+                not force_new
+                and saved_date == today_iso
+                and prev_key
+                and prev_key not in solved
+                and lo <= saved_rating <= hi
+            ):
+                return saved_obj
+        except Exception:
+            pass
+
+    mono_now = time.monotonic()
+    problems = _CF_PROBLEMSET_CACHE["data"]
+    if problems is None or (mono_now - _CF_PROBLEMSET_CACHE["ts"]) >= CF_PROBLEMSET_CACHE_TTL_SECONDS:
+        owns_client = client is None
+        active_client = client or create_http_client()
+        try:
+            resp = await active_client.get(
+                "https://codeforces.com/api/problemset.problems",
+                timeout=18.0,
+            )
+            if resp.status_code == 200:
+                payload = resp.json()
+                if payload.get("status") == "OK":
+                    raw_probs = (payload.get("result") or {}).get("problems") or []
+                    problems = [
+                        {
+                            "contestId": p.get("contestId"),
+                            "index": p.get("index"),
+                            "name": p.get("name"),
+                            "rating": p.get("rating"),
+                            "tags": p.get("tags") or [],
+                        }
+                        for p in raw_probs
+                        if p.get("type") == "PROGRAMMING"
+                        and isinstance(p.get("contestId"), int)
+                        and p.get("contestId", 0) >= 1400
+                        and isinstance(p.get("rating"), int)
+                        and "*special" not in (p.get("tags") or [])
+                    ]
+                    _CF_PROBLEMSET_CACHE["ts"] = mono_now
+                    _CF_PROBLEMSET_CACHE["data"] = problems
+        except Exception as exc:
+            logger.warning("拉取 Codeforces 题库失败: %s", exc)
+        finally:
+            if owns_client:
+                await active_client.aclose()
+
+    if not problems:
+        return None
+
+    candidates = [
+        p
+        for p in problems
+        if lo <= p["rating"] <= hi
+        and f"{p['contestId']}-{p['index']}" not in solved
+        and (not force_new or f"{p['contestId']}-{p['index']}" != prev_key)
+    ]
+    if not candidates:
+        candidates = [
+            p for p in problems if lo <= p["rating"] <= hi and f"{p['contestId']}-{p['index']}" not in solved
+        ]
+    if not candidates:
+        return None
+
+    chosen = random.choice(candidates)
+    cid = chosen["contestId"]
+    idx = chosen["index"]
+    result = {
+        "key": f"{cid}-{idx}",
+        "contest_id": cid,
+        "index": idx,
+        "code": f"CF {cid}{idx}",
+        "name": chosen["name"],
+        "rating": chosen["rating"],
+        "tags": (chosen.get("tags") or [])[:3],
+        "url": f"https://codeforces.com/problemset/problem/{cid}/{idx}",
+    }
+    try:
+        set_setting("daily_cf_problem_date", today_iso)
+        set_setting("daily_cf_problem_json", json.dumps(result, ensure_ascii=False))
+    except Exception:
+        pass
+    return result
+
+
+def select_morning_featured_contests(
+    cf_contests: list[dict],
+    ac_contests: list[dict],
+) -> list[dict]:
+    """精选早报最紧迫的 2 场比赛：最近 1 场推荐 CF + 最近 1 场 AtCoder 算法赛（ABC 优先）"""
+    picked: list[dict] = []
+    if cf_contests:
+        cf_rec = next((c for c in cf_contests if c.get("recommended")), None)
+        picked.append(cf_rec or cf_contests[0])
+    if ac_contests:
+        ac_abc = next((c for c in ac_contests if c.get("kind") == "abc"), None)
+        ac_algo = next((c for c in ac_contests if c.get("kind") in ("abc", "arc", "agc")), None)
+        picked.append(ac_abc or ac_algo or ac_contests[0])
+    picked.sort(key=lambda item: item["start_ts"])
+    return picked
+
+
+def format_persona_morning_voice(
+    persona: dict,
+    ac_yesterday: int = 0,
+    prob_rating: int = 900,
+) -> tuple[str, str]:
+    """渲染伴侣早安开场与收尾双段私语（严格零标签、零 Emoji）"""
+    if ac_yesterday > 0:
+        open_tpl = persona.get(
+            "morning_opening_active",
+            DEFAULT_FALLBACK_PERSONA["morning_opening_active"],
+        )
+        opening = open_tpl.format(ac_yesterday=ac_yesterday, prob_rating=prob_rating)
+    else:
+        open_tpl = persona.get(
+            "morning_opening_quiet",
+            DEFAULT_FALLBACK_PERSONA["morning_opening_quiet"],
+        )
+        opening = open_tpl.format(ac_yesterday=ac_yesterday, prob_rating=prob_rating)
+    closing = persona.get("morning_closing", DEFAULT_FALLBACK_PERSONA["morning_closing"])
+    return opening, closing
+
+
+def build_morning_digest_card_html(
+    now: datetime,
+    holiday_info: tuple[str, int, str],
+    upcoming_targets: list[dict],
+    cf_handle: str,
+    cf_summary: dict | None,
+    ac_handle: str,
+    ac_summary: dict | None,
+    featured_contests: list[dict],
+    daily_problem: dict | None,
+    opening_text: str,
+    closing_text: str,
+    is_preview: bool = False,
+) -> str:
+    """
+    06:00 早报双卡片排版：
+    - 卡片 1：日程倒数 + 下个节假（留白清爽，与晚报同构）
+    - 卡片 2：ACM 竞赛台（竞赛战绩 / 近期赛程精确到秒 / 今日阶梯题）
+    - 底部：伴侣早安私语（2 段）
+    """
+    weekday_cn = WEEKDAY_CN[now.weekday()]
+    preview_badge = "  <i>[预览]</i>" if is_preview else ""
+    header_line = (
+        f"<b>NewsFlash · {now.strftime('%Y-%m-%d')} 早报</b>  "
+        f"<i>({weekday_cn})</i>{preview_badge}"
+    )
+
+    # 卡片 1：日程与节假
+    cal_sections: list[str] = []
+    if upcoming_targets:
+        sched_lines = ["<b>日程倒数</b>"]
+        for t in upcoming_targets:
+            day_tag = "<b>就在今天</b>" if t["days"] == 0 else f"<code>{t['days']}</code> 天后"
+            sched_lines.append(
+                f"• {day_tag} · {html.escape(t['title'])}（<code>{t['target_date']}</code>）"
+            )
+        cal_sections.append("\n".join(sched_lines))
+
+    h_name, h_days, h_date = holiday_info
+    h_tag = "<b>就在今天</b>" if h_days == 0 else f"<code>{h_days}</code> 天后"
+    cal_sections.append(f"<b>下个节假</b>\n{html.escape(h_name)} · {h_tag}（<code>{h_date}</code>）")
+    card_calendar = "<blockquote>" + "\n\n".join(cal_sections) + "</blockquote>"
+
+    # 卡片 2：ACM 竞赛台
+    acm_sections: list[str] = ["<b>ACM 竞赛台</b>"]
+
+    # 2.1 竞赛战绩
+    stat_lines = ["<b>竞赛战绩</b>"]
+    if cf_handle:
+        if cf_summary and cf_summary.get("ok"):
+            c_handle = html.escape(cf_summary["handle"])
+            c_rat = cf_summary["rating"]
+            if c_rat > 0:
+                delta = cf_summary.get("last_delta")
+                delta_str = ""
+                if delta is not None:
+                    sign = "+" if delta >= 0 else ""
+                    delta_str = f" · 上场 <code>{sign}{delta}</code>"
+                stat_lines.append(
+                    f"• CF <code>{c_handle}</code> · <b>{c_rat}</b>（{html.escape(cf_summary['rank_cn'])}{delta_str}）"
+                )
+            else:
+                stat_lines.append(f"• CF <code>{c_handle}</code> · <b>Unrated</b>（新人起步）")
+            ac_y = cf_summary.get("ac_yesterday", 0)
+            ac_t = cf_summary.get("ac_today", 0)
+            streak = cf_summary.get("streak_days", 0)
+            today_part = f" · 今日 <code>{ac_t}</code> 题" if ac_t > 0 else ""
+            stat_lines.append(
+                f"  昨日 AC <code>{ac_y}</code> 题{today_part} · 连刷 <code>{streak}</code> 天"
+            )
+        else:
+            stat_lines.append(
+                f"• CF <code>{html.escape(cf_handle)}</code> · <i>接口暂未响应，稍后可点刷新</i>"
+            )
+    if ac_handle:
+        if ac_summary and ac_summary.get("ok"):
+            a_handle = html.escape(ac_summary["handle"])
+            a_rat = ac_summary["rating"]
+            if a_rat > 0:
+                stat_lines.append(
+                    f"• AtCoder <code>{a_handle}</code> · <b>{a_rat}</b>（{html.escape(ac_summary['tier'])} · 最高 {ac_summary['max_rating']}）"
+                )
+            else:
+                stat_lines.append(f"• AtCoder <code>{a_handle}</code> · <b>Unrated</b>（新人起步）")
+        else:
+            stat_lines.append(
+                f"• AtCoder <code>{html.escape(ac_handle)}</code> · <i>接口暂未响应</i>"
+            )
+    if not cf_handle and not ac_handle:
+        stat_lines.append("• 尚未绑定账号 · 发送 <code>/cf 你的Handle</code> 或 <code>/atcoder 你的Handle</code>")
+    acm_sections.append("\n".join(stat_lines))
+
+    # 2.2 近期赛程（精确到秒）
+    sched_acm = ["<b>近期赛程（精确到秒）</b>"]
+    if featured_contests:
+        for c in featured_contests[:2]:
+            cd_str = format_countdown_exact(c["seconds_left"])
+            st_str = c["start_dt"].strftime("%m-%d %H:%M")
+            sched_acm.append(
+                f'• <a href="{c["url"]}">{html.escape(c["short_name"])}</a>（{html.escape(c["tag"])}）\n'
+                f"  <code>{cd_str}</code> 后 · <code>{st_str}</code>"
+            )
+    else:
+        sched_acm.append("• 近期暂无已排期的公开赛")
+    acm_sections.append("\n".join(sched_acm))
+
+    # 2.3 今日阶梯题
+    prob_lines = ["<b>今日阶梯题</b>"]
+    if daily_problem:
+        prob_lines.append(
+            f'• <a href="{daily_problem["url"]}">{html.escape(daily_problem["code"])} · '
+            f'{html.escape(daily_problem["name"])}</a>（<code>{daily_problem["rating"]}</code> 分）'
+        )
+    else:
+        prob_lines.append("• <i>题库拉取暂未响应，可点击下方换题重试</i>")
+    acm_sections.append("\n".join(prob_lines))
+
+    card_acm = "<blockquote>" + "\n\n".join(acm_sections) + "</blockquote>"
+    return "\n\n".join([header_line, card_calendar, card_acm, opening_text, closing_text])
+
+
+def _get_persona_by_id(persona_id: int | None) -> dict:
+    personas = load_personas()
+    if persona_id is not None:
+        for p in personas:
+            if p.get("id") == persona_id:
+                return p
+    return pick_next_persona()
+
+
+async def build_morning_digest_payload(
+    context: ContextTypes.DEFAULT_TYPE | None,
+    is_preview: bool = False,
+    persona_id: int | None = None,
+    force_new_problem: bool = False,
+    bypass_contest_cache: bool = False,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """并发聚合日程、节假、CF/AtCoder 战绩、精确到秒赛程与每日一题，返回 (HTML, 按钮键盘)"""
+    now = datetime.now(TIMEZONE)
+    http_client = get_http_client(context)
+    cf_handle = get_cf_handle()
+    ac_handle = get_atcoder_handle()
+
+    cf_user_task = (
+        fetch_cf_user_summary(cf_handle, client=http_client, now=now)
+        if cf_handle
+        else asyncio.sleep(0, result=None)
+    )
+    ac_user_task = (
+        fetch_atcoder_user_summary(ac_handle, client=http_client)
+        if ac_handle
+        else asyncio.sleep(0, result=None)
+    )
+    cf_contests_task = fetch_cf_upcoming_contests(
+        client=http_client, user_rating=0, bypass_cache=bypass_contest_cache, now=now
+    )
+    ac_contests_task = fetch_atcoder_upcoming_contests(
+        client=http_client, bypass_cache=bypass_contest_cache, now=now
+    )
+
+    cf_summary, ac_summary, cf_contests_raw, ac_contests = await asyncio.gather(
+        cf_user_task, ac_user_task, cf_contests_task, ac_contests_task
+    )
+
+    user_cf_rating = cf_summary["rating"] if (cf_summary and cf_summary.get("ok")) else 0
+    solved_keys = cf_summary["solved_keys"] if (cf_summary and cf_summary.get("ok")) else set()
+    ac_yesterday = cf_summary["ac_yesterday"] if (cf_summary and cf_summary.get("ok")) else 0
+
+    # 用用户真实分数重算 CF 比赛推荐标签与精确到秒倒计时
+    now_fresh = datetime.now(TIMEZONE)
+    now_ts = now_fresh.timestamp()
+    cf_contests: list[dict] = []
+    for c in cf_contests_raw:
+        if c["start_ts"] <= now_ts:
+            continue
+        item = dict(c)
+        tag, is_rec = classify_cf_contest(item["name"], user_rating=user_cf_rating)
+        item["tag"] = tag
+        item["recommended"] = is_rec
+        item["seconds_left"] = max(0, int(item["start_ts"] - now_ts))
+        cf_contests.append(item)
+
+    ac_fresh: list[dict] = []
+    for c in ac_contests:
+        if c["start_ts"] <= now_ts:
+            continue
+        item = dict(c)
+        item["seconds_left"] = max(0, int(item["start_ts"] - now_ts))
+        ac_fresh.append(item)
+
+    daily_problem = await pick_daily_cf_problem(
+        solved_keys=solved_keys,
+        user_rating=user_cf_rating,
+        client=http_client,
+        force_new=force_new_problem,
+        today=now_fresh.date(),
+    )
+
+    featured = select_morning_featured_contests(cf_contests, ac_fresh)
+    persona = _get_persona_by_id(persona_id)
+    prob_rating = daily_problem["rating"] if daily_problem else 900
+    opening_text, closing_text = format_persona_morning_voice(
+        persona, ac_yesterday=ac_yesterday, prob_rating=prob_rating
+    )
+
+    card_html = build_morning_digest_card_html(
+        now=now_fresh,
+        holiday_info=get_next_holiday(now_fresh.date()),
+        upcoming_targets=get_upcoming_targets(now_fresh.date()),
+        cf_handle=cf_handle,
+        cf_summary=cf_summary,
+        ac_handle=ac_handle,
+        ac_summary=ac_summary,
+        featured_contests=featured,
+        daily_problem=daily_problem,
+        opening_text=opening_text,
+        closing_text=closing_text,
+        is_preview=is_preview,
+    )
+
+    pid = int(persona.get("id", 1))
+    pv_flag = 1 if is_preview else 0
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("刷新倒计时", callback_data=f"m:ref:{pid}:{pv_flag}"),
+                InlineKeyboardButton("换一道题", callback_data=f"m:swap:{pid}:{pv_flag}"),
+            ],
+            [
+                InlineKeyboardButton("完整赛程", callback_data="p:acm"),
+                InlineKeyboardButton("控制中心", callback_data="p:home"),
+            ],
+        ]
+    )
+    return card_html, kb
+
+
 # ==================== 鉴权校验 ====================
 async def auth_check(update: Update) -> bool:
     user = update.effective_user
@@ -1731,32 +2683,38 @@ async def auth_check(update: Update) -> bool:
 # ==================== 菜单、实时控制中心与交互辅助 ====================
 HELP_TEXT = (
     "<b>NewsFlash 指令与交互指南</b>\n\n"
-    "<blockquote>推荐直接发送 <code>/menu</code> 打开控制中心，所有查询、增删与预览均可点击按钮原地完成。</blockquote>\n\n"
-    "<b>一、 晚报与周期特刊</b>\n"
-    "• <code>/digest</code>（或 <code>/daily</code>）- 预览今日晚报\n"
+    "<blockquote>推荐直接发送 <code>/menu</code> 打开控制中心，所有查询、增删、ACM 赛程与早晚报预览均可点击按钮原地完成。</blockquote>\n\n"
+    "<b>一、 早报、晚报与周期特刊</b>\n"
+    "• <code>/morning</code> - 预览今日 06:00 早报（日程 + 节假 + ACM 竞赛台）\n"
+    "• <code>/digest</code>（或 <code>/daily</code>）- 预览今日 22:00 晚报\n"
     "• <code>/weekly</code> - 预览周度特刊（每周日晚自动推送）\n"
     "• <code>/monthly</code> - 预览月度特刊（每月末晚自动推送）\n"
     "• <code>/annual</code> - 预览年度特刊（每年 12 月 31 日晚自动推送）\n\n"
-    "<b>二、 采集与系统运维</b>\n"
+    "<b>二、 ACM 竞赛台（Codeforces + AtCoder）</b>\n"
+    "• <code>/acm</code> - 打开完整 ACM 战绩与精确到秒赛程面板\n"
+    "• <code>/cf [Handle|off]</code> - 绑定、查看或解绑 Codeforces 账号\n"
+    "• <code>/atcoder [Handle|off]</code> - 绑定、查看或解绑 AtCoder 账号\n"
+    "  <i>推荐计分赛开赛前约 30 分钟自动发送温和提醒，绝不刷屏。</i>\n\n"
+    "<b>三、 采集与系统运维</b>\n"
     "• <code>/menu</code> - 打开实时控制中心面板\n"
     "• <code>/poll</code> - 立即并发抓取全部订阅源\n"
-    "• <code>/status</code> - 查看运行状态、源健康度与下次推送倒计时\n\n"
-    "<b>三、 订阅管理（自动连续编号 1..N，永不跳号）</b>\n"
+    "• <code>/status</code> - 查看运行状态、源健康度与下次早晚报倒计时\n\n"
+    "<b>四、 订阅管理（自动连续编号 1..N，永不跳号）</b>\n"
     "• <code>/list</code> - 查看订阅列表与健康状态（主人博客置顶第 1 位）\n"
     "• <code>/add &lt;URL...&gt;</code> - 支持单条/多行批量添加（RSS/Atom、<code>rsshub://</code>、<code>bgm://groups</code>）\n"
     "• <code>/del &lt;序号/区间/名称...&gt;</code> - 支持批量移除（如 <code>/del 3 5</code>、<code>/del 10-12</code> 或 <code>/del 源名</code>）\n"
     "• <code>/export</code> - 导出标准 .opml 订阅文件\n"
     "• <b>直接发送 .opml 文件</b> - 并发探测连通性并批量导入\n\n"
-    "<b>四、 日程倒数看板</b>\n"
+    "<b>五、 日程倒数看板</b>\n"
     "• <code>/targets</code> - 查看进行中的日程倒数（过期自动清理）\n"
     "• <code>/target &lt;日期&gt; &lt;事项&gt;</code> - 新增或更新日程目标\n"
     "  <i>例：<code>/target 2026-12-20 期末考试</code></i>\n"
     "• <code>/deltarget &lt;事项或序号...&gt;</code> - 手动移除一条或多条日程\n\n"
-    "<b>五、 关键词屏蔽（规则自动连续编号 #1..#N）</b>\n"
+    "<b>六、 关键词屏蔽（规则自动连续编号 #1..#N）</b>\n"
     "• <code>/blocklist</code> - 查看当前屏蔽规则列表\n"
     "• <code>/block &lt;源序号/名称/*&gt; &lt;词...&gt;</code> - 添加屏蔽词并追溯清理历史缓存\n"
     "• <code>/unblock &lt;规则序号/区间...&gt;</code> 或 <code>/unblock &lt;源&gt; &lt;词&gt;</code> - 批量解除屏蔽\n\n"
-    "<i>全天后台静默轮询采集；每晚 22:00 准时为主人送达精编晚报。</i>"
+    "<i>每日 06:00 送达早报与 ACM 简报，全天静默采集，每晚 22:00 准时为主人送达精编晚报。</i>"
 )
 
 
@@ -1764,7 +2722,11 @@ def get_bot_commands() -> list[BotCommand]:
     """Telegram 原生左下角全功能分组指令清单（零 Emoji、一眼可扫）"""
     return [
         BotCommand("menu", "控制中心 · 一键管理全部功能"),
-        BotCommand("digest", "特刊 · 预览今日晚报"),
+        BotCommand("morning", "早报 · 预览今日 06:00 早报"),
+        BotCommand("digest", "晚报 · 预览今日 22:00 晚报"),
+        BotCommand("acm", "竞赛 · ACM 战绩与完整赛程"),
+        BotCommand("cf", "竞赛 · 绑定或查看 Codeforces"),
+        BotCommand("atcoder", "竞赛 · 绑定或查看 AtCoder"),
         BotCommand("weekly", "特刊 · 预览周度特刊"),
         BotCommand("monthly", "特刊 · 预览月度特刊"),
         BotCommand("annual", "特刊 · 预览年度特刊"),
@@ -1858,6 +2820,13 @@ def _collect_system_snapshot(context: ContextTypes.DEFAULT_TYPE | None = None) -
         started_at = context.application.bot_data.get("started_at")
     uptime_str = format_duration_cn(time.monotonic() - started_at) if started_at else "未知"
 
+    next_morning = now.replace(
+        hour=MORNING_DIGEST_HOUR, minute=MORNING_DIGEST_MINUTE, second=0, microsecond=0
+    )
+    if next_morning <= now:
+        next_morning += timedelta(days=1)
+    next_morning_delta = format_duration_cn((next_morning - now).total_seconds())
+
     next_digest = now.replace(
         hour=EVENING_DIGEST_HOUR, minute=EVENING_DIGEST_MINUTE, second=0, microsecond=0
     )
@@ -1877,8 +2846,12 @@ def _collect_system_snapshot(context: ContextTypes.DEFAULT_TYPE | None = None) -
         "holiday": holiday,
         "reader_engine": reader_engine,
         "uptime_str": uptime_str,
+        "next_morning": next_morning,
+        "next_morning_delta": next_morning_delta,
         "next_digest": next_digest,
         "next_digest_delta": next_digest_delta,
+        "cf_handle": get_cf_handle(),
+        "atcoder_handle": get_atcoder_handle(),
     }
 
 
@@ -1918,6 +2891,13 @@ def build_home_panel(
         h_txt = "就在今天" if h_days == 0 else f"{h_days} 天后"
         sched_line = f"• 近期日程：暂无（下个节假：{html.escape(h_name)} · {h_txt}）"
 
+    acm_parts: list[str] = []
+    if snap["cf_handle"]:
+        acm_parts.append(f"CF <code>{html.escape(snap['cf_handle'])}</code>")
+    if snap["atcoder_handle"]:
+        acm_parts.append(f"AtCoder <code>{html.escape(snap['atcoder_handle'])}</code>")
+    acm_line = "• ACM 竞赛台：" + (" · ".join(acm_parts) if acm_parts else "未绑定账号")
+
     engine_short = "WebApp 单页" if is_web_digest_enabled() else "Telegra.ph"
     header = "<b>NewsFlash 控制中心</b>"
     if greeting:
@@ -1929,14 +2909,20 @@ def build_home_panel(
         f"{feed_line}\n"
         f"• 待发池：过去 24h 收录 <code>{snap['art_24h']}</code> 篇 · 屏蔽 <code>{filter_cnt}</code> 条\n"
         f"{sched_line}\n"
-        f"• 下次晚报：<code>{snap['next_digest'].strftime('%H:%M')}</code>"
-        f"（距今 {snap['next_digest_delta']}）· {engine_short}</blockquote>\n\n"
-        "<i>点击下方按钮即可原地切换管理页，增删查改全流程免敲命令。</i>"
+        f"{acm_line}\n"
+        f"• 定时送达：早报 <code>{snap['next_morning'].strftime('%H:%M')}</code>"
+        f"（{snap['next_morning_delta']} 后）· 晚报 <code>{snap['next_digest'].strftime('%H:%M')}</code>"
+        f"（{snap['next_digest_delta']} 后）· {engine_short}</blockquote>\n\n"
+        "<i>点击下方按钮即可原地切换管理页，增删查改与赛程查询全流程免敲命令。</i>"
     )
     kb = InlineKeyboardMarkup(
         [
             [
+                InlineKeyboardButton("预览今日早报", callback_data="a:morning"),
                 InlineKeyboardButton("预览今日晚报", callback_data="a:dg:daily"),
+            ],
+            [
+                InlineKeyboardButton("ACM 竞赛台", callback_data="p:acm"),
                 InlineKeyboardButton("立即抓取刷新", callback_data="a:poll"),
             ],
             [
@@ -1952,6 +2938,152 @@ def build_home_panel(
                 InlineKeyboardButton("完整指令指南", callback_data="p:help"),
             ],
             [InlineKeyboardButton("刷新总览", callback_data="p:home")],
+        ]
+    )
+    return text, kb
+
+
+async def build_acm_panel(
+    context: ContextTypes.DEFAULT_TYPE | None = None,
+    bypass_cache: bool = False,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """实时 ACM 竞赛台：战绩、完整近期赛程（精确到秒）与账号一键绑定"""
+    now = datetime.now(TIMEZONE)
+    http_client = get_http_client(context)
+    cf_handle = get_cf_handle()
+    ac_handle = get_atcoder_handle()
+
+    cf_user_task = (
+        fetch_cf_user_summary(cf_handle, client=http_client, now=now)
+        if cf_handle
+        else asyncio.sleep(0, result=None)
+    )
+    ac_user_task = (
+        fetch_atcoder_user_summary(ac_handle, client=http_client)
+        if ac_handle
+        else asyncio.sleep(0, result=None)
+    )
+    cf_contests_task = fetch_cf_upcoming_contests(
+        client=http_client, user_rating=0, bypass_cache=bypass_cache, now=now
+    )
+    ac_contests_task = fetch_atcoder_upcoming_contests(
+        client=http_client, bypass_cache=bypass_cache, now=now
+    )
+    cf_summary, ac_summary, cf_contests_raw, ac_contests = await asyncio.gather(
+        cf_user_task, ac_user_task, cf_contests_task, ac_contests_task
+    )
+
+    user_cf_rating = cf_summary["rating"] if (cf_summary and cf_summary.get("ok")) else 0
+    solved_keys = cf_summary["solved_keys"] if (cf_summary and cf_summary.get("ok")) else set()
+    daily_problem = await pick_daily_cf_problem(
+        solved_keys=solved_keys,
+        user_rating=user_cf_rating,
+        client=http_client,
+        force_new=False,
+        today=now.date(),
+    )
+
+    now_fresh = datetime.now(TIMEZONE)
+    now_ts = now_fresh.timestamp()
+    all_upcoming: list[dict] = []
+    for c in cf_contests_raw:
+        if c["start_ts"] <= now_ts:
+            continue
+        item = dict(c)
+        tag, is_rec = classify_cf_contest(item["name"], user_rating=user_cf_rating)
+        item["tag"] = tag
+        item["recommended"] = is_rec
+        item["seconds_left"] = max(0, int(item["start_ts"] - now_ts))
+        all_upcoming.append(item)
+    for c in ac_contests:
+        if c["start_ts"] <= now_ts:
+            continue
+        item = dict(c)
+        item["seconds_left"] = max(0, int(item["start_ts"] - now_ts))
+        all_upcoming.append(item)
+    all_upcoming.sort(key=lambda x: x["start_ts"])
+
+    # 卡片 1：账号与战绩
+    acc_lines = ["<b>账号与战绩</b>"]
+    if cf_handle:
+        if cf_summary and cf_summary.get("ok"):
+            c_h = html.escape(cf_summary["handle"])
+            c_r = cf_summary["rating"]
+            if c_r > 0:
+                delta = cf_summary.get("last_delta")
+                d_str = f" · 上场 <code>{'+' if delta >= 0 else ''}{delta}</code>" if delta is not None else ""
+                acc_lines.append(
+                    f"• CF <code>{c_h}</code> · <b>{c_r}</b>（{html.escape(cf_summary['rank_cn'])} · 最高 {cf_summary['max_rating']}{d_str}）"
+                )
+            else:
+                acc_lines.append(f"• CF <code>{c_h}</code> · <b>Unrated</b>（新人起步）")
+            acc_lines.append(
+                f"  昨日 AC <code>{cf_summary['ac_yesterday']}</code> 题 · 今日 <code>{cf_summary['ac_today']}</code> 题 · 连刷 <code>{cf_summary['streak_days']}</code> 天 · 近期累计 <code>{cf_summary['total_ac']}</code> 题"
+            )
+        else:
+            acc_lines.append(f"• CF <code>{html.escape(cf_handle)}</code> · <i>暂无法拉取资料</i>")
+    else:
+        acc_lines.append("• Codeforces：尚未绑定（点击下方按钮或发送 <code>/cf Handle</code>）")
+
+    if ac_handle:
+        if ac_summary and ac_summary.get("ok"):
+            a_h = html.escape(ac_summary["handle"])
+            a_r = ac_summary["rating"]
+            if a_r > 0:
+                acc_lines.append(
+                    f"• AtCoder <code>{a_h}</code> · <b>{a_r}</b>（{html.escape(ac_summary['tier'])} · 最高 {ac_summary['max_rating']} · 计分 {ac_summary['contest_count']} 场）"
+                )
+            else:
+                acc_lines.append(f"• AtCoder <code>{a_h}</code> · <b>Unrated</b>（新人起步）")
+        else:
+            acc_lines.append(f"• AtCoder <code>{html.escape(ac_handle)}</code> · <i>暂无法拉取资料</i>")
+    else:
+        acc_lines.append("• AtCoder：尚未绑定（点击下方按钮或发送 <code>/atcoder Handle</code>）")
+
+    if daily_problem:
+        acc_lines.append("")
+        acc_lines.append("<b>今日阶梯题</b>")
+        acc_lines.append(
+            f'• <a href="{daily_problem["url"]}">{html.escape(daily_problem["code"])} · '
+            f'{html.escape(daily_problem["name"])}</a>（<code>{daily_problem["rating"]}</code> 分）'
+        )
+
+    card_acc = "<blockquote>" + "\n".join(acc_lines) + "</blockquote>"
+
+    # 卡片 2：完整近期赛程（精确到秒）
+    sched_lines = ["<b>近期赛程（精确到秒 · 前 6 场）</b>"]
+    if all_upcoming:
+        for c in all_upcoming[:6]:
+            cd_str = format_countdown_exact(c["seconds_left"])
+            st_str = c["start_dt"].strftime("%m-%d %H:%M")
+            sched_lines.append(
+                f'• <a href="{c["url"]}">{html.escape(c["short_name"])}</a>（{html.escape(c["tag"])}）\n'
+                f"  <code>{cd_str}</code> 后 · <code>{st_str}</code>"
+            )
+    else:
+        sched_lines.append("• 暂未获取到未来公开赛，稍后可点击刷新。")
+    card_sched = "<blockquote>" + "\n".join(sched_lines) + "</blockquote>"
+
+    text = (
+        f"<b>ACM 竞赛台</b>  <i>({now_fresh.strftime('%H:%M:%S')} 实时刷新)</i>\n\n"
+        f"{card_acc}\n\n"
+        f"{card_sched}\n\n"
+        f"<i>每日 {MORNING_DIGEST_HOUR:02d}:{MORNING_DIGEST_MINUTE:02d} 早报自动汇总；推荐计分赛开赛前约 {CONTEST_REMINDER_MINUTES} 分钟温和提醒。</i>"
+    )
+
+    cf_btn_lbl = "换绑 CF 账号" if cf_handle else "绑定 CF 账号"
+    ac_btn_lbl = "换绑 AtCoder" if ac_handle else "绑定 AtCoder"
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(cf_btn_lbl, callback_data="i:bind_cf"),
+                InlineKeyboardButton(ac_btn_lbl, callback_data="i:bind_ac"),
+            ],
+            [
+                InlineKeyboardButton("预览今日早报", callback_data="a:morning"),
+                InlineKeyboardButton("刷新倒计时", callback_data="p:acm"),
+            ],
+            [InlineKeyboardButton("返回控制中心", callback_data="p:home")],
         ]
     )
     return text, kb
@@ -2312,6 +3444,13 @@ def build_status_text(context: ContextTypes.DEFAULT_TYPE | None = None) -> str:
     snap = _collect_system_snapshot(context)
     feed_count = snap["feed_count"]
     unhealthy = snap["unhealthy"]
+    acm_parts: list[str] = []
+    if snap["cf_handle"]:
+        acm_parts.append(f"CF <code>{html.escape(snap['cf_handle'])}</code>")
+    if snap["atcoder_handle"]:
+        acm_parts.append(f"AtCoder <code>{html.escape(snap['atcoder_handle'])}</code>")
+    acm_status = " · ".join(acm_parts) if acm_parts else "尚未绑定"
+
     lines = [
         "<b>NewsFlash 系统运转简报</b>",
         "",
@@ -2322,7 +3461,9 @@ def build_status_text(context: ContextTypes.DEFAULT_TYPE | None = None) -> str:
         f"• 过去 24h 待发池：<b>{snap['art_24h']}</b> 篇（库内累计 {snap['art_total']} 篇）\n"
         f"• 进行中日程：{len(snap['upcoming'])} 项\n"
         f"• 关键词屏蔽规则：{snap['filter_count']} 条\n"
+        f"• ACM 竞赛账号：{acm_status}\n"
         f"• 最近轮询：{html.escape(snap['last_poll_at'])}\n"
+        f"• 下次早报：{snap['next_morning'].strftime('%m-%d %H:%M')}（距今 {snap['next_morning_delta']}）\n"
         f"• 下次晚报：{snap['next_digest'].strftime('%m-%d %H:%M')}（距今 {snap['next_digest_delta']}）"
         "</blockquote>",
     ]
@@ -3312,6 +4453,45 @@ async def handle_pending_text_input(update: Update, context: ContextTypes.DEFAUL
             ]
         )
         await _execute_add_block(update.effective_message, feed_id, keywords, post_kb=post_kb)
+        return
+
+    if action_type == "bind_cf":
+        handle_in = raw_text.split()[0].strip()
+        if handle_in.lower() in ("off", "unbind", "解绑", "none"):
+            _clear_pending(context)
+            set_cf_handle("")
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("返回 ACM 竞赛台", callback_data="p:acm")]])
+            await update.effective_message.reply_text("已解绑 Codeforces 账号。", reply_markup=kb)
+            return
+        if not is_valid_oj_handle(handle_in):
+            cancel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("取消并返回", callback_data="i:cancel:acm")]])
+            await update.effective_message.reply_text(
+                "Handle 格式有误（仅支持英文、数字、下划线、点或短横线），请重新发送：",
+                reply_markup=cancel_kb,
+            )
+            return
+        _clear_pending(context)
+        await _execute_bind_cf(update.effective_message, context, handle_in)
+        return
+
+    if action_type == "bind_ac":
+        handle_in = raw_text.split()[0].strip()
+        if handle_in.lower() in ("off", "unbind", "解绑", "none"):
+            _clear_pending(context)
+            set_atcoder_handle("")
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("返回 ACM 竞赛台", callback_data="p:acm")]])
+            await update.effective_message.reply_text("已解绑 AtCoder 账号。", reply_markup=kb)
+            return
+        if not is_valid_oj_handle(handle_in):
+            cancel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("取消并返回", callback_data="i:cancel:acm")]])
+            await update.effective_message.reply_text(
+                "AtCoder 用户名格式有误（仅支持英文、数字、下划线或短横线），请重新发送：",
+                reply_markup=cancel_kb,
+            )
+            return
+        _clear_pending(context)
+        await _execute_bind_atcoder(update.effective_message, context, handle_in)
+        return
 
 
 LEGACY_CALLBACK_MAP = {
@@ -3363,6 +4543,22 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         _clear_pending(context)
         text, kb = build_digests_panel()
         await _edit_panel(query, text, kb)
+        return
+
+    if data == "p:acm":
+        _clear_pending(context)
+        await query.answer("正在刷新 ACM 战绩与实时赛程...")
+        text, kb = await build_acm_panel(context, bypass_cache=False)
+        try:
+            await query.edit_message_text(
+                text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+        except BadRequest as exc:
+            if "message is not modified" not in str(exc).lower():
+                raise
         return
 
     if data == "p:status":
@@ -3559,6 +4755,42 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         await _edit_panel(query, text, kb)
         return
 
+    if data == "i:bind_cf":
+        _set_pending(context, "bind_cf")
+        cur_cf = get_cf_handle()
+        cur_hint = f"当前已绑定：<code>{html.escape(cur_cf)}</code>\n\n" if cur_cf else ""
+        text = (
+            "<b>绑定 Codeforces 账号</b>\n\n"
+            f"{cur_hint}"
+            "请直接发送你的 Codeforces <b>Handle</b>（即个人主页 <code>codeforces.com/profile/后面的名字</code>）：\n"
+            "• 绑定或换绑：直接发送用户名\n"
+            "• 解除绑定：发送 <code>off</code>\n\n"
+            "<i>5 分钟内有效。</i>"
+        )
+        kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("取消并返回 ACM 竞赛台", callback_data="i:cancel:acm")]]
+        )
+        await _edit_panel(query, text, kb)
+        return
+
+    if data == "i:bind_ac":
+        _set_pending(context, "bind_ac")
+        cur_ac = get_atcoder_handle()
+        cur_hint = f"当前已绑定：<code>{html.escape(cur_ac)}</code>\n\n" if cur_ac else ""
+        text = (
+            "<b>绑定 AtCoder 账号</b>\n\n"
+            f"{cur_hint}"
+            "请直接发送你的 AtCoder <b>用户名</b>（即个人主页 <code>atcoder.jp/users/后面的名字</code>）：\n"
+            "• 绑定或换绑：直接发送用户名\n"
+            "• 解除绑定：发送 <code>off</code>\n\n"
+            "<i>5 分钟内有效。</i>"
+        )
+        kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("取消并返回 ACM 竞赛台", callback_data="i:cancel:acm")]]
+        )
+        await _edit_panel(query, text, kb)
+        return
+
     if len(parts) == 3 and parts[0] == "i" and parts[1] == "cancel":
         _clear_pending(context)
         target = parts[2]
@@ -3568,9 +4800,60 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             text, kb = build_targets_panel()
         elif target == "filters":
             text, kb = build_filters_panel(0)
+        elif target == "acm":
+            await query.answer("已取消输入")
+            text, kb = await build_acm_panel(context, bypass_cache=False)
+            try:
+                await query.edit_message_text(
+                    text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb,
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
+            except BadRequest:
+                pass
+            return
         else:
             text, kb = build_home_panel(context)
         await _edit_panel(query, text, kb, toast="已取消输入")
+        return
+
+    # ---- 早报原地交互（刷新精确到秒倒计时 / 换一道今日阶梯题） ----
+    if (
+        len(parts) == 4
+        and parts[0] == "m"
+        and parts[1] in ("ref", "swap")
+        and parts[2].isdigit()
+        and parts[3] in ("0", "1")
+    ):
+        _clear_pending(context)
+        action_m = parts[1]
+        pid = int(parts[2])
+        is_pv = parts[3] == "1"
+        await query.answer("正在为主人换一道新题..." if action_m == "swap" else "正在刷新精确到秒倒计时...")
+        text, kb = await build_morning_digest_payload(
+            context,
+            is_preview=is_pv,
+            persona_id=pid,
+            force_new_problem=(action_m == "swap"),
+            bypass_contest_cache=False,
+        )
+        try:
+            await query.edit_message_text(
+                text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+        except BadRequest as exc:
+            if "message is not modified" not in str(exc).lower():
+                raise
+        return
+
+    if data == "a:morning":
+        _clear_pending(context)
+        await query.answer("正在为主人整理今日早报...")
+        await _run_morning_preview(update, context)
         return
 
     # ---- 即时执行类动作 ----
@@ -5690,6 +6973,295 @@ async def job_evening_digest(context: ContextTypes.DEFAULT_TYPE) -> None:
     prune_old_web_digests(ARTICLE_RETENTION_DAYS)
 
 
+async def send_morning_digest(
+    context: ContextTypes.DEFAULT_TYPE,
+    is_preview: bool = False,
+) -> None:
+    card_html, kb = await build_morning_digest_payload(
+        context,
+        is_preview=is_preview,
+        persona_id=None,
+        force_new_problem=False,
+        bypass_contest_cache=not is_preview,
+    )
+    await context.bot.send_message(
+        chat_id=ADMIN_USER_ID,
+        text=card_html,
+        parse_mode=ParseMode.HTML,
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+        reply_markup=kb,
+    )
+
+
+async def job_morning_digest(context: ContextTypes.DEFAULT_TYPE) -> None:
+    await send_morning_digest(context, is_preview=False)
+
+
+async def job_contest_reminders(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """每 10 分钟静默巡检：仅对推荐计分赛在开赛前约 30 分钟发送 1 次温和提醒，绝不刷屏"""
+    now = datetime.now(TIMEZONE)
+    http_client = get_http_client(context)
+
+    cf_handle = get_cf_handle()
+    user_cf_rating = 0
+    if cf_handle:
+        try:
+            cf_sum = await fetch_cf_user_summary(cf_handle, client=http_client, now=now)
+            if cf_sum.get("ok"):
+                user_cf_rating = cf_sum["rating"]
+        except Exception:
+            pass
+
+    cf_contests, ac_contests = await asyncio.gather(
+        fetch_cf_upcoming_contests(client=http_client, user_rating=user_cf_rating, now=now),
+        fetch_atcoder_upcoming_contests(client=http_client, now=now),
+    )
+
+    min_sec = max(600, (CONTEST_REMINDER_MINUTES - 15) * 60)
+    max_sec = (CONTEST_REMINDER_MINUTES + 10) * 60
+
+    candidates = [
+        c
+        for c in (cf_contests + ac_contests)
+        if c.get("recommended") and min_sec <= c["seconds_left"] <= max_sec
+    ]
+    if not candidates:
+        return
+
+    try:
+        reminded: list[str] = json.loads(get_setting("reminded_contests", "[]") or "[]")
+        if not isinstance(reminded, list):
+            reminded = []
+    except Exception:
+        reminded = []
+    reminded_set = set(reminded)
+
+    sent_any = False
+    for c in candidates:
+        if c["key"] in reminded_set:
+            continue
+        cd_str = format_countdown_exact(c["seconds_left"])
+        st_str = c["start_dt"].strftime("%H:%M")
+        msg_html = (
+            "<b>赛前提醒 · 即将开赛</b>\n\n"
+            "<blockquote>"
+            f'• <a href="{c["url"]}">{html.escape(c["name"])}</a>（{html.escape(c["tag"])}）\n'
+            f"• 距开赛：<code>{cd_str}</code>（<code>{st_str}</code> 开始）"
+            "</blockquote>\n\n"
+            "主人，距离这场比赛开赛只剩约半小时了。现在正好确认一下报名状态、打开模板热热手，祝主人待会发挥顺利。"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("前往赛场 / 报名", url=c["url"]),
+                    InlineKeyboardButton("ACM 竞赛台", callback_data="p:acm"),
+                ]
+            ]
+        )
+        try:
+            await context.bot.send_message(
+                chat_id=ADMIN_USER_ID,
+                text=msg_html,
+                parse_mode=ParseMode.HTML,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+                reply_markup=kb,
+            )
+            reminded.append(c["key"])
+            reminded_set.add(c["key"])
+            sent_any = True
+            logger.info("已发送赛前 30 分钟提醒: %s (%s)", c["key"], c["name"])
+        except Exception as exc:
+            logger.warning("发送赛前提醒失败 (%s): %s", c["key"], exc)
+
+    if sent_any:
+        set_setting("reminded_contests", json.dumps(reminded[-60:], ensure_ascii=False))
+
+
+async def _run_morning_preview(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
+    status_msg = await update.effective_message.reply_text("正在为主人汇总今日早报与实时赛程...")
+    try:
+        await send_morning_digest(context, is_preview=True)
+    finally:
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+
+
+async def cmd_morning(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    _clear_pending(context)
+    await _run_morning_preview(update, context)
+
+
+async def cmd_acm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
+    _clear_pending(context)
+    status_msg = await update.effective_message.reply_text("正在拉取 Codeforces 与 AtCoder 实时战绩与赛程...")
+    text, kb = await build_acm_panel(context, bypass_cache=True)
+    await status_msg.edit_text(
+        text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
+
+
+async def _execute_bind_cf(
+    message,
+    context: ContextTypes.DEFAULT_TYPE,
+    handle: str,
+) -> None:
+    msg = await message.reply_text(
+        f"正在校验 Codeforces 账号 <code>{html.escape(handle)}</code>...",
+        parse_mode=ParseMode.HTML,
+    )
+    summary = await fetch_cf_user_summary(handle, client=get_http_client(context))
+    if not summary.get("ok"):
+        await msg.edit_text(
+            f"绑定 Codeforces 失败。\n\n原因：<code>{html.escape(summary.get('error') or '未知错误')}</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    canon = summary["handle"]
+    set_cf_handle(canon)
+    # 换绑账号后清掉当日阶梯题缓存，以便按新账号分数段重新选题
+    set_setting("daily_cf_problem_date", "")
+
+    rat_str = (
+        f"<b>{summary['rating']}</b>（{html.escape(summary['rank_cn'])} · 最高 {summary['max_rating']}）"
+        if summary["rating"] > 0
+        else "<b>Unrated</b>（新人起步）"
+    )
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("立即预览早报", callback_data="a:morning"),
+                InlineKeyboardButton("ACM 竞赛台", callback_data="p:acm"),
+            ]
+        ]
+    )
+    await msg.edit_text(
+        "<b>Codeforces 账号已绑定</b>\n\n"
+        f"<blockquote>• Handle：<code>{html.escape(canon)}</code>\n"
+        f"• 当前分数：{rat_str}\n"
+        f"• 昨日 AC：<code>{summary['ac_yesterday']}</code> 题 · 连续刷题：<code>{summary['streak_days']}</code> 天\n"
+        f"• 近期累计 AC：<code>{summary['total_ac']}</code> 题</blockquote>\n\n"
+        f"<i>每日 {MORNING_DIGEST_HOUR:02d}:{MORNING_DIGEST_MINUTE:02d} 早报将自动播报分数、比赛倒计时并为你挑选专属阶梯题。</i>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
+
+
+async def _execute_bind_atcoder(
+    message,
+    context: ContextTypes.DEFAULT_TYPE,
+    handle: str,
+) -> None:
+    msg = await message.reply_text(
+        f"正在校验 AtCoder 账号 <code>{html.escape(handle)}</code>...",
+        parse_mode=ParseMode.HTML,
+    )
+    summary = await fetch_atcoder_user_summary(
+        handle, client=get_http_client(context), verify_profile=True
+    )
+    if not summary.get("ok"):
+        await msg.edit_text(
+            f"绑定 AtCoder 失败。\n\n原因：<code>{html.escape(summary.get('error') or '未知错误')}</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    canon = summary["handle"]
+    set_atcoder_handle(canon)
+    rat_str = (
+        f"<b>{summary['rating']}</b>（{html.escape(summary['tier'])} · 最高 {summary['max_rating']} · 计分 {summary['contest_count']} 场）"
+        if summary["rating"] > 0
+        else "<b>Unrated</b>（新人起步）"
+    )
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("立即预览早报", callback_data="a:morning"),
+                InlineKeyboardButton("ACM 竞赛台", callback_data="p:acm"),
+            ]
+        ]
+    )
+    await msg.edit_text(
+        "<b>AtCoder 账号已绑定</b>\n\n"
+        f"<blockquote>• 用户名：<code>{html.escape(canon)}</code>\n"
+        f"• 当前分数：{rat_str}</blockquote>\n\n"
+        f"<i>每日 {MORNING_DIGEST_HOUR:02d}:{MORNING_DIGEST_MINUTE:02d} 早报与赛前提醒将同步追踪你的 AtCoder 战绩与 ABC 赛程。</i>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
+
+
+async def cmd_cf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
+    _clear_pending(context)
+    if not context.args:
+        cur = get_cf_handle()
+        if not cur:
+            await update.effective_message.reply_text(
+                "尚未绑定 Codeforces 账号。\n\n"
+                "请发送：<code>/cf 你的Handle</code>\n"
+                "<i>Handle 就是你个人主页 codeforces.com/profile/ 后面的英文用户名。</i>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        await _execute_bind_cf(update.effective_message, context, cur)
+        return
+
+    arg = context.args[0].strip()
+    if arg.lower() in ("off", "unbind", "解绑", "none"):
+        set_cf_handle("")
+        await update.effective_message.reply_text("已解绑 Codeforces 账号。")
+        return
+    if not is_valid_oj_handle(arg):
+        await update.effective_message.reply_text(
+            "Handle 格式有误（仅支持英文、数字、下划线、点或短横线），请核对后重试。"
+        )
+        return
+    await _execute_bind_cf(update.effective_message, context, arg)
+
+
+async def cmd_atcoder(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
+    _clear_pending(context)
+    if not context.args:
+        cur = get_atcoder_handle()
+        if not cur:
+            await update.effective_message.reply_text(
+                "尚未绑定 AtCoder 账号。\n\n"
+                "请发送：<code>/atcoder 你的用户名</code>\n"
+                "<i>即你个人主页 atcoder.jp/users/ 后面的用户名。</i>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        await _execute_bind_atcoder(update.effective_message, context, cur)
+        return
+
+    arg = context.args[0].strip()
+    if arg.lower() in ("off", "unbind", "解绑", "none"):
+        set_atcoder_handle("")
+        await update.effective_message.reply_text("已解绑 AtCoder 账号。")
+        return
+    if not is_valid_oj_handle(arg):
+        await update.effective_message.reply_text(
+            "AtCoder 用户名格式有误（仅支持英文、数字、下划线或短横线），请核对后重试。"
+        )
+        return
+    await _execute_bind_atcoder(update.effective_message, context, arg)
+
+
 async def _run_digest_preview(
     update: Update, context: ContextTypes.DEFAULT_TYPE, report_type: str, label: str
 ) -> None:
@@ -5814,6 +7386,12 @@ def main() -> None:
     app.add_handler(CommandHandler("del", cmd_del))
     app.add_handler(CommandHandler("export", cmd_export))
 
+    app.add_handler(CommandHandler("morning", cmd_morning))
+    app.add_handler(CommandHandler("acm", cmd_acm))
+    app.add_handler(CommandHandler("cf", cmd_cf))
+    app.add_handler(CommandHandler("atcoder", cmd_atcoder))
+    app.add_handler(CommandHandler("ac", cmd_atcoder))
+
     app.add_handler(CommandHandler("digest", cmd_digest))
     app.add_handler(CommandHandler("daily", cmd_digest))
     app.add_handler(CommandHandler("weekly", cmd_weekly))
@@ -5843,6 +7421,14 @@ def main() -> None:
         first=15,
         job_kwargs={"misfire_grace_time": 120, "coalesce": True, "max_instances": 1},
     )
+    morning_time = dt_module.time(
+        hour=MORNING_DIGEST_HOUR, minute=MORNING_DIGEST_MINUTE, tzinfo=TIMEZONE
+    )
+    job_queue.run_daily(
+        job_morning_digest,
+        time=morning_time,
+        job_kwargs={"misfire_grace_time": 300, "coalesce": True, "max_instances": 1},
+    )
     digest_time = dt_module.time(
         hour=EVENING_DIGEST_HOUR, minute=EVENING_DIGEST_MINUTE, tzinfo=TIMEZONE
     )
@@ -5850,6 +7436,12 @@ def main() -> None:
         job_evening_digest,
         time=digest_time,
         job_kwargs={"misfire_grace_time": 300, "coalesce": True, "max_instances": 1},
+    )
+    job_queue.run_repeating(
+        job_contest_reminders,
+        interval=timedelta(minutes=10),
+        first=120,
+        job_kwargs={"misfire_grace_time": 120, "coalesce": True, "max_instances": 1},
     )
 
     logger.info("NewsFlash Telegram Bot 已启动，正在长轮询中...")
