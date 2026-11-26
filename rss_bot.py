@@ -1735,7 +1735,14 @@ def parse_target_date(date_str: str, today: date | None = None) -> tuple[str | N
 
 
 # ==================== ACM 竞赛引擎（Codeforces + AtCoder）与 06:00 早报排版 ====================
-WEEKDAY_CN = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
+WEEKDAY_CN = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
+
+def _format_short_date(target_date: str, days: int) -> str:
+    """一年内省略冗余年份（MM-DD），保证手机端单行不折行；跨年以上保留完整 YYYY-MM-DD"""
+    if days < 365 and len(target_date) == 10 and target_date[4] == "-":
+        return target_date[5:]
+    return target_date
 
 
 def is_valid_oj_handle(handle: str) -> bool:
@@ -1765,23 +1772,56 @@ def set_atcoder_handle(handle: str) -> None:
 
 
 def format_countdown_exact(seconds: float) -> str:
-    """精确到秒的比赛倒计时格式"""
+    """紧凑精确到秒倒计时（手机端严格单行不折行）"""
     total = max(0, int(seconds))
     days, rem = divmod(total, 86400)
     hours, rem = divmod(rem, 3600)
     minutes, secs = divmod(rem, 60)
     if days > 0:
-        return f"{days} 天 {hours:02d} 时 {minutes:02d} 分 {secs:02d} 秒"
+        return f"{days}天 {hours:02d}:{minutes:02d}:{secs:02d}"
     if hours > 0:
-        return f"{hours} 时 {minutes:02d} 分 {secs:02d} 秒"
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
     if minutes > 0:
-        return f"{minutes} 分 {secs:02d} 秒"
-    return f"{secs} 秒"
+        return f"{minutes}分{secs:02d}秒"
+    return f"{secs}秒"
+
+
+def cf_tier_short(rank: str, rating: int = 0) -> str:
+    if rating <= 0:
+        return "Unrated"
+    r_low = (rank or "").strip().lower()
+    mapping = {
+        "newbie": "灰名",
+        "pupil": "绿名",
+        "specialist": "青名",
+        "expert": "蓝名",
+        "candidate master": "紫名",
+        "master": "橙名",
+        "international master": "橙名",
+        "grandmaster": "红名",
+        "international grandmaster": "红名",
+        "legendary grandmaster": "黑红名",
+    }
+    if r_low in mapping:
+        return mapping[r_low]
+    if rating < 1200:
+        return "灰名"
+    if rating < 1400:
+        return "绿名"
+    if rating < 1600:
+        return "青名"
+    if rating < 1900:
+        return "蓝名"
+    if rating < 2100:
+        return "紫名"
+    if rating < 2400:
+        return "橙名"
+    return "红名"
 
 
 def cf_rank_label_cn(rank: str, rating: int = 0) -> str:
     if rating <= 0:
-        return "Unrated · 新人起步"
+        return "Unrated"
     r_low = (rank or "").strip().lower()
     mapping = {
         "newbie": "Newbie · 灰名",
@@ -1797,24 +1837,12 @@ def cf_rank_label_cn(rank: str, rating: int = 0) -> str:
     }
     if r_low in mapping:
         return mapping[r_low]
-    if rating < 1200:
-        return "Newbie · 灰名"
-    if rating < 1400:
-        return "Pupil · 绿名"
-    if rating < 1600:
-        return "Specialist · 青名"
-    if rating < 1900:
-        return "Expert · 蓝名"
-    if rating < 2100:
-        return "Candidate Master · 紫名"
-    if rating < 2400:
-        return "Master · 橙名"
-    return "Grandmaster · 红名"
+    return cf_tier_short(rank, rating)
 
 
 def atcoder_rating_tier(rating: int) -> str:
     if rating <= 0:
-        return "Unrated · 新人起步"
+        return "Unrated"
     if rating < 400:
         return "灰名"
     if rating < 800:
@@ -1833,41 +1861,45 @@ def atcoder_rating_tier(rating: int) -> str:
 
 
 def classify_cf_contest(name: str, user_rating: int = 0) -> tuple[str, bool]:
-    """根据赛制与用户当前分数，返回 (中文标签, 是否推荐计分参赛)"""
+    """根据赛制与用户当前分数，返回 (极简标签, 是否推荐计分参赛)"""
     low = (name or "").lower()
     if "div. 4" in low or "div.4" in low:
         if user_rating <= 0 or user_rating < 1400:
-            return "计分 · 新人友好", True
-        return "Div.4 · 非计分", False
+            return "推荐", True
+        return "非计分", False
     if "div. 3" in low or "div.3" in low:
         if user_rating <= 0 or user_rating < 1600:
-            return "计分 · 新人推荐", True
-        return "Div.3 · 非计分", False
+            return "推荐", True
+        return "非计分", False
     if "div. 1 + div. 2" in low or "div.1 + div.2" in low or "global round" in low:
-        return "全员计分", True
+        return "全员", True
     if "educational" in low:
         if user_rating <= 0 or user_rating < 2100:
-            return "Edu · 计分推荐", True
-        return "Edu · 练习场", False
+            return "推荐", True
+        return "练习", False
     if "div. 2" in low or "div.2" in low:
         if user_rating <= 0 or user_rating < 1900:
-            return "计分推荐", True
-        return "Div.2 · 非计分", False
+            return "推荐", True
+        return "非计分", False
     if "div. 1" in low or "div.1" in low:
         if user_rating >= 1900:
-            return "Div.1 · 计分", True
-        return "高段专场", False
+            return "计分", True
+        return "高段", False
     if "kotlin" in low or "april" in low:
-        return "趣味专场", False
-    return "公开赛", True
+        return "趣味", False
+    return "公开", True
 
 
 def _shorten_cf_contest_name(name: str) -> str:
     s = " ".join((name or "").split())
-    s = re.sub(r"^Educational Codeforces Round\b", "Edu CF Round", s)
+    s = re.sub(r"^Educational Codeforces Round\b", "Edu CF", s)
     s = re.sub(r"^Codeforces Round\b", "CF Round", s)
     s = re.sub(r"^Codeforces Global Round\b", "CF Global", s)
-    s = s.replace("(Rated for Div. 2)", "(Div. 2)")
+    s = s.replace("(Rated for Div. 2)", "(Div.2)")
+    s = s.replace("Div. 1 + Div. 2", "Div.1+2")
+    s = re.sub(r"Div\.\s+(\d)", r"Div.\1", s)
+    if len(s) > 26:
+        s = s[:25].rstrip() + "…"
     return s
 
 
@@ -2131,20 +2163,20 @@ def parse_atcoder_upcoming_html(html_text: str, now: datetime | None = None) -> 
         slug_low = slug.lower()
         name_low = raw_name.lower()
         if slug_low.startswith("abc") or "beginner contest" in name_low:
-            kind, tag, is_rec = "abc", "ABC · 新人必打", True
+            kind, tag, is_rec = "abc", "推荐", True
             short_name = f"AtCoder {slug.upper()}" if slug_low.startswith("abc") else raw_name
         elif slug_low.startswith("arc") or "regular contest" in name_low:
-            kind, tag, is_rec = "arc", "ARC · 思维进阶", True
+            kind, tag, is_rec = "arc", "进阶", True
             short_name = f"AtCoder {slug.upper()}" if slug_low.startswith("arc") else raw_name
         elif slug_low.startswith("agc") or "grand contest" in name_low:
-            kind, tag, is_rec = "agc", "AGC · 高段专场", False
+            kind, tag, is_rec = "agc", "高段", False
             short_name = f"AtCoder {slug.upper()}" if slug_low.startswith("agc") else raw_name
         elif slug_low.startswith("ahc") or "heuristic" in name_low:
-            kind, tag, is_rec = "ahc", "AHC · 启发式", False
+            kind, tag, is_rec = "ahc", "启发式", False
             short_name = f"AtCoder {slug.upper()}" if slug_low.startswith("ahc") else raw_name
         else:
-            kind, tag, is_rec = "other", "AtCoder 公开赛", False
-            short_name = raw_name
+            kind, tag, is_rec = "other", "公开", False
+            short_name = raw_name[:25].rstrip() + "…" if len(raw_name) > 26 else raw_name
 
         dur_sec = 6000
         dur_m = re.search(r"<td[^>]*>\s*(\d{1,3}):(\d{2})\s*</td>", row)
@@ -2448,106 +2480,95 @@ def build_morning_digest_card_html(
     is_preview: bool = False,
 ) -> str:
     """
-    06:00 早报双卡片排版：
-    - 卡片 1：日程倒数 + 下个节假（留白清爽，与晚报同构）
-    - 卡片 2：ACM 竞赛台（竞赛战绩 / 近期赛程精确到秒 / 今日阶梯题）
+    06:00 极简清爽双卡片早报（手机端严格单行对齐，零多余废话）：
+    - 卡片 1：日程 + 节假
+    - 卡片 2：战绩 + 赛程（精确到秒）+ 今日一题
     - 底部：伴侣早安私语（2 段）
     """
     weekday_cn = WEEKDAY_CN[now.weekday()]
-    preview_badge = "  <i>[预览]</i>" if is_preview else ""
-    header_line = (
-        f"<b>NewsFlash · {now.strftime('%Y-%m-%d')} 早报</b>  "
-        f"<i>({weekday_cn})</i>{preview_badge}"
-    )
+    preview_badge = " <i>[预览]</i>" if is_preview else ""
+    header_line = f"<b>NewsFlash · {now.strftime('%m-%d')} 早报</b> · {weekday_cn}{preview_badge}"
 
-    # 卡片 1：日程与节假
+    # 卡片 1：日程与节假（无圆点、紧凑天数+短日期，手机端绝不折行）
     cal_sections: list[str] = []
     if upcoming_targets:
-        sched_lines = ["<b>日程倒数</b>"]
+        sched_lines = ["<b>日程</b>"]
         for t in upcoming_targets:
-            day_tag = "<b>就在今天</b>" if t["days"] == 0 else f"<code>{t['days']}</code> 天后"
-            sched_lines.append(
-                f"• {day_tag} · {html.escape(t['title'])}（<code>{t['target_date']}</code>）"
-            )
+            day_tag = "<code>今天</code>" if t["days"] == 0 else f"<code>{t['days']}天</code>"
+            short_d = _format_short_date(t["target_date"], t["days"])
+            sched_lines.append(f"{day_tag}  {html.escape(t['title'])} · {short_d}")
         cal_sections.append("\n".join(sched_lines))
 
     h_name, h_days, h_date = holiday_info
-    h_tag = "<b>就在今天</b>" if h_days == 0 else f"<code>{h_days}</code> 天后"
-    cal_sections.append(f"<b>下个节假</b>\n{html.escape(h_name)} · {h_tag}（<code>{h_date}</code>）")
+    h_tag = "<code>今天</code>" if h_days == 0 else f"<code>{h_days}天</code>"
+    h_short = _format_short_date(h_date, h_days)
+    cal_sections.append(f"<b>节假</b>\n{h_tag}  {html.escape(h_name)} · {h_short}")
     card_calendar = "<blockquote>" + "\n\n".join(cal_sections) + "</blockquote>"
 
-    # 卡片 2：ACM 竞赛台
-    acm_sections: list[str] = ["<b>ACM 竞赛台</b>"]
+    # 卡片 2：战绩 / 赛程 / 今日一题（去大标题、去冗余后缀，单行清晰）
+    acm_sections: list[str] = []
 
-    # 2.1 竞赛战绩
-    stat_lines = ["<b>竞赛战绩</b>"]
+    stat_lines = ["<b>战绩</b>"]
     if cf_handle:
         if cf_summary and cf_summary.get("ok"):
-            c_handle = html.escape(cf_summary["handle"])
             c_rat = cf_summary["rating"]
-            if c_rat > 0:
-                delta = cf_summary.get("last_delta")
-                delta_str = ""
-                if delta is not None:
-                    sign = "+" if delta >= 0 else ""
-                    delta_str = f" · 上场 <code>{sign}{delta}</code>"
-                stat_lines.append(
-                    f"• CF <code>{c_handle}</code> · <b>{c_rat}</b>（{html.escape(cf_summary['rank_cn'])}{delta_str}）"
-                )
-            else:
-                stat_lines.append(f"• CF <code>{c_handle}</code> · <b>Unrated</b>（新人起步）")
             ac_y = cf_summary.get("ac_yesterday", 0)
-            ac_t = cf_summary.get("ac_today", 0)
             streak = cf_summary.get("streak_days", 0)
-            today_part = f" · 今日 <code>{ac_t}</code> 题" if ac_t > 0 else ""
-            stat_lines.append(
-                f"  昨日 AC <code>{ac_y}</code> 题{today_part} · 连刷 <code>{streak}</code> 天"
-            )
+            if c_rat > 0:
+                tier = html.escape(cf_tier_short(cf_summary.get("rank", ""), c_rat))
+                delta = cf_summary.get("last_delta")
+                d_str = f" {'+' if delta >= 0 else ''}{delta}" if delta is not None else ""
+                if streak > 0:
+                    stat_lines.append(f"CF  <b>{c_rat}</b> {tier}{d_str}")
+                    stat_lines.append(f"昨 <code>{ac_y}</code> 题 · 连刷 <code>{streak}</code> 天")
+                else:
+                    stat_lines.append(f"CF  <b>{c_rat}</b> {tier}{d_str} · 昨 {ac_y} 题")
+            else:
+                if streak > 0:
+                    stat_lines.append(f"CF  <b>Unrated</b> · 昨 {ac_y} 题 / 连 {streak} 天")
+                else:
+                    stat_lines.append(f"CF  <b>Unrated</b> · 昨 {ac_y} 题")
         else:
-            stat_lines.append(
-                f"• CF <code>{html.escape(cf_handle)}</code> · <i>接口暂未响应，稍后可点刷新</i>"
-            )
+            stat_lines.append("CF  <i>暂未响应</i>")
+
     if ac_handle:
         if ac_summary and ac_summary.get("ok"):
-            a_handle = html.escape(ac_summary["handle"])
             a_rat = ac_summary["rating"]
             if a_rat > 0:
-                stat_lines.append(
-                    f"• AtCoder <code>{a_handle}</code> · <b>{a_rat}</b>（{html.escape(ac_summary['tier'])} · 最高 {ac_summary['max_rating']}）"
-                )
+                delta = ac_summary.get("last_delta")
+                d_str = f" {'+' if delta >= 0 else ''}{delta}" if delta is not None else ""
+                stat_lines.append(f"AtCoder  <b>{a_rat}</b> {html.escape(ac_summary['tier'])}{d_str}")
             else:
-                stat_lines.append(f"• AtCoder <code>{a_handle}</code> · <b>Unrated</b>（新人起步）")
+                stat_lines.append("AtCoder  <b>Unrated</b>")
         else:
-            stat_lines.append(
-                f"• AtCoder <code>{html.escape(ac_handle)}</code> · <i>接口暂未响应</i>"
-            )
+            stat_lines.append("AtCoder  <i>暂未响应</i>")
+
     if not cf_handle and not ac_handle:
-        stat_lines.append("• 尚未绑定账号 · 发送 <code>/cf 你的Handle</code> 或 <code>/atcoder 你的Handle</code>")
+        stat_lines.append("未绑定 · 发送 <code>/cf 用户名</code> 或 <code>/atcoder 用户名</code>")
     acm_sections.append("\n".join(stat_lines))
 
-    # 2.2 近期赛程（精确到秒）
-    sched_acm = ["<b>近期赛程（精确到秒）</b>"]
+    sched_acm = ["<b>赛程</b>"]
     if featured_contests:
         for c in featured_contests[:2]:
             cd_str = format_countdown_exact(c["seconds_left"])
             st_str = c["start_dt"].strftime("%m-%d %H:%M")
             sched_acm.append(
-                f'• <a href="{c["url"]}">{html.escape(c["short_name"])}</a>（{html.escape(c["tag"])}）\n'
-                f"  <code>{cd_str}</code> 后 · <code>{st_str}</code>"
+                f'<a href="{c["url"]}">{html.escape(c["short_name"])}</a> · {html.escape(c["tag"])}\n'
+                f"<code>{st_str}</code> · 剩 <code>{cd_str}</code>"
             )
     else:
-        sched_acm.append("• 近期暂无已排期的公开赛")
+        sched_acm.append("近期暂无公开赛")
     acm_sections.append("\n".join(sched_acm))
 
-    # 2.3 今日阶梯题
-    prob_lines = ["<b>今日阶梯题</b>"]
+    prob_lines = ["<b>今日一题</b>"]
     if daily_problem:
+        p_name = _short_label(daily_problem["name"], 24)
         prob_lines.append(
-            f'• <a href="{daily_problem["url"]}">{html.escape(daily_problem["code"])} · '
-            f'{html.escape(daily_problem["name"])}</a>（<code>{daily_problem["rating"]}</code> 分）'
+            f'<a href="{daily_problem["url"]}">{html.escape(daily_problem["code"])} · '
+            f'{html.escape(p_name)}</a> · <code>{daily_problem["rating"]}</code>'
         )
     else:
-        prob_lines.append("• <i>题库拉取暂未响应，可点击下方换题重试</i>")
+        prob_lines.append("<i>题库暂未响应，可点击换题</i>")
     acm_sections.append("\n".join(prob_lines))
 
     card_acm = "<blockquote>" + "\n\n".join(acm_sections) + "</blockquote>"
@@ -3004,26 +3025,25 @@ async def build_acm_panel(
     all_upcoming.sort(key=lambda x: x["start_ts"])
 
     # 卡片 1：账号与战绩
-    acc_lines = ["<b>账号与战绩</b>"]
+    acc_lines = ["<b>战绩</b>"]
     if cf_handle:
         if cf_summary and cf_summary.get("ok"):
             c_h = html.escape(cf_summary["handle"])
             c_r = cf_summary["rating"]
             if c_r > 0:
+                tier = html.escape(cf_tier_short(cf_summary.get("rank", ""), c_r))
                 delta = cf_summary.get("last_delta")
-                d_str = f" · 上场 <code>{'+' if delta >= 0 else ''}{delta}</code>" if delta is not None else ""
-                acc_lines.append(
-                    f"• CF <code>{c_h}</code> · <b>{c_r}</b>（{html.escape(cf_summary['rank_cn'])} · 最高 {cf_summary['max_rating']}{d_str}）"
-                )
+                d_str = f" {'+' if delta >= 0 else ''}{delta}" if delta is not None else ""
+                acc_lines.append(f"CF  <code>{c_h}</code> · <b>{c_r}</b> {tier}{d_str}")
             else:
-                acc_lines.append(f"• CF <code>{c_h}</code> · <b>Unrated</b>（新人起步）")
+                acc_lines.append(f"CF  <code>{c_h}</code> · <b>Unrated</b>")
             acc_lines.append(
-                f"  昨日 AC <code>{cf_summary['ac_yesterday']}</code> 题 · 今日 <code>{cf_summary['ac_today']}</code> 题 · 连刷 <code>{cf_summary['streak_days']}</code> 天 · 近期累计 <code>{cf_summary['total_ac']}</code> 题"
+                f"昨 {cf_summary['ac_yesterday']} · 今 {cf_summary['ac_today']} · 连 {cf_summary['streak_days']} 天 · 累计 {cf_summary['total_ac']}"
             )
         else:
-            acc_lines.append(f"• CF <code>{html.escape(cf_handle)}</code> · <i>暂无法拉取资料</i>")
+            acc_lines.append(f"CF  <code>{html.escape(cf_handle)}</code> · <i>暂未响应</i>")
     else:
-        acc_lines.append("• Codeforces：尚未绑定（点击下方按钮或发送 <code>/cf Handle</code>）")
+        acc_lines.append("CF  未绑定（<code>/cf 用户名</code>）")
 
     if ac_handle:
         if ac_summary and ac_summary.get("ok"):
@@ -3031,44 +3051,44 @@ async def build_acm_panel(
             a_r = ac_summary["rating"]
             if a_r > 0:
                 acc_lines.append(
-                    f"• AtCoder <code>{a_h}</code> · <b>{a_r}</b>（{html.escape(ac_summary['tier'])} · 最高 {ac_summary['max_rating']} · 计分 {ac_summary['contest_count']} 场）"
+                    f"AtCoder  <code>{a_h}</code> · <b>{a_r}</b> {html.escape(ac_summary['tier'])}"
                 )
             else:
-                acc_lines.append(f"• AtCoder <code>{a_h}</code> · <b>Unrated</b>（新人起步）")
+                acc_lines.append(f"AtCoder  <code>{a_h}</code> · <b>Unrated</b>")
         else:
-            acc_lines.append(f"• AtCoder <code>{html.escape(ac_handle)}</code> · <i>暂无法拉取资料</i>")
+            acc_lines.append(f"AtCoder  <code>{html.escape(ac_handle)}</code> · <i>暂未响应</i>")
     else:
-        acc_lines.append("• AtCoder：尚未绑定（点击下方按钮或发送 <code>/atcoder Handle</code>）")
+        acc_lines.append("AtCoder  未绑定（<code>/atcoder 用户名</code>）")
 
     if daily_problem:
+        p_name = _short_label(daily_problem["name"], 24)
         acc_lines.append("")
-        acc_lines.append("<b>今日阶梯题</b>")
+        acc_lines.append("<b>今日一题</b>")
         acc_lines.append(
-            f'• <a href="{daily_problem["url"]}">{html.escape(daily_problem["code"])} · '
-            f'{html.escape(daily_problem["name"])}</a>（<code>{daily_problem["rating"]}</code> 分）'
+            f'<a href="{daily_problem["url"]}">{html.escape(daily_problem["code"])} · '
+            f'{html.escape(p_name)}</a> · <code>{daily_problem["rating"]}</code>'
         )
 
     card_acc = "<blockquote>" + "\n".join(acc_lines) + "</blockquote>"
 
-    # 卡片 2：完整近期赛程（精确到秒）
-    sched_lines = ["<b>近期赛程（精确到秒 · 前 6 场）</b>"]
+    # 卡片 2：完整近期赛程（精确到秒、单行不折行）
+    sched_lines = ["<b>近期赛程（前 6 场）</b>"]
     if all_upcoming:
         for c in all_upcoming[:6]:
             cd_str = format_countdown_exact(c["seconds_left"])
             st_str = c["start_dt"].strftime("%m-%d %H:%M")
             sched_lines.append(
-                f'• <a href="{c["url"]}">{html.escape(c["short_name"])}</a>（{html.escape(c["tag"])}）\n'
-                f"  <code>{cd_str}</code> 后 · <code>{st_str}</code>"
+                f'<a href="{c["url"]}">{html.escape(c["short_name"])}</a> · {html.escape(c["tag"])}\n'
+                f"<code>{st_str}</code> · 剩 <code>{cd_str}</code>"
             )
     else:
-        sched_lines.append("• 暂未获取到未来公开赛，稍后可点击刷新。")
+        sched_lines.append("暂未获取到未来公开赛")
     card_sched = "<blockquote>" + "\n".join(sched_lines) + "</blockquote>"
 
     text = (
-        f"<b>ACM 竞赛台</b>  <i>({now_fresh.strftime('%H:%M:%S')} 实时刷新)</i>\n\n"
+        f"<b>竞赛战绩与赛程</b> · {now_fresh.strftime('%H:%M:%S')}\n\n"
         f"{card_acc}\n\n"
-        f"{card_sched}\n\n"
-        f"<i>每日 {MORNING_DIGEST_HOUR:02d}:{MORNING_DIGEST_MINUTE:02d} 早报自动汇总；推荐计分赛开赛前约 {CONTEST_REMINDER_MINUTES} 分钟温和提醒。</i>"
+        f"{card_sched}"
     )
 
     cf_btn_lbl = "换绑 CF 账号" if cf_handle else "绑定 CF 账号"
@@ -6752,15 +6772,15 @@ def build_digest_card_html(
     if upcoming_targets:
         sched_lines = ["<b>日程倒数</b>"]
         for t in upcoming_targets:
-            day_tag = "<b>就在今天</b>" if t["days"] == 0 else f"<code>{t['days']}</code> 天后"
-            sched_lines.append(
-                f"• {day_tag} · {html.escape(t['title'])}（<code>{t['target_date']}</code>）"
-            )
+            day_tag = "<code>今天</code>" if t["days"] == 0 else f"<code>{t['days']}天</code>"
+            short_d = _format_short_date(t["target_date"], t["days"])
+            sched_lines.append(f"{day_tag}  {html.escape(t['title'])} · {short_d}")
         sections.append("\n".join(sched_lines))
 
     h_name, h_days, h_date = holiday_info
-    h_tag = "<b>就在今天</b>" if h_days == 0 else f"<code>{h_days}</code> 天后"
-    sections.append(f"<b>下个节假</b>\n{html.escape(h_name)} · {h_tag}（<code>{h_date}</code>）")
+    h_tag = "<code>今天</code>" if h_days == 0 else f"<code>{h_days}天</code>"
+    h_short = _format_short_date(h_date, h_days)
+    sections.append(f"<b>下个节假</b>\n{h_tag}  {html.escape(h_name)} · {h_short}")
 
     if article_count > 0:
         digest_summary = f"过去 24h 共收录 <code>{article_count}</code> 篇（<code>{feed_count}</code> 源）"
