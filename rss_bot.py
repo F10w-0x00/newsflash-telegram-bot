@@ -7,7 +7,7 @@ NewsFlash Telegram Bot
 - 33 套二次元伴侣人设无重复袋式轮换（纯净台词，绝无设定标签与自我标称）
 - 全局 100% 纯文本极简排版，严格零 Emoji，唯一称谓「主人」
 - 主人个人博客专享 ID = 1（列表置顶、专栏置顶、全周期写作活跃度陪伴）
-- 每日 06:00 极简早报：日程倒数 + 节假 + Codeforces / AtCoder / LeetCode 战绩、精确到秒赛程倒计时与赛前 30 分钟温和提醒
+- 每日 06:00 极简早报：日程倒数 + 节假 + Codeforces / AtCoder / LeetCode 战绩与上海时间赛程 + 英文今日格言 + 赛前 30 分钟提醒
 - 日程倒数看板：支持完整年份 YYYY-MM-DD，到期自动清理，与节假分区清晰展示
 - 智能时序晋级周期特刊：日报 / 周报 / 月报 / 年报，每晚 22:00 仅推最高层级 1 张精编卡片
 - 自托管 M3E 单页 WebApp 长报引擎 + Telegra.ph 多卷自动降级：零分卷、零重复、等宽精确时间戳、卡片内直达阅读
@@ -1735,6 +1735,7 @@ def parse_target_date(date_str: str, today: date | None = None) -> tuple[str | N
 # ==================== 竞赛引擎（Codeforces + AtCoder + LeetCode）与 06:00 早报排版 ====================
 WEEKDAY_CN = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 WEEKDAY_EN = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")
+SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 ZENQUOTES_TODAY_URL = "https://zenquotes.io/api/today"
 DUMMYJSON_QUOTE_URL = "https://dummyjson.com/quotes/random"
 DEFAULT_MORNING_QUOTE = {"q": "Well begun is half done.", "a": "Aristotle"}
@@ -1920,14 +1921,15 @@ def classify_cf_contest(name: str, user_rating: int = 0) -> tuple[str, bool]:
 
 def _shorten_cf_contest_name(name: str) -> str:
     s = " ".join((name or "").split())
-    s = re.sub(r"^Educational Codeforces Round\b", "Edu CF", s)
+    s = re.sub(r"^Educational Codeforces Round\s+(\d+)\b", r"Edu CF #\1", s)
+    s = re.sub(r"^Codeforces Global Round\s+(\d+)\b", r"CF Global #\1", s)
+    s = re.sub(r"^Codeforces Round\s+(\d+)\b", r"CF #\1", s)
     s = re.sub(r"^Codeforces Round\b", "CF Round", s)
-    s = re.sub(r"^Codeforces Global Round\b", "CF Global", s)
     s = s.replace("(Rated for Div. 2)", "(Div.2)")
     s = s.replace("Div. 1 + Div. 2", "Div.1+2")
     s = re.sub(r"Div\.\s+(\d)", r"Div.\1", s)
-    if len(s) > 26:
-        s = s[:25].rstrip() + "…"
+    if len(s) > 20:
+        s = s[:19].rstrip() + "…"
     return s
 
 
@@ -2114,7 +2116,7 @@ async def fetch_cf_upcoming_contests(
         cid = c.get("id")
         name = (c.get("name") or f"CF #{cid}").strip()
         tag, is_rec = classify_cf_contest(name, user_rating=user_rating)
-        start_dt = datetime.fromtimestamp(start_ts, tz=TIMEZONE)
+        start_dt = datetime.fromtimestamp(start_ts, tz=SHANGHAI_TZ)
         contests.append(
             {
                 "platform": "CF",
@@ -2178,7 +2180,7 @@ def parse_atcoder_upcoming_html(html_text: str, now: datetime | None = None) -> 
         raw_name = html.unescape(link_m.group(2)).strip()
         try:
             start_dt = datetime.strptime(time_m.group(1).strip(), "%Y-%m-%d %H:%M:%S%z").astimezone(
-                TIMEZONE
+                SHANGHAI_TZ
             )
         except ValueError:
             continue
@@ -2516,7 +2518,7 @@ def parse_leetcode_contests_payload(
             short_name = _short_label(f"LC {raw_title}", 24)
             tag = "公开"
 
-        start_dt = datetime.fromtimestamp(start_ts, tz=TIMEZONE)
+        start_dt = datetime.fromtimestamp(start_ts, tz=SHANGHAI_TZ)
         contests.append(
             {
                 "platform": "LeetCode",
@@ -2804,15 +2806,13 @@ def build_morning_digest_card_html(
         stat_lines.append("<i>未绑定 · /cf / /atcoder / /lc</i>")
     block_stats = "\n".join(stat_lines)
 
-    # 中段留白：赛程（仅倒计时用 <code> 高亮，开赛时间与标签斜体降噪）
+    # 中段留白：赛程（单行上海时间 + 最简链接，零标签零倒计时）
     sched_acm = ["<b>赛程</b>"]
     if featured_contests:
         for c in featured_contests[:3]:
-            cd_str = format_countdown_exact(c["seconds_left"])
-            st_str = c["start_dt"].strftime("%m-%d %H:%M")
+            st_str = c["start_dt"].astimezone(SHANGHAI_TZ).strftime("%m-%d %H:%M")
             sched_acm.append(
-                f'<a href="{c["url"]}">{html.escape(c["short_name"])}</a> · <i>{html.escape(c["tag"])}</i>\n'
-                f"<code>{cd_str}</code>  ·  <i>{st_str}</i>"
+                f'<code>{st_str}</code>  <a href="{c["url"]}">{html.escape(c["short_name"])}</a>'
             )
     else:
         sched_acm.append("<i>近期暂无公开赛</i>")
@@ -2940,7 +2940,7 @@ async def build_morning_digest_payload(
     kb = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("刷新倒计时", callback_data=f"m:ref:{pv_flag}"),
+                InlineKeyboardButton("刷新早报", callback_data=f"m:ref:{pv_flag}"),
                 InlineKeyboardButton("完整赛程", callback_data="p:acm"),
             ],
             [InlineKeyboardButton("控制中心", callback_data="p:home")],
@@ -2970,7 +2970,7 @@ HELP_TEXT = (
     "• <code>/monthly</code> - 预览月度特刊（每月末晚自动推送）\n"
     "• <code>/annual</code> - 预览年度特刊（每年 12 月 31 日晚自动推送）\n\n"
     "<b>二、 竞赛战绩与赛程（CF + AtCoder + LeetCode）</b>\n"
-    "• <code>/acm</code> - 打开三平台实时战绩与精确到秒赛程面板\n"
+    "• <code>/acm</code> - 打开三平台实时战绩与近期赛程面板\n"
     "• <code>/cf [Handle|off]</code> - 绑定、查看或解绑 Codeforces 账号\n"
     "• <code>/atcoder [Handle|off]</code> - 绑定、查看或解绑 AtCoder 账号\n"
     "• <code>/lc [用户名|off]</code> - 绑定、查看或解绑 LeetCode 国际站账号\n"
@@ -3352,22 +3352,20 @@ async def build_acm_panel(
 
     card_acc = "<blockquote>" + "\n".join(acc_lines) + "</blockquote>"
 
-    # 卡片 2：完整近期赛程（精确到秒、单行不折行）
-    sched_lines = ["<b>近期赛程（前 6 场）</b>"]
+    # 卡片 2：完整近期赛程（上海时间单行对齐，最简链接）
+    sched_lines = ["<b>近期赛程</b>"]
     if all_upcoming:
         for c in all_upcoming[:6]:
-            cd_str = format_countdown_exact(c["seconds_left"])
-            st_str = c["start_dt"].strftime("%m-%d %H:%M")
+            st_str = c["start_dt"].astimezone(SHANGHAI_TZ).strftime("%m-%d %H:%M")
             sched_lines.append(
-                f'<a href="{c["url"]}">{html.escape(c["short_name"])}</a> · <i>{html.escape(c["tag"])}</i>\n'
-                f"<code>{cd_str}</code>  ·  <i>{st_str}</i>"
+                f'<code>{st_str}</code>  <a href="{c["url"]}">{html.escape(c["short_name"])}</a>'
             )
     else:
         sched_lines.append("<i>暂未获取到未来公开赛</i>")
     card_sched = "<blockquote>" + "\n".join(sched_lines) + "</blockquote>"
 
     text = (
-        f"<b>竞赛战绩与赛程</b> · {now_fresh.strftime('%H:%M:%S')}\n\n"
+        "<b>竞赛战绩与赛程</b>\n\n"
         f"{card_acc}\n\n"
         f"{card_sched}"
     )
@@ -3383,7 +3381,7 @@ async def build_acm_panel(
             ],
             [
                 InlineKeyboardButton(lc_btn_lbl, callback_data="i:bind_lc"),
-                InlineKeyboardButton("刷新倒计时", callback_data="p:acm"),
+                InlineKeyboardButton("刷新数据", callback_data="p:acm"),
             ],
             [
                 InlineKeyboardButton("预览今日早报", callback_data="a:morning"),
@@ -5169,7 +5167,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     ):
         _clear_pending(context)
         is_pv = parts[-1] == "1"
-        toast_txt = "今日一题已移除，已刷新早报" if parts[1] == "swap" else "正在刷新精确到秒倒计时..."
+        toast_txt = "今日一题已移除，已刷新早报" if parts[1] == "swap" else "正在刷新早报..."
         await query.answer(toast_txt)
         text, kb = await build_morning_digest_payload(
             context,
@@ -7375,13 +7373,11 @@ async def job_contest_reminders(context: ContextTypes.DEFAULT_TYPE) -> None:
     for c in candidates:
         if c["key"] in reminded_set:
             continue
-        cd_str = format_countdown_exact(c["seconds_left"])
-        st_str = c["start_dt"].strftime("%H:%M")
+        st_str = c["start_dt"].astimezone(SHANGHAI_TZ).strftime("%m-%d %H:%M")
         msg_html = (
-            "<b>赛前提醒 · 即将开赛</b>\n\n"
+            "<b>即将开赛</b>\n\n"
             "<blockquote>"
-            f'• <a href="{c["url"]}">{html.escape(c["name"])}</a>（{html.escape(c["tag"])}）\n'
-            f"• 距开赛：<code>{cd_str}</code>（<code>{st_str}</code> 开始）"
+            f'<code>{st_str}</code>  <a href="{c["url"]}">{html.escape(c["short_name"])}</a>'
             "</blockquote>\n\n"
             "主人，距离这场比赛开赛只剩约半小时了。现在正好确认一下报名状态、打开模板热热手，祝主人待会发挥顺利。"
         )

@@ -6,7 +6,7 @@
 
 > 纯文本零 Emoji 极简排版 · 33 套晚报伴侣人设 · 06:00 极简早报（CF / AtCoder / LeetCode）· Material 3 Expressive 单页 WebApp 晚报 · 多协议并发 RSS 聚合系统
 
-NewsFlash 是一个面向个人日常阅读与算法竞赛训练的 Telegram 资讯聚合与伴侣机器人。清晨 06:00 准时送达极简双卡片早报（日程倒数、节假与 Codeforces / AtCoder / LeetCode 战绩及精确到秒赛程）；白天全静默并发采集；每晚 22:00 送达 1 张精编晚报卡片，点击按钮即可在 Telegram 内秒开无广告、无 AI 摘要干扰的单页阅读器。
+NewsFlash 是一个面向个人日常阅读与算法竞赛训练的 Telegram 资讯聚合与伴侣机器人。清晨 06:00 准时送达极简早报（日程倒数、节假、Codeforces / AtCoder / LeetCode 战绩与上海时间赛程、每日英文格言）；白天全静默并发采集；每晚 22:00 送达 1 张精编晚报卡片，点击按钮即可在 Telegram 内秒开无广告、无 AI 摘要干扰的单页阅读器。
 
 ---
 
@@ -30,18 +30,15 @@ NewsFlash 是一个面向个人日常阅读与算法竞赛训练的 Telegram 资
 > *235 题 · 简82 中120 难33 · 连3天*
 >
 > **赛程**
-> CF Round 1138 (Div.3) · *推荐*
-> `16:34:59`  ·  *11-27 22:35*
-> AtCoder ABC486 · *推荐*
-> `1天 13:59:59`  ·  *11-28 20:00*
-> LC 双周赛 #197 · *推荐*
-> `1天 16:29:59`  ·  *11-28 22:30*
+> `11-27 22:35`  CF #1138 (Div.3)
+> `11-28 20:00`  AtCoder ABC486
+> `11-28 22:30`  LC 双周赛 #197
 >
 > > *He who loses wealth loses much; he who loses a friend loses more; but he that loses his courage loses all.*
 > >
 > > — **Miguel de Cervantes**
 >
-> `[ 刷新倒计时 ]` `[ 完整赛程 ]` / `[ 控制中心 ]`
+> `[ 刷新早报 ]` `[ 完整赛程 ]` / `[ 控制中心 ]`
 
 ### 22:00 晚报卡片
 
@@ -78,8 +75,8 @@ NewsFlash 是一个面向个人日常阅读与算法竞赛训练的 Telegram 资
 - **Telegra.ph 自动降级**：未配置 `DIGEST_WEB_DIR` 时无缝回退至 Telegra.ph 多卷发布引擎，零额外门槛开箱即用。
 
 ### 2. 06:00 极简早报与三平台竞赛追踪（CF + AtCoder + LeetCode）
-- **框 / 白 / 框晨刊排版**：零冗余标题头（仅 `MM.DD DAY`），顶部日程与节假引用卡、中段通透留白排布 Codeforces / AtCoder / LeetCode 国际站战绩与精选 3 场精确到秒赛程、底部引用卡呈现 ZenQuotes 每日纯英文格言（按天持久化，DummyJSON 自动兜底），手机端严格单行不折行。
-- **原地实时交互**：早报底部内联按钮支持原地 `[ 刷新倒计时 ]` 以及一键切入 `[ 完整赛程 ]` 三平台竞赛面板。
+- **框 / 白 / 框晨刊排版**：零冗余标题头（仅 `MM.DD DAY`），顶部日程与节假引用卡、中段通透留白排布 Codeforces / AtCoder / LeetCode 国际站战绩与单行上海时间赛程表、底部引用卡呈现 ZenQuotes 每日纯英文格言（按天持久化，DummyJSON 自动兜底），手机端严格单行不折行。
+- **原地实时交互**：早报底部内联按钮支持原地 `[ 刷新早报 ]` 以及一键切入 `[ 完整赛程 ]` 三平台竞赛面板。
 - **赛前 30 分钟温和提醒**：后台静默巡检，仅针对当前分数段推荐的计分赛（CF Div.4/3/2/Edu/Global、AtCoder ABC/ARC 及 LeetCode 周赛/双周赛）在开赛前约 30 分钟单次提醒，去重不刷屏。
 
 ### 3. 伴侣陪伴与周期特刊
@@ -163,7 +160,7 @@ python3 rss_bot.py
 | 指令 | 说明 |
 | :--- | :--- |
 | `/menu` | 打开实时控制中心面板（原地切换管理全部模块） |
-| `/morning` | 手动预览今日 06:00 极简早报（支持原地刷新精确到秒倒计时） |
+| `/morning` | 手动预览今日 06:00 极简早报（支持原地刷新） |
 | `/acm` | 打开三平台竞赛面板（查看 CF / AtCoder / LeetCode 战绩、前 6 场赛程与绑定入口） |
 | `/cf [Handle\|off]` | 绑定、查看或解绑 Codeforces 账号 |
 | `/atcoder [Handle\|off]` | 绑定、查看或解绑 AtCoder 账号（别名 `/ac`） |
