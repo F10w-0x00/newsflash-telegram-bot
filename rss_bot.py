@@ -2683,7 +2683,7 @@ async def fetch_daily_english_quote(
 
 
 def _format_lc_stat_lines(lc_summary: dict, show_handle: bool = False) -> list[str]:
-    """格式化 LeetCode 战绩（等宽 LC 徽标，手机端严格单行不折行）"""
+    """格式化 LeetCode 战绩（正体数字 + 均匀留白，杜绝斜体数字黏连，手机端单行不折行）"""
     h_prefix = f"<code>{html.escape(lc_summary['handle'])}</code> · " if show_handle else ""
     l_rat = lc_summary.get("rating", 0)
     total_ac = lc_summary.get("total_ac", 0)
@@ -2698,17 +2698,18 @@ def _format_lc_stat_lines(lc_summary: dict, show_handle: bool = False) -> list[s
         delta = lc_summary.get("last_delta")
         d_str = f" {'+' if delta >= 0 else ''}{delta}" if delta is not None else ""
         lines.append(f"<code>LC</code>  {h_prefix}<b>{l_rat}</b>{badge}{d_str}")
-        detail = f"{total_ac} 题 · 简{easy} 中{medium} 难{hard}"
-        if streak > 0 and total_ac < 1000:
-            detail += f" · 连{streak}天"
-        lines.append(f"<i>{detail}</i>")
+        detail = f"{total_ac} 题 · 简 {easy} / 中 {medium} / 难 {hard}"
+        if streak > 0 and total_ac < 100:
+            detail += f" · 连 {streak} 天"
+        lines.append(detail)
     else:
-        if streak > 0:
-            lines.append(f"<code>LC</code>  {h_prefix}<b>{total_ac}</b> 题 · <i>连 {streak} 天</i>")
-            lines.append(f"<i>简 {easy} · 中 {medium} · 难 {hard}</i>")
+        if streak > 0 or show_handle or total_ac >= 100:
+            streak_str = f" · 连 {streak} 天" if streak > 0 else ""
+            lines.append(f"<code>LC</code>  {h_prefix}<b>{total_ac}</b> 题{streak_str}")
+            lines.append(f"简 {easy} / 中 {medium} / 难 {hard}")
         else:
             lines.append(
-                f"<code>LC</code>  {h_prefix}<b>{total_ac}</b> 题 · <i>简{easy} 中{medium} 难{hard}</i>"
+                f"<code>LC</code>  <b>{total_ac}</b> 题 · 简 {easy} / 中 {medium} / 难 {hard}"
             )
     return lines
 
@@ -2770,14 +2771,14 @@ def build_morning_digest_card_html(
                 d_str = f" {'+' if delta >= 0 else ''}{delta}" if delta is not None else ""
                 if streak > 0:
                     stat_lines.append(f"<code>CF</code>  <b>{c_rat}</b> {tier}{d_str}")
-                    stat_lines.append(f"<i>昨 {ac_y} 题 · 连刷 {streak} 天</i>")
+                    stat_lines.append(f"昨 {ac_y} 题 · 连刷 {streak} 天")
                 else:
-                    stat_lines.append(f"<code>CF</code>  <b>{c_rat}</b> {tier}{d_str} · <i>昨 {ac_y} 题</i>")
+                    stat_lines.append(f"<code>CF</code>  <b>{c_rat}</b> {tier}{d_str} · 昨 {ac_y} 题")
             else:
                 if streak > 0:
-                    stat_lines.append(f"<code>CF</code>  <b>Unrated</b> · <i>昨 {ac_y} 题 / 连 {streak} 天</i>")
+                    stat_lines.append(f"<code>CF</code>  <b>Unrated</b> · 昨 {ac_y} 题 / 连 {streak} 天")
                 else:
-                    stat_lines.append(f"<code>CF</code>  <b>Unrated</b> · <i>昨 {ac_y} 题</i>")
+                    stat_lines.append(f"<code>CF</code>  <b>Unrated</b> · 昨 {ac_y} 题")
         else:
             stat_lines.append("<code>CF</code>  <i>暂未响应</i>")
 
@@ -3319,7 +3320,7 @@ async def build_acm_panel(
             else:
                 acc_lines.append(f"<code>CF</code>  <code>{c_h}</code> · <b>Unrated</b>")
             acc_lines.append(
-                f"<i>昨 {cf_summary['ac_yesterday']} · 今 {cf_summary['ac_today']} · 连 {cf_summary['streak_days']} 天 · 累计 {cf_summary['total_ac']}</i>"
+                f"昨 {cf_summary['ac_yesterday']} · 今 {cf_summary['ac_today']} · 连 {cf_summary['streak_days']} 天 · 累计 {cf_summary['total_ac']}"
             )
         else:
             acc_lines.append(f"<code>CF</code>  <code>{html.escape(cf_handle)}</code> · <i>暂未响应</i>")
