@@ -7,7 +7,7 @@ NewsFlash Telegram Bot
 - 33 套二次元伴侣人设无重复袋式轮换（纯净台词，绝无设定标签与自我标称）
 - 全局 100% 纯文本极简排版，严格零 Emoji，唯一称谓「主人」
 - 主人个人博客专享 ID = 1（列表置顶、专栏置顶、全周期写作活跃度陪伴）
-- 每日 06:00 早报与 ACM 竞赛台：日程倒数 + 节假 + Codeforces / AtCoder 战绩、精确到秒赛程倒计时、今日阶梯题与赛前 30 分钟温和提醒
+- 每日 06:00 极简早报：日程倒数 + 节假 + Codeforces / AtCoder / LeetCode 战绩、精确到秒赛程倒计时与赛前 30 分钟温和提醒
 - 日程倒数看板：支持完整年份 YYYY-MM-DD，到期自动清理，与节假分区清晰展示
 - 智能时序晋级周期特刊：日报 / 周报 / 月报 / 年报，每晚 22:00 仅推最高层级 1 张精编卡片
 - 自托管 M3E 单页 WebApp 长报引擎 + Telegra.ph 多卷自动降级：零分卷、零重复、等宽精确时间戳、卡片内直达阅读
@@ -111,6 +111,7 @@ EVENING_DIGEST_MINUTE = int(os.getenv("EVENING_DIGEST_MINUTE", "0") or "0")
 CONTEST_REMINDER_MINUTES = max(5, int(os.getenv("CONTEST_REMINDER_MINUTES", "30") or "30"))
 CODEFORCES_HANDLE = os.getenv("CODEFORCES_HANDLE", "").strip()
 ATCODER_HANDLE = os.getenv("ATCODER_HANDLE", "").strip()
+LEETCODE_HANDLE = os.getenv("LEETCODE_HANDLE", "").strip()
 ARTICLE_RETENTION_DAYS = max(7, int(os.getenv("ARTICLE_RETENTION_DAYS", "35") or "35"))
 DIGEST_WEB_DIR = os.getenv("DIGEST_WEB_DIR", "").strip()
 DIGEST_WEB_BASE_URL = os.getenv("DIGEST_WEB_BASE_URL", "").strip().rstrip("/")
@@ -140,8 +141,8 @@ PANEL_FEEDS_PAGE_SIZE = 10
 PANEL_FILTERS_PAGE_SIZE = 10
 PENDING_INPUT_TTL_SECONDS = 300
 CF_CONTESTS_CACHE_TTL_SECONDS = 300
-CF_PROBLEMSET_CACHE_TTL_SECONDS = 21600
 AC_CONTESTS_CACHE_TTL_SECONDS = 900
+LC_CONTESTS_CACHE_TTL_SECONDS = 900
 
 _POLL_LOCK: asyncio.Lock | None = None
 _RSSHUB_LOCK: asyncio.Lock | None = None
@@ -149,8 +150,8 @@ _RSSHUB_LAST_REQ: dict[str, float] = {}
 _RSSHUB_COOLDOWN: dict[str, float] = {}
 _MASTER_BLOG_CACHE: dict = {"ts": 0.0, "date": "", "etag": "", "last_modified": "", "stats": None}
 _CF_CONTESTS_CACHE: dict = {"ts": 0.0, "data": None}
-_CF_PROBLEMSET_CACHE: dict = {"ts": 0.0, "data": None}
 _AC_CONTESTS_CACHE: dict = {"ts": 0.0, "data": None}
+_LC_CONTESTS_CACHE: dict = {"ts": 0.0, "data": None}
 
 logger = logging.getLogger("newsflash")
 
@@ -241,9 +242,6 @@ DEFAULT_FALLBACK_PERSONA = {
     "annual_countdown_remark": "旧岁将尽，新元初启。过去一整年的执着与等待都已沉淀为底气，而未来更辽阔的版图正等着主人去开启。无论岁月如何流转，我的目光永远只追随主人一人。",
     "annual_transition": "展开这一整年的长卷，过往的刻度与新岁的期许都为您整理妥当了：",
     "annual_closing": "跨年的钟声就在耳畔了。靠在我怀里闭上眼吧，把一整年的风霜都留在旧岁里。主人，{year} 年辛苦了，新年安康，明天的黎明我们依然在一起。",
-    "morning_opening_active": "晨光刚漫过窗台，我便看见主人昨日又稳稳拿下了 {ac_yesterday} 道新题。清晨脑子最清爽，先喝口温水醒醒神，今天这份步调我替你稳稳守着。",
-    "morning_opening_quiet": "天刚蒙蒙亮，主人醒了吗？昨日难得让手指歇了一日，养足了精神才好打硬仗。今日那道 {prob_rating} 分的热身题我已经挑好放在案头了，不急，吃完早饭再看。",
-    "morning_closing": "早上的风还有些凉，出门记得把领口拢紧些。主人早安，愿你今日所向披靡，晚上回来我再听你慢慢讲。",
 }
 
 _PERSONAS_CACHE: dict = {"path": None, "mtime": None, "data": None}
@@ -1734,7 +1732,7 @@ def parse_target_date(date_str: str, today: date | None = None) -> tuple[str | N
         return None, f"日期解析失败：{exc}"
 
 
-# ==================== ACM 竞赛引擎（Codeforces + AtCoder）与 06:00 早报排版 ====================
+# ==================== 竞赛引擎（Codeforces + AtCoder + LeetCode）与 06:00 早报排版 ====================
 WEEKDAY_CN = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
 
@@ -1769,6 +1767,23 @@ def get_atcoder_handle() -> str:
 
 def set_atcoder_handle(handle: str) -> None:
     set_setting("atcoder_handle", (handle or "").strip())
+
+
+def get_leetcode_handle() -> str:
+    val = get_setting("leetcode_handle", None)
+    if val is not None:
+        return val.strip()
+    return LEETCODE_HANDLE
+
+
+def is_leetcode_explicitly_unbound() -> bool:
+    """区分从未配置过（None）与用户主动 /lc off 解绑（空字符串）"""
+    val = get_setting("leetcode_handle", None)
+    return val is not None and val.strip() == ""
+
+
+def set_leetcode_handle(handle: str) -> None:
+    set_setting("leetcode_handle", (handle or "").strip())
 
 
 def format_countdown_exact(seconds: float) -> str:
@@ -2312,125 +2327,259 @@ async def fetch_atcoder_user_summary(
     }
 
 
-async def pick_daily_cf_problem(
-    solved_keys: set[str] | None = None,
-    user_rating: int = 0,
-    client: httpx.AsyncClient | None = None,
-    force_new: bool = False,
-    today: date | None = None,
-) -> dict | None:
-    """每日挑 1 道最适合当前分段的未 AC Codeforces 阶梯题（当日持久化，支持一键换题）"""
-    today_iso = (today or datetime.now(TIMEZONE).date()).isoformat()
-    solved = solved_keys or set()
+LEETCODE_GRAPHQL_URL = "https://leetcode.com/graphql/"
+LEETCODE_USER_QUERY = """query getUserFull($username: String!) {
+  matchedUser(username: $username) {
+    username
+    submitStatsGlobal {
+      acSubmissionNum { difficulty count }
+    }
+    userCalendar {
+      streak
+      totalActiveDays
+    }
+  }
+  userContestRanking(username: $username) {
+    attendedContestsCount
+    rating
+    globalRanking
+    topPercentage
+    badge { name }
+  }
+  userContestRankingHistory(username: $username) {
+    attended
+    rating
+  }
+}"""
+LEETCODE_CONTESTS_QUERY = """query {
+  topTwoContests {
+    title
+    titleSlug
+    startTime
+    duration
+  }
+}"""
 
-    if user_rating <= 0:
-        lo, hi = 800, 1000
-    elif user_rating < 900:
-        lo, hi = 900, 1100
+
+def _leetcode_headers(referer: str = "https://leetcode.com/") -> dict[str, str]:
+    return {
+        "Content-Type": "application/json",
+        "User-Agent": DEFAULT_USER_AGENT,
+        "Referer": referer,
+        "Origin": "https://leetcode.com",
+    }
+
+
+def parse_leetcode_user_payload(payload: dict, fallback_handle: str = "") -> dict:
+    """解析 LeetCode 国际站 (leetcode.com) GraphQL 用户数据"""
+    data = (payload or {}).get("data") or {}
+    matched = data.get("matchedUser")
+    if not isinstance(matched, dict):
+        return {"ok": False, "error": f"LeetCode 国际站不存在用户「{fallback_handle}」"}
+
+    canon = (matched.get("username") or fallback_handle).strip()
+    ac_nums = ((matched.get("submitStatsGlobal") or {}).get("acSubmissionNum")) or []
+    counts: dict[str, int] = {}
+    for row in ac_nums:
+        if isinstance(row, dict) and row.get("difficulty"):
+            counts[str(row["difficulty"]).strip().lower()] = int(row.get("count") or 0)
+    easy = counts.get("easy", 0)
+    medium = counts.get("medium", 0)
+    hard = counts.get("hard", 0)
+    total_ac = counts.get("all", easy + medium + hard)
+
+    cal = matched.get("userCalendar") or {}
+    streak_days = int(cal.get("streak") or 0)
+    active_days = int(cal.get("totalActiveDays") or 0)
+
+    ucr = data.get("userContestRanking") or {}
+    contest_count = int(ucr.get("attendedContestsCount") or 0)
+    raw_rating = ucr.get("rating")
+    rating = round(float(raw_rating)) if (contest_count > 0 and raw_rating) else 0
+    badge = ((ucr.get("badge") or {}).get("name") or "").strip()
+    global_ranking = int(ucr.get("globalRanking") or 0)
+    top_pct = ucr.get("topPercentage")
+
+    hist_raw = data.get("userContestRankingHistory") or []
+    attended_ratings = [
+        float(h["rating"])
+        for h in hist_raw
+        if isinstance(h, dict) and h.get("attended") and h.get("rating") is not None
+    ]
+    if attended_ratings:
+        max_rating = max(rating, *(round(r) for r in attended_ratings))
+        if len(attended_ratings) >= 2:
+            last_delta: int | None = round(attended_ratings[-1] - attended_ratings[-2])
+        else:
+            last_delta = round(attended_ratings[-1] - 1500.0)
     else:
-        base = (user_rating // 100) * 100
-        lo = min(base + 100, 2600)
-        hi = min(base + 200, 2800)
+        max_rating = rating
+        last_delta = None
 
-    prev_key = ""
-    saved_date = get_setting("daily_cf_problem_date", "")
-    saved_raw = get_setting("daily_cf_problem_json", "")
-    if saved_raw:
-        try:
-            saved_obj = json.loads(saved_raw)
-            prev_key = saved_obj.get("key", "")
-            saved_rating = int(saved_obj.get("rating", 0) or 0)
-            if (
-                not force_new
-                and saved_date == today_iso
-                and prev_key
-                and prev_key not in solved
-                and lo <= saved_rating <= hi
-            ):
-                return saved_obj
-        except Exception:
-            pass
+    return {
+        "ok": True,
+        "handle": canon,
+        "rating": rating,
+        "max_rating": max_rating,
+        "badge": badge,
+        "last_delta": last_delta,
+        "contest_count": contest_count,
+        "global_ranking": global_ranking,
+        "top_pct": top_pct,
+        "total_ac": total_ac,
+        "easy": easy,
+        "medium": medium,
+        "hard": hard,
+        "streak_days": streak_days,
+        "active_days": active_days,
+    }
 
+
+async def fetch_leetcode_user_summary(
+    handle: str,
+    client: httpx.AsyncClient | None = None,
+) -> dict:
+    """拉取 LeetCode 国际站个人刷题进度、连续打卡与周赛分数"""
+    clean_handle = (handle or "").strip()
+    if not clean_handle:
+        return {"ok": False, "error": "未提供 LeetCode 用户名"}
+
+    owns_client = client is None
+    active_client = client or create_http_client()
+    try:
+        resp = await active_client.post(
+            LEETCODE_GRAPHQL_URL,
+            json={"query": LEETCODE_USER_QUERY, "variables": {"username": clean_handle}},
+            headers=_leetcode_headers(f"https://leetcode.com/u/{clean_handle}/"),
+            timeout=12.0,
+        )
+        if resp.status_code != 200:
+            return {"ok": False, "error": f"LeetCode 接口返回 HTTP {resp.status_code}"}
+        payload = resp.json()
+    except Exception as exc:
+        return {"ok": False, "error": f"LeetCode 接口请求失败：{exc}"}
+    finally:
+        if owns_client:
+            await active_client.aclose()
+
+    return parse_leetcode_user_payload(payload, fallback_handle=clean_handle)
+
+
+def parse_leetcode_contests_payload(
+    payload: dict,
+    now: datetime | None = None,
+) -> list[dict]:
+    """解析 LeetCode 国际站即将开始的周赛 / 双周赛列表"""
+    now = now or datetime.now(TIMEZONE)
+    now_ts = now.timestamp()
+    raw_list = ((payload or {}).get("data") or {}).get("topTwoContests") or []
+    contests: list[dict] = []
+    seen_slugs: set[str] = set()
+
+    for c in raw_list:
+        if not isinstance(c, dict):
+            continue
+        start_ts = int(c.get("startTime") or 0)
+        if start_ts <= now_ts:
+            continue
+        slug = (c.get("titleSlug") or "").strip()
+        if not slug or slug in seen_slugs:
+            continue
+        seen_slugs.add(slug)
+
+        raw_title = (c.get("title") or slug).strip()
+        m_bi = re.search(r"Biweekly\s+Contest\s+(\d+)", raw_title, re.IGNORECASE)
+        m_wk = re.search(r"Weekly\s+Contest\s+(\d+)", raw_title, re.IGNORECASE)
+        if m_bi:
+            kind = "lc_biweekly"
+            short_name = f"LC 双周赛 #{m_bi.group(1)}"
+            tag = "推荐"
+        elif m_wk:
+            kind = "lc_weekly"
+            short_name = f"LC 周赛 #{m_wk.group(1)}"
+            tag = "推荐"
+        else:
+            kind = "lc_other"
+            short_name = _short_label(f"LC {raw_title}", 24)
+            tag = "公开"
+
+        start_dt = datetime.fromtimestamp(start_ts, tz=TIMEZONE)
+        contests.append(
+            {
+                "platform": "LeetCode",
+                "kind": kind,
+                "key": f"lc:{slug}",
+                "id": slug,
+                "name": raw_title,
+                "short_name": short_name,
+                "start_ts": start_ts,
+                "start_dt": start_dt,
+                "duration_sec": int(c.get("duration") or 5400),
+                "seconds_left": max(0, int(start_ts - now_ts)),
+                "url": f"https://leetcode.com/contest/{slug}/",
+                "tag": tag,
+                "recommended": True,
+            }
+        )
+
+    contests.sort(key=lambda item: item["start_ts"])
+    return contests
+
+
+async def fetch_leetcode_upcoming_contests(
+    client: httpx.AsyncClient | None = None,
+    bypass_cache: bool = False,
+    now: datetime | None = None,
+) -> list[dict]:
+    """拉取 LeetCode 即将开始的周赛 / 双周赛（15 分钟缓存，倒计时每次精确到秒）"""
+    now = now or datetime.now(TIMEZONE)
+    now_ts = now.timestamp()
     mono_now = time.monotonic()
-    problems = _CF_PROBLEMSET_CACHE["data"]
-    if problems is None or (mono_now - _CF_PROBLEMSET_CACHE["ts"]) >= CF_PROBLEMSET_CACHE_TTL_SECONDS:
+
+    cached = _LC_CONTESTS_CACHE["data"]
+    if (
+        bypass_cache
+        or cached is None
+        or (mono_now - _LC_CONTESTS_CACHE["ts"]) >= LC_CONTESTS_CACHE_TTL_SECONDS
+    ):
         owns_client = client is None
         active_client = client or create_http_client()
         try:
-            resp = await active_client.get(
-                "https://codeforces.com/api/problemset.problems",
-                timeout=18.0,
+            resp = await active_client.post(
+                LEETCODE_GRAPHQL_URL,
+                json={"query": LEETCODE_CONTESTS_QUERY},
+                headers=_leetcode_headers("https://leetcode.com/contest/"),
+                timeout=12.0,
             )
             if resp.status_code == 200:
-                payload = resp.json()
-                if payload.get("status") == "OK":
-                    raw_probs = (payload.get("result") or {}).get("problems") or []
-                    problems = [
-                        {
-                            "contestId": p.get("contestId"),
-                            "index": p.get("index"),
-                            "name": p.get("name"),
-                            "rating": p.get("rating"),
-                            "tags": p.get("tags") or [],
-                        }
-                        for p in raw_probs
-                        if p.get("type") == "PROGRAMMING"
-                        and isinstance(p.get("contestId"), int)
-                        and p.get("contestId", 0) >= 1400
-                        and isinstance(p.get("rating"), int)
-                        and "*special" not in (p.get("tags") or [])
-                    ]
-                    _CF_PROBLEMSET_CACHE["ts"] = mono_now
-                    _CF_PROBLEMSET_CACHE["data"] = problems
+                cached = parse_leetcode_contests_payload(resp.json(), now=now)
+                _LC_CONTESTS_CACHE["ts"] = mono_now
+                _LC_CONTESTS_CACHE["data"] = cached
         except Exception as exc:
-            logger.warning("拉取 Codeforces 题库失败: %s", exc)
+            logger.warning("拉取 LeetCode 赛程失败: %s", exc)
         finally:
             if owns_client:
                 await active_client.aclose()
 
-    if not problems:
-        return None
+    if not cached:
+        return []
 
-    candidates = [
-        p
-        for p in problems
-        if lo <= p["rating"] <= hi
-        and f"{p['contestId']}-{p['index']}" not in solved
-        and (not force_new or f"{p['contestId']}-{p['index']}" != prev_key)
-    ]
-    if not candidates:
-        candidates = [
-            p for p in problems if lo <= p["rating"] <= hi and f"{p['contestId']}-{p['index']}" not in solved
-        ]
-    if not candidates:
-        return None
-
-    chosen = random.choice(candidates)
-    cid = chosen["contestId"]
-    idx = chosen["index"]
-    result = {
-        "key": f"{cid}-{idx}",
-        "contest_id": cid,
-        "index": idx,
-        "code": f"CF {cid}{idx}",
-        "name": chosen["name"],
-        "rating": chosen["rating"],
-        "tags": (chosen.get("tags") or [])[:3],
-        "url": f"https://codeforces.com/problemset/problem/{cid}/{idx}",
-    }
-    try:
-        set_setting("daily_cf_problem_date", today_iso)
-        set_setting("daily_cf_problem_json", json.dumps(result, ensure_ascii=False))
-    except Exception:
-        pass
-    return result
+    refreshed: list[dict] = []
+    for item in cached:
+        if item["start_ts"] <= now_ts:
+            continue
+        copy_item = dict(item)
+        copy_item["seconds_left"] = max(0, int(item["start_ts"] - now_ts))
+        refreshed.append(copy_item)
+    return refreshed
 
 
 def select_morning_featured_contests(
     cf_contests: list[dict],
     ac_contests: list[dict],
+    lc_contests: list[dict] | None = None,
 ) -> list[dict]:
-    """精选早报最紧迫的 2 场比赛：最近 1 场推荐 CF + 最近 1 场 AtCoder 算法赛（ABC 优先）"""
+    """精选早报最紧迫的 3 场比赛：最近 1 场推荐 CF + 最近 1 场 AtCoder（ABC 优先）+ 最近 1 场 LeetCode"""
     picked: list[dict] = []
     if cf_contests:
         cf_rec = next((c for c in cf_contests if c.get("recommended")), None)
@@ -2439,30 +2588,37 @@ def select_morning_featured_contests(
         ac_abc = next((c for c in ac_contests if c.get("kind") == "abc"), None)
         ac_algo = next((c for c in ac_contests if c.get("kind") in ("abc", "arc", "agc")), None)
         picked.append(ac_abc or ac_algo or ac_contests[0])
+    if lc_contests:
+        picked.append(lc_contests[0])
     picked.sort(key=lambda item: item["start_ts"])
     return picked
 
 
-def format_persona_morning_voice(
-    persona: dict,
-    ac_yesterday: int = 0,
-    prob_rating: int = 900,
-) -> tuple[str, str]:
-    """渲染伴侣早安开场与收尾双段私语（严格零标签、零 Emoji）"""
-    if ac_yesterday > 0:
-        open_tpl = persona.get(
-            "morning_opening_active",
-            DEFAULT_FALLBACK_PERSONA["morning_opening_active"],
-        )
-        opening = open_tpl.format(ac_yesterday=ac_yesterday, prob_rating=prob_rating)
+def _format_lc_stat_lines(lc_summary: dict, show_handle: bool = False) -> list[str]:
+    """格式化 LeetCode 战绩（手机端严格单行不折行）"""
+    h_prefix = f"<code>{html.escape(lc_summary['handle'])}</code> · " if show_handle else ""
+    l_rat = lc_summary.get("rating", 0)
+    total_ac = lc_summary.get("total_ac", 0)
+    easy = lc_summary.get("easy", 0)
+    medium = lc_summary.get("medium", 0)
+    hard = lc_summary.get("hard", 0)
+    streak = lc_summary.get("streak_days", 0)
+
+    lines: list[str] = []
+    if l_rat > 0:
+        badge = f" {html.escape(lc_summary['badge'])}" if lc_summary.get("badge") else ""
+        delta = lc_summary.get("last_delta")
+        d_str = f" {'+' if delta >= 0 else ''}{delta}" if delta is not None else ""
+        lines.append(f"LC  {h_prefix}<b>{l_rat}</b>{badge}{d_str}")
+        detail = f"{total_ac} 题 · 简{easy} 中{medium} 难{hard}"
+        if streak > 0 and total_ac < 1000:
+            detail += f" · 连{streak}天"
+        lines.append(detail)
     else:
-        open_tpl = persona.get(
-            "morning_opening_quiet",
-            DEFAULT_FALLBACK_PERSONA["morning_opening_quiet"],
-        )
-        opening = open_tpl.format(ac_yesterday=ac_yesterday, prob_rating=prob_rating)
-    closing = persona.get("morning_closing", DEFAULT_FALLBACK_PERSONA["morning_closing"])
-    return opening, closing
+        streak_str = f" · 连 {streak} 天" if streak > 0 else ""
+        lines.append(f"LC  {h_prefix}<b>{total_ac}</b> 题{streak_str}")
+        lines.append(f"简 {easy} · 中 {medium} · 难 {hard}")
+    return lines
 
 
 def build_morning_digest_card_html(
@@ -2473,17 +2629,16 @@ def build_morning_digest_card_html(
     cf_summary: dict | None,
     ac_handle: str,
     ac_summary: dict | None,
-    featured_contests: list[dict],
-    daily_problem: dict | None,
-    opening_text: str,
-    closing_text: str,
+    lc_handle: str = "",
+    lc_summary: dict | None = None,
+    featured_contests: list[dict] | None = None,
     is_preview: bool = False,
+    lc_explicitly_off: bool = False,
 ) -> str:
     """
-    06:00 极简清爽双卡片早报（手机端严格单行对齐，零多余废话）：
+    06:00 纯净双卡片早报（无早安私语、无今日一题，手机端严格单行对齐）：
     - 卡片 1：日程 + 节假
-    - 卡片 2：战绩 + 赛程（精确到秒）+ 今日一题
-    - 底部：伴侣早安私语（2 段）
+    - 卡片 2：战绩（CF + AtCoder + LeetCode）+ 赛程（精确到秒）
     """
     weekday_cn = WEEKDAY_CN[now.weekday()]
     preview_badge = " <i>[预览]</i>" if is_preview else ""
@@ -2505,7 +2660,7 @@ def build_morning_digest_card_html(
     cal_sections.append(f"<b>节假</b>\n{h_tag}  {html.escape(h_name)} · {h_short}")
     card_calendar = "<blockquote>" + "\n\n".join(cal_sections) + "</blockquote>"
 
-    # 卡片 2：战绩 / 赛程 / 今日一题（去大标题、去冗余后缀，单行清晰）
+    # 卡片 2：战绩 / 赛程（单行高信噪比，无冗余标签）
     acm_sections: list[str] = []
 
     stat_lines = ["<b>战绩</b>"]
@@ -2543,13 +2698,21 @@ def build_morning_digest_card_html(
         else:
             stat_lines.append("AtCoder  <i>暂未响应</i>")
 
-    if not cf_handle and not ac_handle:
-        stat_lines.append("未绑定 · 发送 <code>/cf 用户名</code> 或 <code>/atcoder 用户名</code>")
+    if lc_handle:
+        if lc_summary and lc_summary.get("ok"):
+            stat_lines.extend(_format_lc_stat_lines(lc_summary, show_handle=False))
+        else:
+            stat_lines.append("LC  <i>暂未响应</i>")
+    elif not lc_explicitly_off and (cf_handle or ac_handle):
+        stat_lines.append("LC  未绑定 · <code>/lc 用户名</code>")
+
+    if not cf_handle and not ac_handle and not lc_handle:
+        stat_lines.append("未绑定 · <code>/cf</code> / <code>/atcoder</code> / <code>/lc</code>")
     acm_sections.append("\n".join(stat_lines))
 
     sched_acm = ["<b>赛程</b>"]
     if featured_contests:
-        for c in featured_contests[:2]:
+        for c in featured_contests[:3]:
             cd_str = format_countdown_exact(c["seconds_left"])
             st_str = c["start_dt"].strftime("%m-%d %H:%M")
             sched_acm.append(
@@ -2560,42 +2723,21 @@ def build_morning_digest_card_html(
         sched_acm.append("近期暂无公开赛")
     acm_sections.append("\n".join(sched_acm))
 
-    prob_lines = ["<b>今日一题</b>"]
-    if daily_problem:
-        p_name = _short_label(daily_problem["name"], 24)
-        prob_lines.append(
-            f'<a href="{daily_problem["url"]}">{html.escape(daily_problem["code"])} · '
-            f'{html.escape(p_name)}</a> · <code>{daily_problem["rating"]}</code>'
-        )
-    else:
-        prob_lines.append("<i>题库暂未响应，可点击换题</i>")
-    acm_sections.append("\n".join(prob_lines))
-
     card_acm = "<blockquote>" + "\n\n".join(acm_sections) + "</blockquote>"
-    return "\n\n".join([header_line, card_calendar, card_acm, opening_text, closing_text])
-
-
-def _get_persona_by_id(persona_id: int | None) -> dict:
-    personas = load_personas()
-    if persona_id is not None:
-        for p in personas:
-            if p.get("id") == persona_id:
-                return p
-    return pick_next_persona()
+    return "\n\n".join([header_line, card_calendar, card_acm])
 
 
 async def build_morning_digest_payload(
     context: ContextTypes.DEFAULT_TYPE | None,
     is_preview: bool = False,
-    persona_id: int | None = None,
-    force_new_problem: bool = False,
     bypass_contest_cache: bool = False,
 ) -> tuple[str, InlineKeyboardMarkup]:
-    """并发聚合日程、节假、CF/AtCoder 战绩、精确到秒赛程与每日一题，返回 (HTML, 按钮键盘)"""
+    """并发聚合日程、节假、CF/AtCoder/LeetCode 战绩与精确到秒赛程，返回 (HTML, 按钮键盘)"""
     now = datetime.now(TIMEZONE)
     http_client = get_http_client(context)
     cf_handle = get_cf_handle()
     ac_handle = get_atcoder_handle()
+    lc_handle = get_leetcode_handle()
 
     cf_user_task = (
         fetch_cf_user_summary(cf_handle, client=http_client, now=now)
@@ -2607,22 +2749,40 @@ async def build_morning_digest_payload(
         if ac_handle
         else asyncio.sleep(0, result=None)
     )
+    lc_user_task = (
+        fetch_leetcode_user_summary(lc_handle, client=http_client)
+        if lc_handle
+        else asyncio.sleep(0, result=None)
+    )
     cf_contests_task = fetch_cf_upcoming_contests(
         client=http_client, user_rating=0, bypass_cache=bypass_contest_cache, now=now
     )
     ac_contests_task = fetch_atcoder_upcoming_contests(
         client=http_client, bypass_cache=bypass_contest_cache, now=now
     )
+    lc_contests_task = fetch_leetcode_upcoming_contests(
+        client=http_client, bypass_cache=bypass_contest_cache, now=now
+    )
 
-    cf_summary, ac_summary, cf_contests_raw, ac_contests = await asyncio.gather(
-        cf_user_task, ac_user_task, cf_contests_task, ac_contests_task
+    (
+        cf_summary,
+        ac_summary,
+        lc_summary,
+        cf_contests_raw,
+        ac_contests,
+        lc_contests,
+    ) = await asyncio.gather(
+        cf_user_task,
+        ac_user_task,
+        lc_user_task,
+        cf_contests_task,
+        ac_contests_task,
+        lc_contests_task,
     )
 
     user_cf_rating = cf_summary["rating"] if (cf_summary and cf_summary.get("ok")) else 0
-    solved_keys = cf_summary["solved_keys"] if (cf_summary and cf_summary.get("ok")) else set()
-    ac_yesterday = cf_summary["ac_yesterday"] if (cf_summary and cf_summary.get("ok")) else 0
 
-    # 用用户真实分数重算 CF 比赛推荐标签与精确到秒倒计时
+    # 用用户真实分数重算 CF 比赛推荐标签与三平台精确到秒倒计时
     now_fresh = datetime.now(TIMEZONE)
     now_ts = now_fresh.timestamp()
     cf_contests: list[dict] = []
@@ -2644,20 +2804,15 @@ async def build_morning_digest_payload(
         item["seconds_left"] = max(0, int(item["start_ts"] - now_ts))
         ac_fresh.append(item)
 
-    daily_problem = await pick_daily_cf_problem(
-        solved_keys=solved_keys,
-        user_rating=user_cf_rating,
-        client=http_client,
-        force_new=force_new_problem,
-        today=now_fresh.date(),
-    )
+    lc_fresh: list[dict] = []
+    for c in lc_contests:
+        if c["start_ts"] <= now_ts:
+            continue
+        item = dict(c)
+        item["seconds_left"] = max(0, int(item["start_ts"] - now_ts))
+        lc_fresh.append(item)
 
-    featured = select_morning_featured_contests(cf_contests, ac_fresh)
-    persona = _get_persona_by_id(persona_id)
-    prob_rating = daily_problem["rating"] if daily_problem else 900
-    opening_text, closing_text = format_persona_morning_voice(
-        persona, ac_yesterday=ac_yesterday, prob_rating=prob_rating
-    )
+    featured = select_morning_featured_contests(cf_contests, ac_fresh, lc_fresh)
 
     card_html = build_morning_digest_card_html(
         now=now_fresh,
@@ -2667,25 +2822,21 @@ async def build_morning_digest_payload(
         cf_summary=cf_summary,
         ac_handle=ac_handle,
         ac_summary=ac_summary,
+        lc_handle=lc_handle,
+        lc_summary=lc_summary,
         featured_contests=featured,
-        daily_problem=daily_problem,
-        opening_text=opening_text,
-        closing_text=closing_text,
         is_preview=is_preview,
+        lc_explicitly_off=is_leetcode_explicitly_unbound(),
     )
 
-    pid = int(persona.get("id", 1))
     pv_flag = 1 if is_preview else 0
     kb = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("刷新倒计时", callback_data=f"m:ref:{pid}:{pv_flag}"),
-                InlineKeyboardButton("换一道题", callback_data=f"m:swap:{pid}:{pv_flag}"),
-            ],
-            [
+                InlineKeyboardButton("刷新倒计时", callback_data=f"m:ref:{pv_flag}"),
                 InlineKeyboardButton("完整赛程", callback_data="p:acm"),
-                InlineKeyboardButton("控制中心", callback_data="p:home"),
             ],
+            [InlineKeyboardButton("控制中心", callback_data="p:home")],
         ]
     )
     return card_html, kb
@@ -2706,15 +2857,16 @@ HELP_TEXT = (
     "<b>NewsFlash 指令与交互指南</b>\n\n"
     "<blockquote>推荐直接发送 <code>/menu</code> 打开控制中心，所有查询、增删、ACM 赛程与早晚报预览均可点击按钮原地完成。</blockquote>\n\n"
     "<b>一、 早报、晚报与周期特刊</b>\n"
-    "• <code>/morning</code> - 预览今日 06:00 早报（日程 + 节假 + ACM 竞赛台）\n"
+    "• <code>/morning</code> - 预览今日 06:00 极简早报（日程 + 节假 + 三平台战绩赛程）\n"
     "• <code>/digest</code>（或 <code>/daily</code>）- 预览今日 22:00 晚报\n"
     "• <code>/weekly</code> - 预览周度特刊（每周日晚自动推送）\n"
     "• <code>/monthly</code> - 预览月度特刊（每月末晚自动推送）\n"
     "• <code>/annual</code> - 预览年度特刊（每年 12 月 31 日晚自动推送）\n\n"
-    "<b>二、 ACM 竞赛台（Codeforces + AtCoder）</b>\n"
-    "• <code>/acm</code> - 打开完整 ACM 战绩与精确到秒赛程面板\n"
+    "<b>二、 竞赛战绩与赛程（CF + AtCoder + LeetCode）</b>\n"
+    "• <code>/acm</code> - 打开三平台实时战绩与精确到秒赛程面板\n"
     "• <code>/cf [Handle|off]</code> - 绑定、查看或解绑 Codeforces 账号\n"
     "• <code>/atcoder [Handle|off]</code> - 绑定、查看或解绑 AtCoder 账号\n"
+    "• <code>/lc [用户名|off]</code> - 绑定、查看或解绑 LeetCode 国际站账号\n"
     "  <i>推荐计分赛开赛前约 30 分钟自动发送温和提醒，绝不刷屏。</i>\n\n"
     "<b>三、 采集与系统运维</b>\n"
     "• <code>/menu</code> - 打开实时控制中心面板\n"
@@ -2745,9 +2897,10 @@ def get_bot_commands() -> list[BotCommand]:
         BotCommand("menu", "控制中心 · 一键管理全部功能"),
         BotCommand("morning", "早报 · 预览今日 06:00 早报"),
         BotCommand("digest", "晚报 · 预览今日 22:00 晚报"),
-        BotCommand("acm", "竞赛 · ACM 战绩与完整赛程"),
+        BotCommand("acm", "竞赛 · 三平台战绩与完整赛程"),
         BotCommand("cf", "竞赛 · 绑定或查看 Codeforces"),
         BotCommand("atcoder", "竞赛 · 绑定或查看 AtCoder"),
+        BotCommand("lc", "竞赛 · 绑定或查看 LeetCode"),
         BotCommand("weekly", "特刊 · 预览周度特刊"),
         BotCommand("monthly", "特刊 · 预览月度特刊"),
         BotCommand("annual", "特刊 · 预览年度特刊"),
@@ -2873,6 +3026,7 @@ def _collect_system_snapshot(context: ContextTypes.DEFAULT_TYPE | None = None) -
         "next_digest_delta": next_digest_delta,
         "cf_handle": get_cf_handle(),
         "atcoder_handle": get_atcoder_handle(),
+        "leetcode_handle": get_leetcode_handle(),
     }
 
 
@@ -2917,7 +3071,9 @@ def build_home_panel(
         acm_parts.append(f"CF <code>{html.escape(snap['cf_handle'])}</code>")
     if snap["atcoder_handle"]:
         acm_parts.append(f"AtCoder <code>{html.escape(snap['atcoder_handle'])}</code>")
-    acm_line = "• ACM 竞赛台：" + (" · ".join(acm_parts) if acm_parts else "未绑定账号")
+    if snap["leetcode_handle"]:
+        acm_parts.append(f"LC <code>{html.escape(snap['leetcode_handle'])}</code>")
+    acm_line = "• 竞赛账号：" + (" · ".join(acm_parts) if acm_parts else "未绑定账号")
 
     engine_short = "WebApp 单页" if is_web_digest_enabled() else "Telegra.ph"
     header = "<b>NewsFlash 控制中心</b>"
@@ -2943,7 +3099,7 @@ def build_home_panel(
                 InlineKeyboardButton("预览今日晚报", callback_data="a:dg:daily"),
             ],
             [
-                InlineKeyboardButton("ACM 竞赛台", callback_data="p:acm"),
+                InlineKeyboardButton("竞赛战绩赛程", callback_data="p:acm"),
                 InlineKeyboardButton("立即抓取刷新", callback_data="a:poll"),
             ],
             [
@@ -2968,11 +3124,12 @@ async def build_acm_panel(
     context: ContextTypes.DEFAULT_TYPE | None = None,
     bypass_cache: bool = False,
 ) -> tuple[str, InlineKeyboardMarkup]:
-    """实时 ACM 竞赛台：战绩、完整近期赛程（精确到秒）与账号一键绑定"""
+    """实时三平台竞赛面板：CF / AtCoder / LeetCode 战绩、完整近期赛程（精确到秒）与账号一键绑定"""
     now = datetime.now(TIMEZONE)
     http_client = get_http_client(context)
     cf_handle = get_cf_handle()
     ac_handle = get_atcoder_handle()
+    lc_handle = get_leetcode_handle()
 
     cf_user_task = (
         fetch_cf_user_summary(cf_handle, client=http_client, now=now)
@@ -2984,25 +3141,37 @@ async def build_acm_panel(
         if ac_handle
         else asyncio.sleep(0, result=None)
     )
+    lc_user_task = (
+        fetch_leetcode_user_summary(lc_handle, client=http_client)
+        if lc_handle
+        else asyncio.sleep(0, result=None)
+    )
     cf_contests_task = fetch_cf_upcoming_contests(
         client=http_client, user_rating=0, bypass_cache=bypass_cache, now=now
     )
     ac_contests_task = fetch_atcoder_upcoming_contests(
         client=http_client, bypass_cache=bypass_cache, now=now
     )
-    cf_summary, ac_summary, cf_contests_raw, ac_contests = await asyncio.gather(
-        cf_user_task, ac_user_task, cf_contests_task, ac_contests_task
+    lc_contests_task = fetch_leetcode_upcoming_contests(
+        client=http_client, bypass_cache=bypass_cache, now=now
+    )
+    (
+        cf_summary,
+        ac_summary,
+        lc_summary,
+        cf_contests_raw,
+        ac_contests,
+        lc_contests,
+    ) = await asyncio.gather(
+        cf_user_task,
+        ac_user_task,
+        lc_user_task,
+        cf_contests_task,
+        ac_contests_task,
+        lc_contests_task,
     )
 
     user_cf_rating = cf_summary["rating"] if (cf_summary and cf_summary.get("ok")) else 0
-    solved_keys = cf_summary["solved_keys"] if (cf_summary and cf_summary.get("ok")) else set()
-    daily_problem = await pick_daily_cf_problem(
-        solved_keys=solved_keys,
-        user_rating=user_cf_rating,
-        client=http_client,
-        force_new=False,
-        today=now.date(),
-    )
 
     now_fresh = datetime.now(TIMEZONE)
     now_ts = now_fresh.timestamp()
@@ -3017,6 +3186,12 @@ async def build_acm_panel(
         item["seconds_left"] = max(0, int(item["start_ts"] - now_ts))
         all_upcoming.append(item)
     for c in ac_contests:
+        if c["start_ts"] <= now_ts:
+            continue
+        item = dict(c)
+        item["seconds_left"] = max(0, int(item["start_ts"] - now_ts))
+        all_upcoming.append(item)
+    for c in lc_contests:
         if c["start_ts"] <= now_ts:
             continue
         item = dict(c)
@@ -3060,14 +3235,13 @@ async def build_acm_panel(
     else:
         acc_lines.append("AtCoder  未绑定（<code>/atcoder 用户名</code>）")
 
-    if daily_problem:
-        p_name = _short_label(daily_problem["name"], 24)
-        acc_lines.append("")
-        acc_lines.append("<b>今日一题</b>")
-        acc_lines.append(
-            f'<a href="{daily_problem["url"]}">{html.escape(daily_problem["code"])} · '
-            f'{html.escape(p_name)}</a> · <code>{daily_problem["rating"]}</code>'
-        )
+    if lc_handle:
+        if lc_summary and lc_summary.get("ok"):
+            acc_lines.extend(_format_lc_stat_lines(lc_summary, show_handle=True))
+        else:
+            acc_lines.append(f"LC  <code>{html.escape(lc_handle)}</code> · <i>暂未响应</i>")
+    else:
+        acc_lines.append("LC  未绑定（<code>/lc 用户名</code>）")
 
     card_acc = "<blockquote>" + "\n".join(acc_lines) + "</blockquote>"
 
@@ -3091,8 +3265,9 @@ async def build_acm_panel(
         f"{card_sched}"
     )
 
-    cf_btn_lbl = "换绑 CF 账号" if cf_handle else "绑定 CF 账号"
+    cf_btn_lbl = "换绑 CF" if cf_handle else "绑定 CF"
     ac_btn_lbl = "换绑 AtCoder" if ac_handle else "绑定 AtCoder"
+    lc_btn_lbl = "换绑 LeetCode" if lc_handle else "绑定 LeetCode"
     kb = InlineKeyboardMarkup(
         [
             [
@@ -3100,10 +3275,13 @@ async def build_acm_panel(
                 InlineKeyboardButton(ac_btn_lbl, callback_data="i:bind_ac"),
             ],
             [
-                InlineKeyboardButton("预览今日早报", callback_data="a:morning"),
+                InlineKeyboardButton(lc_btn_lbl, callback_data="i:bind_lc"),
                 InlineKeyboardButton("刷新倒计时", callback_data="p:acm"),
             ],
-            [InlineKeyboardButton("返回控制中心", callback_data="p:home")],
+            [
+                InlineKeyboardButton("预览今日早报", callback_data="a:morning"),
+                InlineKeyboardButton("控制中心", callback_data="p:home"),
+            ],
         ]
     )
     return text, kb
@@ -3469,6 +3647,8 @@ def build_status_text(context: ContextTypes.DEFAULT_TYPE | None = None) -> str:
         acm_parts.append(f"CF <code>{html.escape(snap['cf_handle'])}</code>")
     if snap["atcoder_handle"]:
         acm_parts.append(f"AtCoder <code>{html.escape(snap['atcoder_handle'])}</code>")
+    if snap["leetcode_handle"]:
+        acm_parts.append(f"LC <code>{html.escape(snap['leetcode_handle'])}</code>")
     acm_status = " · ".join(acm_parts) if acm_parts else "尚未绑定"
 
     lines = [
@@ -4480,7 +4660,7 @@ async def handle_pending_text_input(update: Update, context: ContextTypes.DEFAUL
         if handle_in.lower() in ("off", "unbind", "解绑", "none"):
             _clear_pending(context)
             set_cf_handle("")
-            kb = InlineKeyboardMarkup([[InlineKeyboardButton("返回 ACM 竞赛台", callback_data="p:acm")]])
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("返回竞赛面板", callback_data="p:acm")]])
             await update.effective_message.reply_text("已解绑 Codeforces 账号。", reply_markup=kb)
             return
         if not is_valid_oj_handle(handle_in):
@@ -4499,7 +4679,7 @@ async def handle_pending_text_input(update: Update, context: ContextTypes.DEFAUL
         if handle_in.lower() in ("off", "unbind", "解绑", "none"):
             _clear_pending(context)
             set_atcoder_handle("")
-            kb = InlineKeyboardMarkup([[InlineKeyboardButton("返回 ACM 竞赛台", callback_data="p:acm")]])
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("返回竞赛面板", callback_data="p:acm")]])
             await update.effective_message.reply_text("已解绑 AtCoder 账号。", reply_markup=kb)
             return
         if not is_valid_oj_handle(handle_in):
@@ -4511,6 +4691,25 @@ async def handle_pending_text_input(update: Update, context: ContextTypes.DEFAUL
             return
         _clear_pending(context)
         await _execute_bind_atcoder(update.effective_message, context, handle_in)
+        return
+
+    if action_type == "bind_lc":
+        handle_in = raw_text.split()[0].strip()
+        if handle_in.lower() in ("off", "unbind", "解绑", "none"):
+            _clear_pending(context)
+            set_leetcode_handle("")
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("返回竞赛面板", callback_data="p:acm")]])
+            await update.effective_message.reply_text("已解绑 LeetCode 账号。", reply_markup=kb)
+            return
+        if not is_valid_oj_handle(handle_in):
+            cancel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("取消并返回", callback_data="i:cancel:acm")]])
+            await update.effective_message.reply_text(
+                "LeetCode 用户名格式有误（仅支持英文、数字、下划线、点或短横线），请重新发送：",
+                reply_markup=cancel_kb,
+            )
+            return
+        _clear_pending(context)
+        await _execute_bind_leetcode(update.effective_message, context, handle_in)
         return
 
 
@@ -4788,7 +4987,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             "<i>5 分钟内有效。</i>"
         )
         kb = InlineKeyboardMarkup(
-            [[InlineKeyboardButton("取消并返回 ACM 竞赛台", callback_data="i:cancel:acm")]]
+            [[InlineKeyboardButton("取消并返回竞赛面板", callback_data="i:cancel:acm")]]
         )
         await _edit_panel(query, text, kb)
         return
@@ -4806,7 +5005,25 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             "<i>5 分钟内有效。</i>"
         )
         kb = InlineKeyboardMarkup(
-            [[InlineKeyboardButton("取消并返回 ACM 竞赛台", callback_data="i:cancel:acm")]]
+            [[InlineKeyboardButton("取消并返回竞赛面板", callback_data="i:cancel:acm")]]
+        )
+        await _edit_panel(query, text, kb)
+        return
+
+    if data == "i:bind_lc":
+        _set_pending(context, "bind_lc")
+        cur_lc = get_leetcode_handle()
+        cur_hint = f"当前已绑定：<code>{html.escape(cur_lc)}</code>\n\n" if cur_lc else ""
+        text = (
+            "<b>绑定 LeetCode 国际站账号</b>\n\n"
+            f"{cur_hint}"
+            "请直接发送你的 LeetCode <b>用户名</b>（即个人主页 <code>leetcode.com/u/后面的名字</code>）：\n"
+            "• 绑定或换绑：直接发送用户名\n"
+            "• 解除绑定：发送 <code>off</code>\n\n"
+            "<i>5 分钟内有效。</i>"
+        )
+        kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("取消并返回竞赛面板", callback_data="i:cancel:acm")]]
         )
         await _edit_panel(query, text, kb)
         return
@@ -4838,24 +5055,18 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         await _edit_panel(query, text, kb, toast="已取消输入")
         return
 
-    # ---- 早报原地交互（刷新精确到秒倒计时 / 换一道今日阶梯题） ----
-    if (
-        len(parts) == 4
-        and parts[0] == "m"
-        and parts[1] in ("ref", "swap")
-        and parts[2].isdigit()
-        and parts[3] in ("0", "1")
+    # ---- 早报原地刷新（兼容新版 m:ref:<pv> 与历史消息 m:ref/swap:<pid>:<pv>） ----
+    if parts[0] == "m" and (
+        (len(parts) == 3 and parts[1] == "ref" and parts[2] in ("0", "1"))
+        or (len(parts) == 4 and parts[1] in ("ref", "swap") and parts[3] in ("0", "1"))
     ):
         _clear_pending(context)
-        action_m = parts[1]
-        pid = int(parts[2])
-        is_pv = parts[3] == "1"
-        await query.answer("正在为主人换一道新题..." if action_m == "swap" else "正在刷新精确到秒倒计时...")
+        is_pv = parts[-1] == "1"
+        toast_txt = "今日一题已移除，已刷新早报" if parts[1] == "swap" else "正在刷新精确到秒倒计时..."
+        await query.answer(toast_txt)
         text, kb = await build_morning_digest_payload(
             context,
             is_preview=is_pv,
-            persona_id=pid,
-            force_new_problem=(action_m == "swap"),
             bypass_contest_cache=False,
         )
         try:
@@ -7000,8 +7211,6 @@ async def send_morning_digest(
     card_html, kb = await build_morning_digest_payload(
         context,
         is_preview=is_preview,
-        persona_id=None,
-        force_new_problem=False,
         bypass_contest_cache=not is_preview,
     )
     await context.bot.send_message(
@@ -7032,9 +7241,10 @@ async def job_contest_reminders(context: ContextTypes.DEFAULT_TYPE) -> None:
         except Exception:
             pass
 
-    cf_contests, ac_contests = await asyncio.gather(
+    cf_contests, ac_contests, lc_contests = await asyncio.gather(
         fetch_cf_upcoming_contests(client=http_client, user_rating=user_cf_rating, now=now),
         fetch_atcoder_upcoming_contests(client=http_client, now=now),
+        fetch_leetcode_upcoming_contests(client=http_client, now=now),
     )
 
     min_sec = max(600, (CONTEST_REMINDER_MINUTES - 15) * 60)
@@ -7042,7 +7252,7 @@ async def job_contest_reminders(context: ContextTypes.DEFAULT_TYPE) -> None:
 
     candidates = [
         c
-        for c in (cf_contests + ac_contests)
+        for c in (cf_contests + ac_contests + lc_contests)
         if c.get("recommended") and min_sec <= c["seconds_left"] <= max_sec
     ]
     if not candidates:
@@ -7074,7 +7284,7 @@ async def job_contest_reminders(context: ContextTypes.DEFAULT_TYPE) -> None:
             [
                 [
                     InlineKeyboardButton("前往赛场 / 报名", url=c["url"]),
-                    InlineKeyboardButton("ACM 竞赛台", callback_data="p:acm"),
+                    InlineKeyboardButton("竞赛面板", callback_data="p:acm"),
                 ]
             ]
         )
@@ -7119,7 +7329,7 @@ async def cmd_acm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await auth_check(update):
         return
     _clear_pending(context)
-    status_msg = await update.effective_message.reply_text("正在拉取 Codeforces 与 AtCoder 实时战绩与赛程...")
+    status_msg = await update.effective_message.reply_text("正在拉取 Codeforces / AtCoder / LeetCode 实时战绩与赛程...")
     text, kb = await build_acm_panel(context, bypass_cache=True)
     await status_msg.edit_text(
         text,
@@ -7148,19 +7358,17 @@ async def _execute_bind_cf(
 
     canon = summary["handle"]
     set_cf_handle(canon)
-    # 换绑账号后清掉当日阶梯题缓存，以便按新账号分数段重新选题
-    set_setting("daily_cf_problem_date", "")
 
     rat_str = (
         f"<b>{summary['rating']}</b>（{html.escape(summary['rank_cn'])} · 最高 {summary['max_rating']}）"
         if summary["rating"] > 0
-        else "<b>Unrated</b>（新人起步）"
+        else "<b>Unrated</b>"
     )
     kb = InlineKeyboardMarkup(
         [
             [
                 InlineKeyboardButton("立即预览早报", callback_data="a:morning"),
-                InlineKeyboardButton("ACM 竞赛台", callback_data="p:acm"),
+                InlineKeyboardButton("竞赛面板", callback_data="p:acm"),
             ]
         ]
     )
@@ -7170,7 +7378,7 @@ async def _execute_bind_cf(
         f"• 当前分数：{rat_str}\n"
         f"• 昨日 AC：<code>{summary['ac_yesterday']}</code> 题 · 连续刷题：<code>{summary['streak_days']}</code> 天\n"
         f"• 近期累计 AC：<code>{summary['total_ac']}</code> 题</blockquote>\n\n"
-        f"<i>每日 {MORNING_DIGEST_HOUR:02d}:{MORNING_DIGEST_MINUTE:02d} 早报将自动播报分数、比赛倒计时并为你挑选专属阶梯题。</i>",
+        f"<i>每日 {MORNING_DIGEST_HOUR:02d}:{MORNING_DIGEST_MINUTE:02d} 早报将自动播报分数与比赛倒计时。</i>",
         parse_mode=ParseMode.HTML,
         reply_markup=kb,
         link_preview_options=LinkPreviewOptions(is_disabled=True),
@@ -7201,13 +7409,13 @@ async def _execute_bind_atcoder(
     rat_str = (
         f"<b>{summary['rating']}</b>（{html.escape(summary['tier'])} · 最高 {summary['max_rating']} · 计分 {summary['contest_count']} 场）"
         if summary["rating"] > 0
-        else "<b>Unrated</b>（新人起步）"
+        else "<b>Unrated</b>"
     )
     kb = InlineKeyboardMarkup(
         [
             [
                 InlineKeyboardButton("立即预览早报", callback_data="a:morning"),
-                InlineKeyboardButton("ACM 竞赛台", callback_data="p:acm"),
+                InlineKeyboardButton("竞赛面板", callback_data="p:acm"),
             ]
         ]
     )
@@ -7250,6 +7458,82 @@ async def cmd_cf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
     await _execute_bind_cf(update.effective_message, context, arg)
+
+
+async def _execute_bind_leetcode(
+    message,
+    context: ContextTypes.DEFAULT_TYPE,
+    handle: str,
+) -> None:
+    msg = await message.reply_text(
+        f"正在校验 LeetCode 国际站账号 <code>{html.escape(handle)}</code>...",
+        parse_mode=ParseMode.HTML,
+    )
+    summary = await fetch_leetcode_user_summary(handle, client=get_http_client(context))
+    if not summary.get("ok"):
+        await msg.edit_text(
+            f"绑定 LeetCode 失败。\n\n原因：<code>{html.escape(summary.get('error') or '未知错误')}</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    canon = summary["handle"]
+    set_leetcode_handle(canon)
+    if summary["rating"] > 0:
+        badge_txt = f" · {html.escape(summary['badge'])}" if summary.get("badge") else ""
+        rat_str = f"<b>{summary['rating']}</b>（最高 {summary['max_rating']}{badge_txt} · 参赛 {summary['contest_count']} 场）"
+    else:
+        rat_str = "<b>Unrated</b>"
+
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("立即预览早报", callback_data="a:morning"),
+                InlineKeyboardButton("竞赛面板", callback_data="p:acm"),
+            ]
+        ]
+    )
+    await msg.edit_text(
+        "<b>LeetCode 国际站账号已绑定</b>\n\n"
+        f"<blockquote>• 用户名：<code>{html.escape(canon)}</code>\n"
+        f"• 竞赛分数：{rat_str}\n"
+        f"• 已刷题目：<b>{summary['total_ac']}</b> 题（简 {summary['easy']} · 中 {summary['medium']} · 难 {summary['hard']}）\n"
+        f"• 连续打卡：<code>{summary['streak_days']}</code> 天</blockquote>\n\n"
+        f"<i>每日 {MORNING_DIGEST_HOUR:02d}:{MORNING_DIGEST_MINUTE:02d} 早报与赛前提醒将同步追踪你的 LeetCode 数据与周赛 / 双周赛。</i>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
+
+
+async def cmd_leetcode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
+    _clear_pending(context)
+    if not context.args:
+        cur = get_leetcode_handle()
+        if not cur:
+            await update.effective_message.reply_text(
+                "尚未绑定 LeetCode 国际站账号。\n\n"
+                "请发送：<code>/lc 你的用户名</code>\n"
+                "<i>即个人主页 leetcode.com/u/ 后面的英文用户名。</i>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        await _execute_bind_leetcode(update.effective_message, context, cur)
+        return
+
+    arg = context.args[0].strip()
+    if arg.lower() in ("off", "unbind", "解绑", "none"):
+        set_leetcode_handle("")
+        await update.effective_message.reply_text("已解绑 LeetCode 账号。")
+        return
+    if not is_valid_oj_handle(arg):
+        await update.effective_message.reply_text(
+            "LeetCode 用户名格式有误（仅支持英文、数字、下划线、点或短横线），请核对后重试。"
+        )
+        return
+    await _execute_bind_leetcode(update.effective_message, context, arg)
 
 
 async def cmd_atcoder(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -7411,6 +7695,8 @@ def main() -> None:
     app.add_handler(CommandHandler("cf", cmd_cf))
     app.add_handler(CommandHandler("atcoder", cmd_atcoder))
     app.add_handler(CommandHandler("ac", cmd_atcoder))
+    app.add_handler(CommandHandler("lc", cmd_leetcode))
+    app.add_handler(CommandHandler("leetcode", cmd_leetcode))
 
     app.add_handler(CommandHandler("digest", cmd_digest))
     app.add_handler(CommandHandler("daily", cmd_digest))
