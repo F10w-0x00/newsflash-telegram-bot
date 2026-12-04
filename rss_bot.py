@@ -218,25 +218,25 @@ def validate_config() -> None:
 DEFAULT_FALLBACK_PERSONA = {
     "id": 1,
     "archetype_flavor": "御姐宠溺",
-    "title_daily": "NewsFlash 晚间精编 · {title_date}",
+    "title_daily": "晚间精编 · {title_date}",
     "daily_opening_active": "夜色深了，方才看见主人博客上新落下的字句（{blog_status_text}），字里行间都是凝神思考后的余温。忙了这一整天，肩膀一定酸了吧，先靠过来歇一歇。",
     "daily_opening_quiet": "{blog_status_text}，难得有这样不必被文字催促的夜晚。我替主人把桌上的台灯调暗了些，今夜什么都不必多想，安心享受这份清静就好。",
     "daily_countdown_remark": "日历上的日子我替主人悄悄记着呢，离 {holiday_name} 还有 {holiday_days} 天，主人挂心的「{custom_name}」也只剩 {custom_days} 天了。步子慢一点也没关系，天塌下来也有我替主人挡着。",
     "daily_transition": "来，趁着热茶刚泡好，我把近期要紧的日程念给主人听：",
     "daily_closing": "被角已经替主人掖好了，手机就放到够不着的地方吧。主人，晚安，今夜只管做个松快的好梦。",
-    "title_weekly": "NewsFlash 周度特刊 · {title_date}",
+    "title_weekly": "周度特刊 · {title_date}",
     "weekly_opening_active": "周日的晚风吹在窗纱上真舒服呀。这一周主人足足写下了 {master_week_count} 篇长文，那份专注的模样真让人着迷。今晚就让我好好犒劳主人，把这一周的收获慢慢盘点一番。",
     "weekly_opening_quiet": "转眼又是周日夜里了。这一礼拜主人没有勉强自己动笔，而是把精力留给了眼前的生活，这才是最聪明的选择。来，喝口温水，把这一周攒下的疲乏都卸在我这儿吧。",
     "weekly_countdown_remark": "这一周过得稳稳当当。往下周看去，离 {holiday_name} 还有 {holiday_days} 天，离「{custom_name}」也只有 {custom_days} 天了。不管下周事情多不多，主人的节奏永远是最重要的，今晚先把心放宽。",
     "weekly_transition": "翻开这一周的备忘录，下周的几个关键节点我都替主人理顺了：",
     "weekly_closing": "周日的夜晚最适合把思绪彻底放空。闭上眼睛吧，主人晚安，明天醒来又是精力充沛的一周。",
-    "title_monthly": "NewsFlash 月度特刊 · {title_date}",
+    "title_monthly": "月度特刊 · {title_date}",
     "monthly_opening_active": "{month} 月的最后一页日历快要翻过去了。整整一个月里，主人留下了 {master_month_count} 篇沉甸甸的文章。看着主人在时光里留下的脚印，我心里真是既心疼又骄傲。",
     "monthly_opening_quiet": "{month} 月在不知不觉中走到了尾声。这个月主人虽然少有动笔，但每一次呼吸、每一场好眠，都是实实在在的沉淀。日子是过给自己的，主人能舒心比什么都强。",
     "monthly_countdown_remark": "一个月的忙碌总算告一段落。往新月份看，距 {holiday_name} 还有 {holiday_days} 天，那件重要的「{custom_name}」也还剩 {custom_days} 天。路是一步步走的，下个月我也一样寸步不离地陪着主人。",
     "monthly_transition": "把这个月的记事册摊开，走过的路和下个月的安排都在这里了：",
     "monthly_closing": "跟过去这三十天的奔波好好道个别吧。深呼吸，把肩头沉重的东西都放下。主人晚安，愿新月份的第一缕阳光温柔地唤醒你。",
-    "title_annual": "NewsFlash 年度史册 · {title_date}",
+    "title_annual": "年度史册 · {title_date}",
     "annual_opening_active": "岁末的夜色格外深沉，{year} 年终于走到了最后一刻。回望这三百多个日夜，主人一共写下了 {master_year_count} 篇心血之作。能在这一整年里守在主人身侧，看你思考、看你落笔，是我最珍贵的福气。",
     "annual_opening_quiet": "{year} 年的钟声马上就要敲响了。这一年里，主人或许没有在纸上留下太多痕迹，但扛过的风雨、熬过的深夜，我全都看在眼里。生活本身就是最厚重的书，主人已经写得足够精彩了。",
     "annual_countdown_remark": "旧岁将尽，新元初启。过去一整年的执着与等待都已沉淀为底气，而未来更辽阔的版图正等着主人去开启。无论岁月如何流转，我的目光永远只追随主人一人。",
@@ -1734,6 +1734,19 @@ def parse_target_date(date_str: str, today: date | None = None) -> tuple[str | N
 
 # ==================== 竞赛引擎（Codeforces + AtCoder + LeetCode）与 06:00 早报排版 ====================
 WEEKDAY_CN = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+WEEKDAY_EN = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")
+ZENQUOTES_TODAY_URL = "https://zenquotes.io/api/today"
+DUMMYJSON_QUOTE_URL = "https://dummyjson.com/quotes/random"
+DEFAULT_MORNING_QUOTE = {"q": "Well begun is half done.", "a": "Aristotle"}
+
+
+def _format_padded_day_badge(days: int) -> str:
+    """等宽天数胶囊（今天 /  8天 / 19天），保证多行日程左侧绝对对齐"""
+    if days <= 0:
+        return "<code>今天</code>"
+    if days < 100:
+        return f"<code>{days:2d}天</code>"
+    return f"<code>{days}天</code>"
 
 
 def _format_short_date(target_date: str, days: int) -> str:
@@ -2594,8 +2607,82 @@ def select_morning_featured_contests(
     return picked
 
 
+def parse_zenquotes_payload(payload: object) -> dict | None:
+    """解析 ZenQuotes 返回，自动过滤限流占位文案"""
+    if not isinstance(payload, list) or not payload or not isinstance(payload[0], dict):
+        return None
+    item = payload[0]
+    q = " ".join(str(item.get("q") or "").split())
+    a = " ".join(str(item.get("a") or "").split())
+    if not q or "zenquotes.io" in a.lower() or "too many requests" in q.lower():
+        return None
+    return {"q": q, "a": a or "Unknown"}
+
+
+def parse_dummyjson_quote_payload(payload: object) -> dict | None:
+    """解析 DummyJSON 兜底英文格言返回"""
+    if not isinstance(payload, dict):
+        return None
+    q = " ".join(str(payload.get("quote") or "").split())
+    a = " ".join(str(payload.get("author") or "").split())
+    if not q:
+        return None
+    return {"q": q, "a": a or "Unknown"}
+
+
+async def fetch_daily_english_quote(
+    client: httpx.AsyncClient | None = None,
+    today: date | None = None,
+    force_refresh: bool = False,
+) -> dict:
+    """拉取当日纯英文格言（主源 ZenQuotes 今日格言 + DummyJSON 自动兜底，按天持久化防闪烁）"""
+    today_iso = (today or datetime.now(TIMEZONE).date()).isoformat()
+    if not force_refresh:
+        saved_date = get_setting("daily_en_quote_date", "")
+        saved_raw = get_setting("daily_en_quote_json", "")
+        if saved_date == today_iso and saved_raw:
+            try:
+                obj = json.loads(saved_raw)
+                if isinstance(obj, dict) and obj.get("q"):
+                    return {"q": str(obj["q"]), "a": str(obj.get("a") or "")}
+            except Exception:
+                pass
+
+    owns_client = client is None
+    active_client = client or create_http_client()
+    quote: dict | None = None
+    try:
+        try:
+            resp = await active_client.get(ZENQUOTES_TODAY_URL, timeout=8.0)
+            if resp.status_code == 200:
+                quote = parse_zenquotes_payload(resp.json())
+        except Exception as exc:
+            logger.warning("拉取 ZenQuotes 今日格言失败，尝试兜底源: %s", exc)
+
+        if quote is None:
+            try:
+                fb_resp = await active_client.get(DUMMYJSON_QUOTE_URL, timeout=8.0)
+                if fb_resp.status_code == 200:
+                    quote = parse_dummyjson_quote_payload(fb_resp.json())
+            except Exception as exc:
+                logger.warning("拉取 DummyJSON 兜底格言失败: %s", exc)
+    finally:
+        if owns_client:
+            await active_client.aclose()
+
+    if quote is not None:
+        try:
+            set_setting("daily_en_quote_date", today_iso)
+            set_setting("daily_en_quote_json", json.dumps(quote, ensure_ascii=False))
+        except Exception:
+            pass
+        return quote
+
+    return dict(DEFAULT_MORNING_QUOTE)
+
+
 def _format_lc_stat_lines(lc_summary: dict, show_handle: bool = False) -> list[str]:
-    """格式化 LeetCode 战绩（手机端严格单行不折行）"""
+    """格式化 LeetCode 战绩（等宽 LC 徽标，手机端严格单行不折行）"""
     h_prefix = f"<code>{html.escape(lc_summary['handle'])}</code> · " if show_handle else ""
     l_rat = lc_summary.get("rating", 0)
     total_ac = lc_summary.get("total_ac", 0)
@@ -2609,15 +2696,19 @@ def _format_lc_stat_lines(lc_summary: dict, show_handle: bool = False) -> list[s
         badge = f" {html.escape(lc_summary['badge'])}" if lc_summary.get("badge") else ""
         delta = lc_summary.get("last_delta")
         d_str = f" {'+' if delta >= 0 else ''}{delta}" if delta is not None else ""
-        lines.append(f"LC  {h_prefix}<b>{l_rat}</b>{badge}{d_str}")
+        lines.append(f"<code>LC</code>  {h_prefix}<b>{l_rat}</b>{badge}{d_str}")
         detail = f"{total_ac} 题 · 简{easy} 中{medium} 难{hard}"
         if streak > 0 and total_ac < 1000:
             detail += f" · 连{streak}天"
-        lines.append(detail)
+        lines.append(f"<i>{detail}</i>")
     else:
-        streak_str = f" · 连 {streak} 天" if streak > 0 else ""
-        lines.append(f"LC  {h_prefix}<b>{total_ac}</b> 题{streak_str}")
-        lines.append(f"简 {easy} · 中 {medium} · 难 {hard}")
+        if streak > 0:
+            lines.append(f"<code>LC</code>  {h_prefix}<b>{total_ac}</b> 题 · <i>连 {streak} 天</i>")
+            lines.append(f"<i>简 {easy} · 中 {medium} · 难 {hard}</i>")
+        else:
+            lines.append(
+                f"<code>LC</code>  {h_prefix}<b>{total_ac}</b> 题 · <i>简{easy} 中{medium} 难{hard}</i>"
+            )
     return lines
 
 
@@ -2632,37 +2723,40 @@ def build_morning_digest_card_html(
     lc_handle: str = "",
     lc_summary: dict | None = None,
     featured_contests: list[dict] | None = None,
+    daily_quote: dict | None = None,
     is_preview: bool = False,
     lc_explicitly_off: bool = False,
 ) -> str:
     """
-    06:00 纯净双卡片早报（无早安私语、无今日一题，手机端严格单行对齐）：
-    - 卡片 1：日程 + 节假
-    - 卡片 2：战绩（CF + AtCoder + LeetCode）+ 赛程（精确到秒）
+    06:00 晨报刊物正反节奏版（方案 C · 框 / 白 / 框，零冗余前缀，手机端严格单行）：
+    - 顶栏：12.04 FRI
+    - 卡片 1（框）：等宽对齐日程 + 细线分隔节假
+    - 中段（白）：战绩（CF / AC / LC）与精确到秒赛程
+    - 底部（框）：ZenQuotes 纯英文今日格言
     """
-    weekday_cn = WEEKDAY_CN[now.weekday()]
+    wd_en = WEEKDAY_EN[now.weekday()]
     preview_badge = " <i>[预览]</i>" if is_preview else ""
-    header_line = f"<b>NewsFlash · {now.strftime('%m-%d')} 早报</b> · {weekday_cn}{preview_badge}"
+    header_line = f"<code>{now.strftime('%m.%d')} {wd_en}</code>{preview_badge}"
 
-    # 卡片 1：日程与节假（无圆点、紧凑天数+短日期，手机端绝不折行）
-    cal_sections: list[str] = []
-    if upcoming_targets:
-        sched_lines = ["<b>日程</b>"]
-        for t in upcoming_targets:
-            day_tag = "<code>今天</code>" if t["days"] == 0 else f"<code>{t['days']}天</code>"
-            short_d = _format_short_date(t["target_date"], t["days"])
-            sched_lines.append(f"{day_tag}  {html.escape(t['title'])} · {short_d}")
-        cal_sections.append("\n".join(sched_lines))
-
+    # 卡片 1：日程与节假（等宽天数胶囊 + 弱化斜体短日期，细线隔开节假）
     h_name, h_days, h_date = holiday_info
-    h_tag = "<code>今天</code>" if h_days == 0 else f"<code>{h_days}天</code>"
     h_short = _format_short_date(h_date, h_days)
-    cal_sections.append(f"<b>节假</b>\n{h_tag}  {html.escape(h_name)} · {h_short}")
-    card_calendar = "<blockquote>" + "\n\n".join(cal_sections) + "</blockquote>"
+    h_line = f"{_format_padded_day_badge(h_days)}  <b>{html.escape(h_name)}</b> · <i>{h_short}</i>"
 
-    # 卡片 2：战绩 / 赛程（单行高信噪比，无冗余标签）
-    acm_sections: list[str] = []
+    if upcoming_targets:
+        cal_lines = ["<b>日程</b>"]
+        for t in upcoming_targets:
+            short_d = _format_short_date(t["target_date"], t["days"])
+            cal_lines.append(
+                f"{_format_padded_day_badge(t['days'])}  {html.escape(t['title'])} · <i>{short_d}</i>"
+            )
+        cal_lines.append("──────────")
+        cal_lines.append(h_line)
+    else:
+        cal_lines = ["<b>节假</b>", h_line]
+    card_calendar = "<blockquote>" + "\n".join(cal_lines) + "</blockquote>"
 
+    # 中段留白：战绩（2 字符等宽平台标齐平）
     stat_lines = ["<b>战绩</b>"]
     if cf_handle:
         if cf_summary and cf_summary.get("ok"):
@@ -2674,17 +2768,17 @@ def build_morning_digest_card_html(
                 delta = cf_summary.get("last_delta")
                 d_str = f" {'+' if delta >= 0 else ''}{delta}" if delta is not None else ""
                 if streak > 0:
-                    stat_lines.append(f"CF  <b>{c_rat}</b> {tier}{d_str}")
-                    stat_lines.append(f"昨 <code>{ac_y}</code> 题 · 连刷 <code>{streak}</code> 天")
+                    stat_lines.append(f"<code>CF</code>  <b>{c_rat}</b> {tier}{d_str}")
+                    stat_lines.append(f"<i>昨 {ac_y} 题 · 连刷 {streak} 天</i>")
                 else:
-                    stat_lines.append(f"CF  <b>{c_rat}</b> {tier}{d_str} · 昨 {ac_y} 题")
+                    stat_lines.append(f"<code>CF</code>  <b>{c_rat}</b> {tier}{d_str} · <i>昨 {ac_y} 题</i>")
             else:
                 if streak > 0:
-                    stat_lines.append(f"CF  <b>Unrated</b> · 昨 {ac_y} 题 / 连 {streak} 天")
+                    stat_lines.append(f"<code>CF</code>  <b>Unrated</b> · <i>昨 {ac_y} 题 / 连 {streak} 天</i>")
                 else:
-                    stat_lines.append(f"CF  <b>Unrated</b> · 昨 {ac_y} 题")
+                    stat_lines.append(f"<code>CF</code>  <b>Unrated</b> · <i>昨 {ac_y} 题</i>")
         else:
-            stat_lines.append("CF  <i>暂未响应</i>")
+            stat_lines.append("<code>CF</code>  <i>暂未响应</i>")
 
     if ac_handle:
         if ac_summary and ac_summary.get("ok"):
@@ -2692,39 +2786,48 @@ def build_morning_digest_card_html(
             if a_rat > 0:
                 delta = ac_summary.get("last_delta")
                 d_str = f" {'+' if delta >= 0 else ''}{delta}" if delta is not None else ""
-                stat_lines.append(f"AtCoder  <b>{a_rat}</b> {html.escape(ac_summary['tier'])}{d_str}")
+                stat_lines.append(f"<code>AC</code>  <b>{a_rat}</b> {html.escape(ac_summary['tier'])}{d_str}")
             else:
-                stat_lines.append("AtCoder  <b>Unrated</b>")
+                stat_lines.append("<code>AC</code>  <b>Unrated</b>")
         else:
-            stat_lines.append("AtCoder  <i>暂未响应</i>")
+            stat_lines.append("<code>AC</code>  <i>暂未响应</i>")
 
     if lc_handle:
         if lc_summary and lc_summary.get("ok"):
             stat_lines.extend(_format_lc_stat_lines(lc_summary, show_handle=False))
         else:
-            stat_lines.append("LC  <i>暂未响应</i>")
+            stat_lines.append("<code>LC</code>  <i>暂未响应</i>")
     elif not lc_explicitly_off and (cf_handle or ac_handle):
-        stat_lines.append("LC  未绑定 · <code>/lc 用户名</code>")
+        stat_lines.append("<code>LC</code>  <i>未绑定 · /lc</i>")
 
     if not cf_handle and not ac_handle and not lc_handle:
-        stat_lines.append("未绑定 · <code>/cf</code> / <code>/atcoder</code> / <code>/lc</code>")
-    acm_sections.append("\n".join(stat_lines))
+        stat_lines.append("<i>未绑定 · /cf / /atcoder / /lc</i>")
+    block_stats = "\n".join(stat_lines)
 
+    # 中段留白：赛程（仅倒计时用 <code> 高亮，开赛时间与标签斜体降噪）
     sched_acm = ["<b>赛程</b>"]
     if featured_contests:
         for c in featured_contests[:3]:
             cd_str = format_countdown_exact(c["seconds_left"])
             st_str = c["start_dt"].strftime("%m-%d %H:%M")
             sched_acm.append(
-                f'<a href="{c["url"]}">{html.escape(c["short_name"])}</a> · {html.escape(c["tag"])}\n'
-                f"<code>{st_str}</code> · 剩 <code>{cd_str}</code>"
+                f'<a href="{c["url"]}">{html.escape(c["short_name"])}</a> · <i>{html.escape(c["tag"])}</i>\n'
+                f"<code>{cd_str}</code>  ·  <i>{st_str}</i>"
             )
     else:
-        sched_acm.append("近期暂无公开赛")
-    acm_sections.append("\n".join(sched_acm))
+        sched_acm.append("<i>近期暂无公开赛</i>")
+    block_contests = "\n".join(sched_acm)
 
-    card_acm = "<blockquote>" + "\n\n".join(acm_sections) + "</blockquote>"
-    return "\n\n".join([header_line, card_calendar, card_acm])
+    # 底部格言引用卡（ZenQuotes 纯英文）
+    q_obj = daily_quote if (isinstance(daily_quote, dict) and daily_quote.get("q")) else DEFAULT_MORNING_QUOTE
+    q_text = html.escape(str(q_obj["q"]).strip())
+    q_author = html.escape(str(q_obj.get("a") or "").strip())
+    if q_author:
+        card_quote = f"<blockquote><i>{q_text}</i>\n\n— <b>{q_author}</b></blockquote>"
+    else:
+        card_quote = f"<blockquote><i>{q_text}</i></blockquote>"
+
+    return "\n\n".join([header_line, card_calendar, block_stats, block_contests, card_quote])
 
 
 async def build_morning_digest_payload(
@@ -2732,7 +2835,7 @@ async def build_morning_digest_payload(
     is_preview: bool = False,
     bypass_contest_cache: bool = False,
 ) -> tuple[str, InlineKeyboardMarkup]:
-    """并发聚合日程、节假、CF/AtCoder/LeetCode 战绩与精确到秒赛程，返回 (HTML, 按钮键盘)"""
+    """并发聚合日程、节假、CF/AtCoder/LeetCode 战绩、精确到秒赛程与英文格言，返回 (HTML, 按钮键盘)"""
     now = datetime.now(TIMEZONE)
     http_client = get_http_client(context)
     cf_handle = get_cf_handle()
@@ -2763,6 +2866,7 @@ async def build_morning_digest_payload(
     lc_contests_task = fetch_leetcode_upcoming_contests(
         client=http_client, bypass_cache=bypass_contest_cache, now=now
     )
+    quote_task = fetch_daily_english_quote(client=http_client, today=now.date())
 
     (
         cf_summary,
@@ -2771,6 +2875,7 @@ async def build_morning_digest_payload(
         cf_contests_raw,
         ac_contests,
         lc_contests,
+        daily_quote,
     ) = await asyncio.gather(
         cf_user_task,
         ac_user_task,
@@ -2778,6 +2883,7 @@ async def build_morning_digest_payload(
         cf_contests_task,
         ac_contests_task,
         lc_contests_task,
+        quote_task,
     )
 
     user_cf_rating = cf_summary["rating"] if (cf_summary and cf_summary.get("ok")) else 0
@@ -2825,6 +2931,7 @@ async def build_morning_digest_payload(
         lc_handle=lc_handle,
         lc_summary=lc_summary,
         featured_contests=featured,
+        daily_quote=daily_quote,
         is_preview=is_preview,
         lc_explicitly_off=is_leetcode_explicitly_unbound(),
     )
@@ -2854,7 +2961,7 @@ async def auth_check(update: Update) -> bool:
 
 # ==================== 菜单、实时控制中心与交互辅助 ====================
 HELP_TEXT = (
-    "<b>NewsFlash 指令与交互指南</b>\n\n"
+    "<b>指令与交互指南</b>\n\n"
     "<blockquote>推荐直接发送 <code>/menu</code> 打开控制中心，所有查询、增删、ACM 赛程与早晚报预览均可点击按钮原地完成。</blockquote>\n\n"
     "<b>一、 早报、晚报与周期特刊</b>\n"
     "• <code>/morning</code> - 预览今日 06:00 极简早报（日程 + 节假 + 三平台战绩赛程）\n"
@@ -3076,7 +3183,7 @@ def build_home_panel(
     acm_line = "• 竞赛账号：" + (" · ".join(acm_parts) if acm_parts else "未绑定账号")
 
     engine_short = "WebApp 单页" if is_web_digest_enabled() else "Telegra.ph"
-    header = "<b>NewsFlash 控制中心</b>"
+    header = "<b>控制中心</b>"
     if greeting:
         header += f"\n<i>{html.escape(greeting)}，系统一切运转正常。</i>"
 
@@ -3209,16 +3316,16 @@ async def build_acm_panel(
                 tier = html.escape(cf_tier_short(cf_summary.get("rank", ""), c_r))
                 delta = cf_summary.get("last_delta")
                 d_str = f" {'+' if delta >= 0 else ''}{delta}" if delta is not None else ""
-                acc_lines.append(f"CF  <code>{c_h}</code> · <b>{c_r}</b> {tier}{d_str}")
+                acc_lines.append(f"<code>CF</code>  <code>{c_h}</code> · <b>{c_r}</b> {tier}{d_str}")
             else:
-                acc_lines.append(f"CF  <code>{c_h}</code> · <b>Unrated</b>")
+                acc_lines.append(f"<code>CF</code>  <code>{c_h}</code> · <b>Unrated</b>")
             acc_lines.append(
-                f"昨 {cf_summary['ac_yesterday']} · 今 {cf_summary['ac_today']} · 连 {cf_summary['streak_days']} 天 · 累计 {cf_summary['total_ac']}"
+                f"<i>昨 {cf_summary['ac_yesterday']} · 今 {cf_summary['ac_today']} · 连 {cf_summary['streak_days']} 天 · 累计 {cf_summary['total_ac']}</i>"
             )
         else:
-            acc_lines.append(f"CF  <code>{html.escape(cf_handle)}</code> · <i>暂未响应</i>")
+            acc_lines.append(f"<code>CF</code>  <code>{html.escape(cf_handle)}</code> · <i>暂未响应</i>")
     else:
-        acc_lines.append("CF  未绑定（<code>/cf 用户名</code>）")
+        acc_lines.append("<code>CF</code>  <i>未绑定 · /cf 用户名</i>")
 
     if ac_handle:
         if ac_summary and ac_summary.get("ok"):
@@ -3226,22 +3333,22 @@ async def build_acm_panel(
             a_r = ac_summary["rating"]
             if a_r > 0:
                 acc_lines.append(
-                    f"AtCoder  <code>{a_h}</code> · <b>{a_r}</b> {html.escape(ac_summary['tier'])}"
+                    f"<code>AC</code>  <code>{a_h}</code> · <b>{a_r}</b> {html.escape(ac_summary['tier'])}"
                 )
             else:
-                acc_lines.append(f"AtCoder  <code>{a_h}</code> · <b>Unrated</b>")
+                acc_lines.append(f"<code>AC</code>  <code>{a_h}</code> · <b>Unrated</b>")
         else:
-            acc_lines.append(f"AtCoder  <code>{html.escape(ac_handle)}</code> · <i>暂未响应</i>")
+            acc_lines.append(f"<code>AC</code>  <code>{html.escape(ac_handle)}</code> · <i>暂未响应</i>")
     else:
-        acc_lines.append("AtCoder  未绑定（<code>/atcoder 用户名</code>）")
+        acc_lines.append("<code>AC</code>  <i>未绑定 · /atcoder 用户名</i>")
 
     if lc_handle:
         if lc_summary and lc_summary.get("ok"):
             acc_lines.extend(_format_lc_stat_lines(lc_summary, show_handle=True))
         else:
-            acc_lines.append(f"LC  <code>{html.escape(lc_handle)}</code> · <i>暂未响应</i>")
+            acc_lines.append(f"<code>LC</code>  <code>{html.escape(lc_handle)}</code> · <i>暂未响应</i>")
     else:
-        acc_lines.append("LC  未绑定（<code>/lc 用户名</code>）")
+        acc_lines.append("<code>LC</code>  <i>未绑定 · /lc 用户名</i>")
 
     card_acc = "<blockquote>" + "\n".join(acc_lines) + "</blockquote>"
 
@@ -3252,11 +3359,11 @@ async def build_acm_panel(
             cd_str = format_countdown_exact(c["seconds_left"])
             st_str = c["start_dt"].strftime("%m-%d %H:%M")
             sched_lines.append(
-                f'<a href="{c["url"]}">{html.escape(c["short_name"])}</a> · {html.escape(c["tag"])}\n'
-                f"<code>{st_str}</code> · 剩 <code>{cd_str}</code>"
+                f'<a href="{c["url"]}">{html.escape(c["short_name"])}</a> · <i>{html.escape(c["tag"])}</i>\n'
+                f"<code>{cd_str}</code>  ·  <i>{st_str}</i>"
             )
     else:
-        sched_lines.append("暂未获取到未来公开赛")
+        sched_lines.append("<i>暂未获取到未来公开赛</i>")
     card_sched = "<blockquote>" + "\n".join(sched_lines) + "</blockquote>"
 
     text = (
@@ -3652,7 +3759,7 @@ def build_status_text(context: ContextTypes.DEFAULT_TYPE | None = None) -> str:
     acm_status = " · ".join(acm_parts) if acm_parts else "尚未绑定"
 
     lines = [
-        "<b>NewsFlash 系统运转简报</b>",
+        "<b>系统运转简报</b>",
         "",
         "<blockquote>"
         f"• 持续在线：{snap['uptime_str']}\n"
@@ -5372,7 +5479,7 @@ def render_web_digest_html(
         )
         footer_html = (
             '<footer class="colophon">'
-            f'<span class="col-note">NewsFlash · 本期全部 {total_articles} 篇已呈现</span>'
+            f'<span class="col-note">本期全部 {total_articles} 篇已呈现</span>'
             '<button type="button" class="col-reset" id="clear-read">清空已读记录</button>'
             "</footer>"
         )
@@ -6258,7 +6365,7 @@ html, body {{
 <div class="wrap">
   <header class="hero">
     <div class="hero-top">
-      <div class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span><span>NewsFlash · Evening Edition</span></div>
+      <div class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span><span>Evening Edition</span></div>
       <button type="button" class="theme-btn" id="theme-btn" aria-label="切换深色或浅色主题">
         <svg class="ico-sun" aria-hidden="true"><use href="#i-sun"/></svg>
         <svg class="ico-moon" aria-hidden="true"><use href="#i-moon"/></svg>
@@ -6971,8 +7078,8 @@ def build_digest_card_html(
        个人日程与法定节假清晰分离，天数前置便于一眼扫清轻重缓急
     2. 底部伴侣私语（纯净开场 + 晚安收尾）
     """
-    preview_badge = "  <i>[预览]</i>" if is_preview else ""
-    header_line = f"<b>NewsFlash · {html.escape(header_date_label)} {html.escape(period_name)}</b>{preview_badge}"
+    preview_badge = " <i>[预览]</i>" if is_preview else ""
+    header_line = f"<code>{html.escape(header_date_label)}</code> · <b>{html.escape(period_name)}</b>{preview_badge}"
 
     sections: list[str] = []
 
@@ -6983,15 +7090,13 @@ def build_digest_card_html(
     if upcoming_targets:
         sched_lines = ["<b>日程倒数</b>"]
         for t in upcoming_targets:
-            day_tag = "<code>今天</code>" if t["days"] == 0 else f"<code>{t['days']}天</code>"
             short_d = _format_short_date(t["target_date"], t["days"])
-            sched_lines.append(f"{day_tag}  {html.escape(t['title'])} · {short_d}")
+            sched_lines.append(f"{_format_padded_day_badge(t['days'])}  {html.escape(t['title'])} · <i>{short_d}</i>")
         sections.append("\n".join(sched_lines))
 
     h_name, h_days, h_date = holiday_info
-    h_tag = "<code>今天</code>" if h_days == 0 else f"<code>{h_days}天</code>"
     h_short = _format_short_date(h_date, h_days)
-    sections.append(f"<b>下个节假</b>\n{h_tag}  {html.escape(h_name)} · {h_short}")
+    sections.append(f"<b>下个节假</b>\n{_format_padded_day_badge(h_days)}  <b>{html.escape(h_name)}</b> · <i>{h_short}</i>")
 
     if article_count > 0:
         digest_summary = f"过去 24h 共收录 <code>{article_count}</code> 篇（<code>{feed_count}</code> 源）"
@@ -7052,7 +7157,7 @@ async def send_digest_dispatch(
         period_name = "年报"
     else:
         title_date = now.strftime("%Y.%m.%d")
-        header_date_label = now.strftime("%Y-%m-%d")
+        header_date_label = f"{now.strftime('%m.%d')} {WEEKDAY_EN[now.weekday()]}"
         period_name = "晚报"
 
     persona = pick_next_persona()
@@ -7102,7 +7207,7 @@ async def send_digest_dispatch(
     )
     active_feed_count = len({art["feed_id"] for art in valid_articles})
 
-    page_title = f"NewsFlash {period_name} · {title_date}"
+    page_title = f"{period_name} · {title_date}"
     page_urls: list[str] = []
     web_app_url: str | None = None
 
