@@ -50,7 +50,6 @@ from telegram import (
     MenuButtonCommands,
     ReplyKeyboardRemove,
     Update,
-    WebAppInfo,
 )
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
@@ -7019,101 +7018,103 @@ def format_persona_blog_status(
     return tpl.format(blog_status_text=status_desc)
 
 
-def _format_dashboard_blog_line(
-    blog_stats: dict, report_type: str, master_today_count: int = 0
-) -> str:
-    blog_days = blog_stats.get("days", -1)
-    latest_title = html.escape(blog_stats.get("latest_title") or "")
+def _summarize_articles_by_feed(articles: list[dict]) -> list[dict]:
+    """按来源统计文章数：主人专栏有更新时置顶，其余按篇数降序排列"""
+    by_feed: dict[int, dict] = {}
+    for art in articles:
+        fid = int(art.get("feed_id") or 0)
+        feed_url = art.get("feed_url") or ""
+        is_m = is_master_feed(fid, feed_url)
+        label = "主人专栏" if is_m else (art.get("feed_title") or "未命名来源")
+        if fid not in by_feed:
+            by_feed[fid] = {"label": label, "count": 0, "is_master": is_m}
+        by_feed[fid]["count"] += 1
+    return sorted(by_feed.values(), key=lambda x: (0 if x["is_master"] else 1, -x["count"], x["label"]))
 
-    if report_type == "weekly":
-        cnt = blog_stats.get("week_count", 0)
-        if cnt > 0:
-            tail = f" · 最新《{latest_title}》" if latest_title else ""
-            return f"本周发文 <code>{cnt}</code> 篇{tail}"
-        return "本周暂未发布新文章"
 
-    if report_type == "monthly":
-        cnt = blog_stats.get("month_count", 0)
-        if cnt > 0:
-            tail = f" · 最新《{latest_title}》" if latest_title else ""
-            return f"本月发文 <code>{cnt}</code> 篇{tail}"
-        return "本月暂未发布新文章"
-
-    if report_type == "annual":
-        cnt = blog_stats.get("year_count", 0)
-        if cnt > 0:
-            return f"全年累计发文 <code>{cnt}</code> 篇"
-        return "本年暂未发布新文章"
-
-    if blog_days == 0:
-        if latest_title:
-            extra = f"等 <code>{master_today_count}</code> 篇" if master_today_count > 1 else ""
-            return f"今日更新《{latest_title}》{extra}"
-        return "今日已有新文章发布"
-    if blog_days > 0:
-        return f"距上次更新已过 <code>{blog_days}</code> 天"
-    return "近日暂未检测到新文章"
+def _format_padded_count_badge(count: int) -> str:
+    if count < 1000:
+        return f"<code>{count:3d}</code>"
+    return f"<code>{count}</code>"
 
 
 def build_digest_card_html(
     report_type: str,
     header_date_label: str,
     period_name: str,
-    blog_stats: dict,
-    master_today_count: int,
-    holiday_info: tuple[str, int, str],
-    upcoming_targets: list[dict],
     article_count: int,
     feed_count: int,
-    page_urls: list[str],
     opening_text: str,
     closing_text: str,
+    ranked_feeds: list[dict] | None = None,
     is_preview: bool = False,
 ) -> str:
     """
-    方案 A · 杂志双层卡片排版：
-    1. 顶部标题栏 + <blockquote> 速览仪表盘（博客动态 / 日程倒数 / 下个节假 / 今日特刊）
-       个人日程与法定节假清晰分离，天数前置便于一眼扫清轻重缓急
-    2. 底部伴侣私语（纯净开场 + 晚安收尾）
+    22:00 极简夜读信（去重复日程，底部按钮直跳外部浏览器）：
+    1. 顶部精简日期头（如 12.04 FRI）
+    2. 顶部轻卡 <blockquote>：今夜收录总数 + Top 来源等宽分布
+    3. 下方自然落笔伴侣晚安私语（框外留白）
     """
     preview_badge = " <i>[预览]</i>" if is_preview else ""
-    header_line = f"<code>{html.escape(header_date_label)}</code> · <b>{html.escape(period_name)}</b>{preview_badge}"
-
-    sections: list[str] = []
-
-    if MASTER_BLOG_RSS or blog_stats.get("days", -1) >= 0:
-        blog_line = _format_dashboard_blog_line(blog_stats, report_type, master_today_count)
-        sections.append(f"<b>博客动态</b>\n{blog_line}")
-
-    if upcoming_targets:
-        sched_lines = ["<b>日程倒数</b>"]
-        for t in upcoming_targets:
-            short_d = _format_short_date(t["target_date"], t["days"])
-            sched_lines.append(f"{_format_padded_day_badge(t['days'])}  {html.escape(t['title'])} · <i>{short_d}</i>")
-        sections.append("\n".join(sched_lines))
-
-    h_name, h_days, h_date = holiday_info
-    h_short = _format_short_date(h_date, h_days)
-    sections.append(f"<b>下个节假</b>\n{_format_padded_day_badge(h_days)}  <b>{html.escape(h_name)}</b> · <i>{h_short}</i>")
+    if report_type == "daily":
+        header_line = f"<code>{html.escape(header_date_label)}</code>{preview_badge}"
+        scope_label = "今夜收录"
+    else:
+        header_line = f"<code>{html.escape(header_date_label)}</code> · <i>{html.escape(period_name)}</i>{preview_badge}"
+        scope_label = {
+            "weekly": "本周收录",
+            "monthly": "本月收录",
+            "annual": "年度收录",
+        }.get(report_type, "本期收录")
 
     if article_count > 0:
-        digest_summary = f"过去 24h 共收录 <code>{article_count}</code> 篇（<code>{feed_count}</code> 源）"
-        if len(page_urls) == 1:
-            link_label = "浏览器打开" if is_web_digest_enabled() and page_urls[0].startswith(DIGEST_WEB_BASE_URL) else "阅读全文"
-            digest_summary += f' · <a href="{page_urls[0]}">{link_label}</a>'
-        elif len(page_urls) > 1:
-            part_links = " · ".join(
-                f'<a href="{u}">第 {i + 1} 卷</a>' for i, u in enumerate(page_urls)
-            )
-            digest_summary += f" · {part_links}"
+        card_lines = [f"<b>{scope_label}</b> · <code>{article_count}</code> 篇 · <i>{feed_count} 源</i>"]
+        feeds_list = ranked_feeds or []
+        if len(feeds_list) > 4:
+            shown = feeds_list[:3]
+            rest = feeds_list[3:]
+            for item in shown:
+                lbl = html.escape(_short_label(item["label"], 16))
+                card_lines.append(f"{_format_padded_count_badge(item['count'])}  {lbl}")
+            rest_cnt = sum(item["count"] for item in rest)
+            card_lines.append(f"{_format_padded_count_badge(rest_cnt)}  <i>其余 {len(rest)} 源</i>")
         else:
-            digest_summary += "\n<i>长报页面生成暂时受阻，稍后可发送 /digest 重试</i>"
+            for item in feeds_list:
+                lbl = html.escape(_short_label(item["label"], 16))
+                card_lines.append(f"{_format_padded_count_badge(item['count'])}  {lbl}")
     else:
-        digest_summary = "过去 24h 各订阅源均无新动态"
-    sections.append(f"<b>今日特刊</b>\n{digest_summary}")
+        card_lines = [f"<b>{scope_label}</b>", "<i>各订阅源暂无新动态</i>"]
 
-    dashboard_block = "<blockquote>" + "\n\n".join(sections) + "</blockquote>"
+    dashboard_block = "<blockquote>" + "\n".join(card_lines) + "</blockquote>"
     return "\n\n".join([header_line, dashboard_block, opening_text, closing_text])
+
+
+def build_digest_reply_markup(
+    report_type: str,
+    period_name: str,
+    article_count: int,
+    page_urls: list[str],
+) -> InlineKeyboardMarkup | None:
+    """生成外部浏览器直跳按钮（url=，不再强制在 TG 内置 WebApp 打开）"""
+    if not page_urls or article_count <= 0:
+        return None
+    if len(page_urls) == 1:
+        btn_label = (
+            f"阅读今晚 · {article_count} 篇"
+            if report_type == "daily"
+            else f"阅读{period_name} · {article_count} 篇"
+        )
+        return InlineKeyboardMarkup([[InlineKeyboardButton(btn_label, url=page_urls[0])]])
+    rows: list[list[InlineKeyboardButton]] = []
+    pair: list[InlineKeyboardButton] = []
+    for idx, u in enumerate(page_urls, start=1):
+        pair.append(InlineKeyboardButton(f"阅读第 {idx} 卷", url=u))
+        if len(pair) == 2:
+            rows.append(pair)
+            pair = []
+    if pair:
+        rows.append(pair)
+    return InlineKeyboardMarkup(rows)
 
 
 # ==================== 晚报生成与推送调度引擎 ====================
@@ -7161,8 +7162,6 @@ async def send_digest_dispatch(
     persona = pick_next_persona()
     http_client = get_http_client(context)
     blog_stats = await get_master_blog_stats(client=http_client)
-    holiday_info = get_next_holiday(now.date())
-    upcoming_targets = get_upcoming_targets(now.date())
 
     opening_text = format_persona_blog_status(persona, blog_stats, report_type=rt, now=now)
     closing_tpl = persona.get(f"{rt}_closing", "夜深了，早些歇息吧，主人晚安。")
@@ -7200,20 +7199,16 @@ async def send_digest_dispatch(
                     batch,
                 )
 
-    master_today_count = sum(
-        1 for art in valid_articles if is_master_feed(art["feed_id"], art["feed_url"])
-    )
-    active_feed_count = len({art["feed_id"] for art in valid_articles})
+    ranked_feeds = _summarize_articles_by_feed(valid_articles)
+    active_feed_count = len(ranked_feeds)
 
     page_title = f"{period_name} · {title_date}"
     page_urls: list[str] = []
-    web_app_url: str | None = None
 
     if is_web_digest_enabled():
         hosted_url = publish_web_digest_page(page_title, valid_articles, now=now)
         if hosted_url:
             page_urls = [hosted_url]
-            web_app_url = hosted_url
 
     if not page_urls:
         if not valid_articles:
@@ -7262,30 +7257,20 @@ async def send_digest_dispatch(
         report_type=rt,
         header_date_label=header_date_label,
         period_name=period_name,
-        blog_stats=blog_stats,
-        master_today_count=master_today_count,
-        holiday_info=holiday_info,
-        upcoming_targets=upcoming_targets,
         article_count=len(valid_articles),
         feed_count=active_feed_count,
-        page_urls=page_urls,
         opening_text=opening_text,
         closing_text=closing_text,
+        ranked_feeds=ranked_feeds,
         is_preview=is_preview,
     )
 
-    reply_markup = None
-    if web_app_url and valid_articles:
-        reply_markup = InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton(
-                        f"阅读{period_name}（共 {len(valid_articles)} 篇）",
-                        web_app=WebAppInfo(url=web_app_url),
-                    )
-                ]
-            ]
-        )
+    reply_markup = build_digest_reply_markup(
+        report_type=rt,
+        period_name=period_name,
+        article_count=len(valid_articles),
+        page_urls=page_urls,
+    )
 
     await context.bot.send_message(
         chat_id=ADMIN_USER_ID,
