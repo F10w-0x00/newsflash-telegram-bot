@@ -7018,75 +7018,32 @@ def format_persona_blog_status(
     return tpl.format(blog_status_text=status_desc)
 
 
-def _summarize_articles_by_feed(articles: list[dict]) -> list[dict]:
-    """按来源统计文章数：主人专栏有更新时置顶，其余按篇数降序排列"""
-    by_feed: dict[int, dict] = {}
-    for art in articles:
-        fid = int(art.get("feed_id") or 0)
-        feed_url = art.get("feed_url") or ""
-        is_m = is_master_feed(fid, feed_url)
-        label = "主人专栏" if is_m else (art.get("feed_title") or "未命名来源")
-        if fid not in by_feed:
-            by_feed[fid] = {"label": label, "count": 0, "is_master": is_m}
-        by_feed[fid]["count"] += 1
-    return sorted(by_feed.values(), key=lambda x: (0 if x["is_master"] else 1, -x["count"], x["label"]))
-
-
-def _format_padded_count_badge(count: int) -> str:
-    if count < 1000:
-        return f"<code>{count:3d}</code>"
-    return f"<code>{count}</code>"
-
-
 def build_digest_card_html(
     report_type: str,
     header_date_label: str,
     period_name: str,
     article_count: int,
-    feed_count: int,
     opening_text: str,
     closing_text: str,
-    ranked_feeds: list[dict] | None = None,
+    has_pages: bool = True,
     is_preview: bool = False,
 ) -> str:
     """
-    22:00 极简夜读信（去重复日程，底部按钮直跳外部浏览器）：
-    1. 顶部精简日期头（如 12.04 FRI）
-    2. 顶部轻卡 <blockquote>：今夜收录总数 + Top 来源等宽分布
-    3. 下方自然落笔伴侣晚安私语（框外留白）
+    22:00 极致纯粹晚报信（仅日期头 + 伴侣晚安私语，阅读入口由底部外链按钮承接）：
+    - 无重复日程、无统计卡片，零干扰直达睡前陪伴与一键外链阅读
     """
     preview_badge = " <i>[预览]</i>" if is_preview else ""
     if report_type == "daily":
         header_line = f"<code>{html.escape(header_date_label)}</code>{preview_badge}"
-        scope_label = "今夜收录"
     else:
         header_line = f"<code>{html.escape(header_date_label)}</code> · <i>{html.escape(period_name)}</i>{preview_badge}"
-        scope_label = {
-            "weekly": "本周收录",
-            "monthly": "本月收录",
-            "annual": "年度收录",
-        }.get(report_type, "本期收录")
 
-    if article_count > 0:
-        card_lines = [f"<b>{scope_label}</b> · <code>{article_count}</code> 篇 · <i>{feed_count} 源</i>"]
-        feeds_list = ranked_feeds or []
-        if len(feeds_list) > 4:
-            shown = feeds_list[:3]
-            rest = feeds_list[3:]
-            for item in shown:
-                lbl = html.escape(_short_label(item["label"], 16))
-                card_lines.append(f"{_format_padded_count_badge(item['count'])}  {lbl}")
-            rest_cnt = sum(item["count"] for item in rest)
-            card_lines.append(f"{_format_padded_count_badge(rest_cnt)}  <i>其余 {len(rest)} 源</i>")
-        else:
-            for item in feeds_list:
-                lbl = html.escape(_short_label(item["label"], 16))
-                card_lines.append(f"{_format_padded_count_badge(item['count'])}  {lbl}")
-    else:
-        card_lines = [f"<b>{scope_label}</b>", "<i>各订阅源暂无新动态</i>"]
-
-    dashboard_block = "<blockquote>" + "\n".join(card_lines) + "</blockquote>"
-    return "\n\n".join([header_line, dashboard_block, opening_text, closing_text])
+    parts = [header_line, opening_text, closing_text]
+    if article_count <= 0:
+        parts.append("<i>各订阅源今日均无新动态</i>")
+    elif not has_pages:
+        parts.append("<i>长报页面生成暂时受阻，稍后可发送 /digest 重试</i>")
+    return "\n\n".join(parts)
 
 
 def build_digest_reply_markup(
@@ -7199,9 +7156,6 @@ async def send_digest_dispatch(
                     batch,
                 )
 
-    ranked_feeds = _summarize_articles_by_feed(valid_articles)
-    active_feed_count = len(ranked_feeds)
-
     page_title = f"{period_name} · {title_date}"
     page_urls: list[str] = []
 
@@ -7258,10 +7212,9 @@ async def send_digest_dispatch(
         header_date_label=header_date_label,
         period_name=period_name,
         article_count=len(valid_articles),
-        feed_count=active_feed_count,
         opening_text=opening_text,
         closing_text=closing_text,
-        ranked_feeds=ranked_feeds,
+        has_pages=bool(page_urls),
         is_preview=is_preview,
     )
 
