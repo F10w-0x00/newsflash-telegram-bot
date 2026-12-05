@@ -181,7 +181,7 @@ python3 rss_bot.py
 | `/note <内容>` | 记录一条日常信息（支持多行；单独发送 `/note` 进入引导输入） |
 | `/notes [yesterday\|YYYY-MM-DD]` | 查看今日、昨日或指定日期的日常记录（附带快速发信与切换按钮） |
 | `/delnote [yesterday] <序号/区间/all>` | 按连续序号、区间或 `all` 删除指定日期的日常记录 |
-| `/mail [today\|yesterday\|status]` | 手动发送今日/昨日汇总邮件，或查看当前邮件通道配置状态 |
+| `/mail [邮箱\|off\|today\|yesterday\|status]` | 绑定/解绑收件邮箱、手动发送今日/昨日汇总邮件，或查看邮件配置状态 |
 
 ### 日程与屏蔽过滤
 | 指令 | 说明 |

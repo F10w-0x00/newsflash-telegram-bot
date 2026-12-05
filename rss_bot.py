@@ -3137,9 +3137,40 @@ def clear_daily_notes(target_date: date | str) -> int:
         return res.rowcount or 0
 
 
+EMAIL_ADDR_RE = re.compile(r"^[^\s@<>\"',;]+@[^\s@<>\"',;]+\.[^\s@<>\"',;]{2,}$")
+
+
+def is_valid_email_address(addr: str) -> bool:
+    return bool(EMAIL_ADDR_RE.fullmatch((addr or "").strip()))
+
+
+def parse_mail_recipients_input(raw: str) -> tuple[list[str], list[str]]:
+    """解析用户输入的收件邮箱（支持单个或多个空格/逗号/分号分隔），返回 (合法列表, 非法列表)"""
+    tokens = [t.strip() for t in re.split(r"[\s,;，；]+", raw or "") if t.strip()]
+    valid: list[str] = []
+    invalid: list[str] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        if is_valid_email_address(tok):
+            low = tok.lower()
+            if low not in seen:
+                seen.add(low)
+                valid.append(tok)
+        else:
+            invalid.append(tok)
+    return valid, invalid
+
+
 def get_mail_recipients() -> list[str]:
-    raw = (MAIL_TO or "").replace(";", ",")
-    return [addr.strip() for addr in raw.split(",") if addr.strip()]
+    val = get_setting("mail_to", None)
+    raw = val if val is not None else MAIL_TO
+    clean = (raw or "").replace(";", ",")
+    return [addr.strip() for addr in clean.split(",") if addr.strip()]
+
+
+def set_mail_recipients(recipients: list[str]) -> None:
+    cleaned = [a.strip() for a in recipients if a and a.strip()]
+    set_setting("mail_to", ", ".join(cleaned))
 
 
 def get_active_mail_provider() -> str:
@@ -3177,9 +3208,9 @@ def get_effective_mail_from(provider: str) -> str:
 def is_mail_configured() -> tuple[bool, str]:
     recipients = get_mail_recipients()
     if not recipients:
-        return False, "未配置收件邮箱 MAIL_TO（请在服务器 .env 中填写后重启）"
+        return False, "尚未绑定收件邮箱（直接发送 /mail 你的邮箱地址 即可绑定）"
     for addr in recipients:
-        if "@" not in addr or "." not in addr.split("@", 1)[-1]:
+        if not is_valid_email_address(addr):
             return False, f"收件邮箱格式无效：{addr}"
     provider = get_active_mail_provider()
     if not provider:
@@ -3566,7 +3597,8 @@ def build_mail_status_html(now: datetime | None = None) -> str:
         f"• 记录统计：今日 {today_cnt} 条 · 昨日 {yest_cnt} 条\n"
         f"• 最近发送：<code>{html.escape(last_sent)}</code>"
         "</blockquote>\n\n"
-        "发送 <code>/mail</code> 立即发今日测试邮件，发送 <code>/mail yesterday</code> 测试 07:00 昨日汇总。"
+        "绑定/更换收件邮箱：<code>/mail 你的邮箱地址</code>（解绑：<code>/mail off</code>）\n"
+        "立即发信：<code>/mail</code>（今日）· <code>/mail yesterday</code>（昨日汇总）"
     )
 
 
@@ -3609,7 +3641,7 @@ def build_notes_panel(
     mail_hint = (
         f"每日 {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d} 自动汇总昨日记录与今日日程发至邮箱。"
         if ok_cfg
-        else "邮件尚未配置 MAIL_TO，记录仍正常保存于本地数据库。"
+        else "尚未绑定收件邮箱：发送 <code>/mail 你的邮箱地址</code> 或点下方按钮即可绑定。"
     )
     lines.extend(
         [
@@ -3630,9 +3662,10 @@ def build_notes_panel(
                 InlineKeyboardButton("发昨日汇总", callback_data="a:mail:yesterday"),
             ],
             [
+                InlineKeyboardButton("设置收件邮箱", callback_data="i:bind_mail_to"),
                 InlineKeyboardButton("刷新列表", callback_data=f"p:notes:{cur_mode}"),
-                InlineKeyboardButton("返回控制中心", callback_data="p:home"),
             ],
+            [InlineKeyboardButton("返回控制中心", callback_data="p:home")],
         ]
     )
     return "\n".join(lines), kb
@@ -3678,7 +3711,7 @@ HELP_TEXT = (
     "• <code>/note &lt;内容&gt;</code> - 随时记录日常信息（支持多行，带时间戳存档）\n"
     "• <code>/notes [yesterday|日期]</code> - 查看今日、昨日或指定日期的日常记录\n"
     "• <code>/delnote [yesterday] &lt;序号/区间/all&gt;</code> - 删除指定日常记录\n"
-    "• <code>/mail [today|yesterday|status]</code> - 手动发送邮件或查看邮件配置状态\n\n"
+    "• <code>/mail [邮箱地址|off|today|yesterday|status]</code> - 绑定收件邮箱、手动发信或查看状态\n\n"
     "<b>六、 日程倒数看板</b>\n"
     "• <code>/targets</code> - 查看进行中的日程倒数（过期自动清理）\n"
     "• <code>/target &lt;日期&gt; &lt;事项&gt;</code> - 新增或更新日程目标\n"
@@ -5247,10 +5280,14 @@ async def _run_manual_mail_send(
 
     ok_cfg, cfg_err = is_mail_configured()
     if not ok_cfg:
+        kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("设置收件邮箱", callback_data="i:bind_mail_to")]]
+        )
         await message.reply_text(
             f"<b>暂无法发送邮件</b>\n\n原因：{html.escape(cfg_err)}\n\n"
             + build_mail_status_html(now),
             parse_mode=ParseMode.HTML,
+            reply_markup=kb,
         )
         return
 
@@ -5281,18 +5318,97 @@ async def _run_manual_mail_send(
         )
 
 
+async def _execute_bind_mail_to(message, raw_addr: str) -> None:
+    clean_low = (raw_addr or "").strip().lower()
+    if clean_low in ("off", "unbind", "clear", "解绑", "none"):
+        set_mail_recipients([])
+        await message.reply_text("已解绑收件邮箱，每日定时邮件将暂停发送。")
+        return
+
+    valid, invalid = parse_mail_recipients_input(raw_addr)
+    if not valid or invalid:
+        bad_txt = f"（无效项：<code>{html.escape(', '.join(invalid))}</code>）" if invalid else ""
+        await message.reply_text(
+            f"邮箱格式无效{bad_txt}，请发送正确邮箱地址，例如：<code>/mail you@example.com</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    set_mail_recipients(valid)
+    masked = ", ".join(mask_email_address(a) for a in valid)
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("立即发测试邮件", callback_data="a:mail:today"),
+                InlineKeyboardButton("查看日常记录", callback_data="p:notes:today"),
+            ],
+            [InlineKeyboardButton("更换收件邮箱", callback_data="i:bind_mail_to")],
+        ]
+    )
+    await message.reply_text(
+        "<b>收件邮箱已绑定</b>\n\n"
+        f"<blockquote>• 收件地址：<code>{html.escape(masked)}</code>\n"
+        f"• 定时计划：每天 {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d} 自动汇总昨日记录与今日日程</blockquote>\n\n"
+        "现在就可以点下方按钮或发送 <code>/mail</code> 实测收信。",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
+    )
+
+
 async def cmd_mail(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await auth_check(update):
         return
     _clear_pending(context)
-    arg = context.args[0].strip().lower() if context.args else "today"
-    if arg in ("status", "info", "config", "状态"):
+    args = context.args or []
+    if not args:
+        await _run_manual_mail_send(update.effective_message, context, mode="today")
+        return
+
+    first = args[0].strip()
+    first_low = first.lower()
+    if first_low in ("status", "info", "config", "状态"):
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("设置收件邮箱", callback_data="i:bind_mail_to"),
+                    InlineKeyboardButton("发今日测试邮件", callback_data="a:mail:today"),
+                ]
+            ]
+        )
         await update.effective_message.reply_text(
             build_mail_status_html(),
             parse_mode=ParseMode.HTML,
+            reply_markup=kb,
         )
         return
-    await _run_manual_mail_send(update.effective_message, context, mode=arg)
+
+    if first_low in ("off", "unbind", "解绑", "none"):
+        await _execute_bind_mail_to(update.effective_message, "off")
+        return
+
+    if first_low in ("to", "set", "bind", "绑定"):
+        rest = " ".join(args[1:]).strip()
+        if not rest:
+            _set_pending(context, "bind_mail_to")
+            kb = InlineKeyboardMarkup(
+                [[InlineKeyboardButton("取消并返回", callback_data="i:cancel:notes")]]
+            )
+            await update.effective_message.reply_text(
+                "<b>设置收件邮箱</b>\n\n"
+                "请直接发送你的收件邮箱地址（支持逗号分隔多个地址，发送 <code>off</code> 可解绑）。\n"
+                "5 分钟内有效。",
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
+            return
+        await _execute_bind_mail_to(update.effective_message, rest)
+        return
+
+    if "@" in first:
+        await _execute_bind_mail_to(update.effective_message, " ".join(args))
+        return
+
+    await _run_manual_mail_send(update.effective_message, context, mode=first_low)
 
 
 # ==================== 关键词过滤指令 ====================
@@ -5742,6 +5858,27 @@ async def handle_pending_text_input(update: Update, context: ContextTypes.DEFAUL
         await _execute_add_note(update.effective_message, raw_text)
         return
 
+    if action_type == "bind_mail_to":
+        clean_low = raw_text.strip().lower()
+        if clean_low in ("off", "unbind", "clear", "解绑", "none"):
+            _clear_pending(context)
+            await _execute_bind_mail_to(update.effective_message, "off")
+            return
+        valid, invalid = parse_mail_recipients_input(raw_text)
+        if not valid or invalid:
+            cancel_kb = InlineKeyboardMarkup(
+                [[InlineKeyboardButton("取消并返回", callback_data="i:cancel:notes")]]
+            )
+            await update.effective_message.reply_text(
+                "邮箱格式有误，请重新发送有效邮箱地址（如 <code>you@example.com</code>），或发送 <code>off</code> 解绑：",
+                parse_mode=ParseMode.HTML,
+                reply_markup=cancel_kb,
+            )
+            return
+        _clear_pending(context)
+        await _execute_bind_mail_to(update.effective_message, raw_text)
+        return
+
 
 LEGACY_CALLBACK_MAP = {
     "menu_digest": "a:dg:daily",
@@ -5994,6 +6131,28 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         text = (
             "<b>新增日常记录</b>\n\n"
             "请直接发送要记录的内容（支持多行），发送后将附带当前北京时间存入今日记录。\n\n"
+            "5 分钟内有效。"
+        )
+        kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("取消并返回日常记录", callback_data="i:cancel:notes")]]
+        )
+        await _edit_panel(query, text, kb)
+        return
+
+    if data == "i:bind_mail_to":
+        _set_pending(context, "bind_mail_to")
+        cur_recs = get_mail_recipients()
+        cur_hint = (
+            f"当前收件邮箱：<code>{html.escape(', '.join(mask_email_address(a) for a in cur_recs))}</code>\n\n"
+            if cur_recs
+            else ""
+        )
+        text = (
+            "<b>设置收件邮箱</b>\n\n"
+            f"{cur_hint}"
+            "请直接发送你的收件邮箱地址（如 <code>you@example.com</code>）：\n"
+            "• 绑定或更换：直接发送邮箱地址（多个地址可用逗号或空格分隔）\n"
+            "• 解除绑定：发送 <code>off</code>\n\n"
             "5 分钟内有效。"
         )
         kb = InlineKeyboardMarkup(
