@@ -8,6 +8,7 @@ NewsFlash Telegram Bot
 - 全局 100% 纯文本极简排版，严格零 Emoji，唯一称谓「主人」
 - 主人个人博客专享 ID = 1（列表置顶、专栏置顶、全周期写作活跃度陪伴）
 - 每日 06:00 极简早报：日程倒数 + 节假 + Codeforces / AtCoder / LeetCode 战绩与上海时间赛程 + 英文今日格言 + 赛前 30 分钟提醒
+- 日常记录与每日 07:00 定时邮件：随时 /note 记录日常，次日 07:00 自动汇总昨日记录与今日日程/节假发至邮箱（兼容 SMTP 与 Resend 双通道）
 - 日程倒数看板：支持完整年份 YYYY-MM-DD，到期自动清理，与节假分区清晰展示
 - 智能时序晋级周期特刊：日报 / 周报 / 月报 / 年报，每晚 22:00 仅推最高层级 1 张精编卡片
 - 自托管 M3E 单页 WebApp 长报引擎 + Telegra.ph 多卷自动降级：零分卷、零重复、等宽精确时间戳、卡片内直达阅读
@@ -26,13 +27,17 @@ import os
 import random
 import re
 import secrets
+import smtplib
 import sqlite3
+import ssl
 import sys
 import time
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from email.message import EmailMessage
+from email.utils import formatdate, make_msgid, parseaddr
 from logging.handlers import RotatingFileHandler
 from types import SimpleNamespace
 from urllib.parse import urlparse
@@ -105,6 +110,18 @@ LOG_PATH = os.getenv("LOG_PATH", os.path.join(BASE_DIR, "run.log"))
 POLL_INTERVAL_MINUTES = max(5, int(os.getenv("POLL_INTERVAL_MINUTES", "30") or "30"))
 MORNING_DIGEST_HOUR = int(os.getenv("MORNING_DIGEST_HOUR", "6") or "6")
 MORNING_DIGEST_MINUTE = int(os.getenv("MORNING_DIGEST_MINUTE", "0") or "0")
+DAILY_MAIL_ENABLED = os.getenv("DAILY_MAIL_ENABLED", "").strip().lower()
+DAILY_MAIL_HOUR = int(os.getenv("DAILY_MAIL_HOUR", "7") or "7")
+DAILY_MAIL_MINUTE = int(os.getenv("DAILY_MAIL_MINUTE", "0") or "0")
+MAIL_PROVIDER = (os.getenv("MAIL_PROVIDER", "auto").strip().lower() or "auto")
+SMTP_HOST = os.getenv("SMTP_HOST", "").strip()
+SMTP_PORT = int(os.getenv("SMTP_PORT", "465") or "465")
+SMTP_USER = os.getenv("SMTP_USER", "").strip()
+SMTP_PASS = os.getenv("SMTP_PASS", "").strip()
+RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
+MAIL_FROM = os.getenv("MAIL_FROM", "").strip()
+MAIL_TO = os.getenv("MAIL_TO", "").strip()
+RESEND_EMAILS_API_URL = "https://api.resend.com/emails"
 EVENING_DIGEST_HOUR = int(os.getenv("EVENING_DIGEST_HOUR", "22") or "22")
 EVENING_DIGEST_MINUTE = int(os.getenv("EVENING_DIGEST_MINUTE", "0") or "0")
 CONTEST_REMINDER_MINUTES = max(5, int(os.getenv("CONTEST_REMINDER_MINUTES", "30") or "30"))
@@ -391,6 +408,20 @@ def init_db() -> None:
             """
         )
         _ensure_column(conn, "countdown_targets", "remark", "TEXT DEFAULT ''")
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS daily_notes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                note_date TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                content TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_daily_notes_date ON daily_notes(note_date, id);"
+        )
 
         conn.execute(
             """
@@ -2949,6 +2980,664 @@ async def build_morning_digest_payload(
     return card_html, kb
 
 
+# ==================== 日常记录与每日定时邮件引擎 ====================
+def extract_note_command_body(raw_text: str) -> str:
+    """提取 /note 命令后的完整正文（保留用户多行换行与内容格式）"""
+    text = raw_text or ""
+    match = re.match(r"^/note(?:@[A-Za-z0-9_]+)?(?:\s+|$)", text, flags=re.IGNORECASE)
+    if not match:
+        return text.strip()
+    return text[match.end() :].strip()
+
+
+def resolve_note_date_token(token: str, today: date | None = None) -> date | None:
+    """解析日常记录日期参数：today/今日、yesterday/昨日、YYYY-MM-DD 或 MM-DD"""
+    now_d = today or datetime.now(TIMEZONE).date()
+    t = (token or "").strip().lower()
+    if not t or t in ("today", "今日", "今天", "t"):
+        return now_d
+    if t in ("yesterday", "昨日", "昨天", "昨", "y"):
+        return now_d - timedelta(days=1)
+
+    norm = (
+        t.replace("年", "-")
+        .replace("月", "-")
+        .replace("日", "")
+        .replace(".", "-")
+        .replace("/", "-")
+        .strip("-")
+    )
+    parts = [p for p in norm.split("-") if p]
+    try:
+        if len(parts) == 3:
+            return date(int(parts[0]), int(parts[1]), int(parts[2]))
+        if len(parts) == 2:
+            m, d = int(parts[0]), int(parts[1])
+            cand = date(now_d.year, m, d)
+            if cand > now_d:
+                cand = date(now_d.year - 1, m, d)
+            return cand
+    except ValueError:
+        return None
+    return None
+
+
+def mask_email_address(addr: str) -> str:
+    """脱敏展示邮箱地址，避免在状态页完整暴露个人邮箱"""
+    clean = (addr or "").strip()
+    if "@" not in clean:
+        return clean
+    local, domain = clean.split("@", 1)
+    if len(local) <= 1:
+        masked_local = "*"
+    elif len(local) == 2:
+        masked_local = local[0] + "***"
+    else:
+        masked_local = f"{local[0]}***{local[-1]}"
+    return f"{masked_local}@{domain}"
+
+
+def _note_date_str(target_date: date | str | None = None) -> str:
+    if target_date is None:
+        return datetime.now(TIMEZONE).strftime("%Y-%m-%d")
+    if isinstance(target_date, date):
+        return target_date.strftime("%Y-%m-%d")
+    return str(target_date).strip()
+
+
+def add_daily_note(content: str, now: datetime | None = None) -> dict:
+    """保存一条带北京时间时间戳的日常记录"""
+    clean = (content or "").strip()
+    if not clean:
+        raise ValueError("日常记录内容不能为空")
+    ts = now or datetime.now(TIMEZONE)
+    d_str = ts.strftime("%Y-%m-%d")
+    created_str = ts.strftime("%Y-%m-%d %H:%M:%S")
+    with get_db() as conn:
+        cur = conn.execute(
+            "INSERT INTO daily_notes (note_date, created_at, content) VALUES (?, ?, ?)",
+            (d_str, created_str, clean),
+        )
+        note_id = cur.lastrowid
+        day_count = conn.execute(
+            "SELECT COUNT(*) FROM daily_notes WHERE note_date = ?", (d_str,)
+        ).fetchone()[0]
+    return {
+        "id": note_id,
+        "note_date": d_str,
+        "created_at": created_str,
+        "time_hm": created_str[11:16],
+        "content": clean,
+        "day_count": day_count,
+    }
+
+
+def list_daily_notes(target_date: date | str | None = None) -> list[dict]:
+    """按时间升序返回指定日期的日常记录，并附加连续展示序号 1..N"""
+    d_str = _note_date_str(target_date)
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT id, note_date, created_at, content FROM daily_notes WHERE note_date = ? ORDER BY id ASC",
+            (d_str,),
+        ).fetchall()
+    result: list[dict] = []
+    for idx, r in enumerate(rows, 1):
+        created = r["created_at"] or ""
+        result.append(
+            {
+                "idx": idx,
+                "id": r["id"],
+                "note_date": r["note_date"],
+                "created_at": created,
+                "time_hm": created[11:16] if len(created) >= 16 else "",
+                "content": r["content"],
+            }
+        )
+    return result
+
+
+def count_daily_notes(target_date: date | str | None = None) -> int:
+    d_str = _note_date_str(target_date)
+    with get_db() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) FROM daily_notes WHERE note_date = ?", (d_str,)
+        ).fetchone()[0]
+
+
+def delete_daily_notes_by_indices(
+    target_date: date | str, indices: list[int]
+) -> tuple[list[dict], list[int]]:
+    """按当日连续序号 1..N 删除指定日常记录"""
+    notes = list_daily_notes(target_date)
+    removed: list[dict] = []
+    invalid: list[int] = []
+    target_ids: list[int] = []
+    seen: set[int] = set()
+    for idx in indices:
+        if 1 <= idx <= len(notes):
+            item = notes[idx - 1]
+            if item["id"] not in seen:
+                seen.add(item["id"])
+                target_ids.append(item["id"])
+                removed.append(item)
+        else:
+            if idx not in invalid:
+                invalid.append(idx)
+    if target_ids:
+        with get_db() as conn:
+            placeholders = ",".join("?" for _ in target_ids)
+            conn.execute(f"DELETE FROM daily_notes WHERE id IN ({placeholders})", target_ids)
+    return removed, invalid
+
+
+def clear_daily_notes(target_date: date | str) -> int:
+    d_str = _note_date_str(target_date)
+    with get_db() as conn:
+        res = conn.execute("DELETE FROM daily_notes WHERE note_date = ?", (d_str,))
+        return res.rowcount or 0
+
+
+def get_mail_recipients() -> list[str]:
+    raw = (MAIL_TO or "").replace(";", ",")
+    return [addr.strip() for addr in raw.split(",") if addr.strip()]
+
+
+def get_active_mail_provider() -> str:
+    """解析当前激活的发信驱动：smtp / resend / 空字符串"""
+    pref = (MAIL_PROVIDER or "auto").strip().lower()
+    has_smtp = bool(SMTP_HOST and SMTP_USER and SMTP_PASS)
+    has_resend = bool(RESEND_API_KEY)
+    if pref == "smtp":
+        return "smtp" if has_smtp else ""
+    if pref == "resend":
+        return "resend" if has_resend else ""
+    if has_smtp:
+        return "smtp"
+    if has_resend:
+        return "resend"
+    return ""
+
+
+def is_daily_mail_schedule_enabled() -> bool:
+    if DAILY_MAIL_ENABLED in ("0", "false", "no", "off"):
+        return False
+    return True
+
+
+def get_effective_mail_from(provider: str) -> str:
+    if MAIL_FROM:
+        return MAIL_FROM
+    if provider == "smtp":
+        return SMTP_USER
+    if provider == "resend":
+        return "Daily Brief <onboarding@resend.dev>"
+    return ""
+
+
+def is_mail_configured() -> tuple[bool, str]:
+    recipients = get_mail_recipients()
+    if not recipients:
+        return False, "未配置收件邮箱 MAIL_TO（请在服务器 .env 中填写后重启）"
+    for addr in recipients:
+        if "@" not in addr or "." not in addr.split("@", 1)[-1]:
+            return False, f"收件邮箱格式无效：{addr}"
+    provider = get_active_mail_provider()
+    if not provider:
+        pref = (MAIL_PROVIDER or "auto").strip().lower()
+        if pref == "resend":
+            return False, "已指定 MAIL_PROVIDER=resend，但未填写 RESEND_API_KEY"
+        if pref == "smtp":
+            return False, "已指定 MAIL_PROVIDER=smtp，但 SMTP_HOST / SMTP_USER / SMTP_PASS 未填写完整"
+        return False, "未配置发信通道（请在 .env 中配置 SMTP_* 或 RESEND_API_KEY）"
+    if not get_effective_mail_from(provider):
+        return False, "未配置发件地址 MAIL_FROM"
+    return True, ""
+
+
+def build_daily_email_content(
+    now: datetime,
+    note_date: date,
+    notes: list[dict],
+    upcoming_targets: list[dict],
+    holiday_info: tuple[str, int, str],
+    is_manual: bool = False,
+) -> tuple[str, str, str]:
+    """生成极简清爽的每日备忘邮件（主题、纯文本正文、内联样式 HTML 正文，严格零 Emoji）"""
+    today = now.date()
+    wd_en = WEEKDAY_EN[now.weekday()]
+    date_pill = f"{now.strftime('%m.%d')} {wd_en}"
+    full_date_pill = f"{now.strftime('%Y.%m.%d')} {wd_en}"
+    note_md = note_date.strftime("%m-%d")
+
+    if note_date == today - timedelta(days=1):
+        note_scope = "昨日"
+    elif note_date == today:
+        note_scope = "今日"
+    else:
+        note_scope = note_md
+
+    note_cnt = len(notes)
+    if note_cnt > 0:
+        subject = f"{date_pill} · 日常与日程（{note_cnt} 条记录）"
+    else:
+        subject = f"{date_pill} · 今日日程（{note_scope}无记录）"
+
+    # ---- 纯文本正文 ----
+    txt_lines: list[str] = [
+        f"{full_date_pill} · 日常与日程",
+        "",
+        f"[ {note_scope}记录 · {note_md} ]",
+    ]
+    if notes:
+        for item in notes:
+            hm = item.get("time_hm") or "--:--"
+            body_lines = (item.get("content") or "").splitlines() or [""]
+            txt_lines.append(f"{item['idx']}. [{hm}] {body_lines[0]}")
+            for extra_ln in body_lines[1:]:
+                txt_lines.append(f"          {extra_ln}")
+    else:
+        txt_lines.append(f"{note_scope}无日常记录。")
+
+    txt_lines.extend(["", f"[ 今日日程 · {today.strftime('%m-%d')} ]"])
+    for t in upcoming_targets:
+        d_cnt = int(t["days"])
+        badge = "今天" if d_cnt <= 0 else f"{d_cnt} 天"
+        short_d = _format_short_date(t["target_date"], d_cnt)
+        txt_lines.append(f"- {badge:>4}  {t['title']} ({short_d})")
+    if upcoming_targets:
+        txt_lines.append("----------")
+    h_name, h_days, h_date = holiday_info
+    h_badge = "今天" if h_days <= 0 else f"{h_days} 天"
+    h_short = _format_short_date(h_date, h_days)
+    txt_lines.append(f"- {h_badge:>4}  {h_name} ({h_short})")
+
+    footer_txt = (
+        f"手动触发发送 · {now.strftime('%Y-%m-%d %H:%M')} (Asia/Shanghai)"
+        if is_manual
+        else f"每日定时送达 · {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d} (Asia/Shanghai)"
+    )
+    txt_lines.extend(["", "---", footer_txt])
+    text_body = "\n".join(txt_lines)
+
+    # ---- 极简刊物风 HTML 正文（纯内联样式，无外链图片/字体，兼容各主流邮箱客户端） ----
+    if notes:
+        note_rows: list[str] = []
+        for idx_i, item in enumerate(notes):
+            hm = html.escape(item.get("time_hm") or "--:--")
+            content_html = "<br>".join(
+                html.escape(ln) for ln in (item.get("content") or "").splitlines()
+            )
+            border_css = "border-top:1px solid #eceef2;" if idx_i > 0 else ""
+            note_rows.append(
+                f'<tr>'
+                f'<td style="padding:10px 12px 10px 0;{border_css}vertical-align:top;width:54px;'
+                f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;'
+                f'color:#64748b;white-space:nowrap;">{hm}</td>'
+                f'<td style="padding:10px 0;{border_css}vertical-align:top;font-size:14px;'
+                f'line-height:1.65;color:#1e293b;word-break:break-word;">{content_html}</td>'
+                f'</tr>'
+            )
+        notes_block_html = (
+            '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+            'style="border-collapse:collapse;">'
+            + "".join(note_rows)
+            + "</table>"
+        )
+    else:
+        notes_block_html = (
+            f'<p style="margin:6px 0 0;font-size:14px;line-height:1.6;color:#64748b;">'
+            f"{html.escape(note_scope)}无日常记录。</p>"
+        )
+
+    sched_rows: list[str] = []
+    for t in upcoming_targets:
+        d_cnt = int(t["days"])
+        badge_txt = "今天" if d_cnt <= 0 else f"{d_cnt} 天"
+        badge_bg = "#1e293b" if d_cnt <= 0 else "#f1f5f9"
+        badge_fg = "#ffffff" if d_cnt <= 0 else "#334155"
+        short_d = html.escape(_format_short_date(t["target_date"], d_cnt))
+        sched_rows.append(
+            '<tr>'
+            f'<td style="padding:6px 10px 6px 0;width:58px;vertical-align:middle;white-space:nowrap;">'
+            f'<span style="display:inline-block;min-width:44px;text-align:center;padding:2px 6px;'
+            f'border-radius:4px;background:{badge_bg};color:{badge_fg};'
+            f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;">'
+            f'{badge_txt}</span></td>'
+            f'<td style="padding:6px 8px 6px 0;font-size:14px;color:#0f172a;vertical-align:middle;">'
+            f'{html.escape(t["title"])}</td>'
+            f'<td style="padding:6px 0;text-align:right;white-space:nowrap;vertical-align:middle;'
+            f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:#64748b;">'
+            f'{short_d}</td>'
+            '</tr>'
+        )
+    if upcoming_targets:
+        sched_rows.append(
+            '<tr><td colspan="3" style="padding:8px 0;">'
+            '<div style="height:1px;background:#e2e8f0;"></div>'
+            '</td></tr>'
+        )
+    h_badge_bg = "#1e293b" if h_days <= 0 else "#eef2ff"
+    h_badge_fg = "#ffffff" if h_days <= 0 else "#3730a3"
+    sched_rows.append(
+        '<tr>'
+        f'<td style="padding:6px 10px 6px 0;width:58px;vertical-align:middle;white-space:nowrap;">'
+        f'<span style="display:inline-block;min-width:44px;text-align:center;padding:2px 6px;'
+        f'border-radius:4px;background:{h_badge_bg};color:{h_badge_fg};'
+        f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;">'
+        f'{h_badge}</span></td>'
+        f'<td style="padding:6px 8px 6px 0;font-size:14px;font-weight:600;color:#0f172a;vertical-align:middle;">'
+        f'{html.escape(h_name)}</td>'
+        f'<td style="padding:6px 0;text-align:right;white-space:nowrap;vertical-align:middle;'
+        f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:#64748b;">'
+        f'{html.escape(h_short)}</td>'
+        '</tr>'
+    )
+    sched_block_html = (
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+        'style="border-collapse:collapse;">'
+        + "".join(sched_rows)
+        + "</table>"
+    )
+
+    html_body = (
+        '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        f"<title>{html.escape(subject)}</title></head>"
+        '<body style="margin:0;padding:24px 12px;background:#f8fafc;'
+        'font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',\'PingFang SC\','
+        '\'Microsoft YaHei\',sans-serif;color:#0f172a;">'
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+        'style="max-width:580px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;'
+        'border-radius:10px;overflow:hidden;">'
+        '<tr><td style="padding:24px 24px 16px;border-bottom:1px solid #f1f5f9;">'
+        '<div style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
+        f'font-size:12px;letter-spacing:0.08em;color:#64748b;">{full_date_pill}</div>'
+        '<h1 style="margin:6px 0 0;font-size:20px;font-weight:600;color:#0f172a;">日常与日程</h1>'
+        '</td></tr>'
+        '<tr><td style="padding:20px 24px;">'
+        '<div style="font-size:12px;font-weight:600;letter-spacing:0.06em;color:#475569;'
+        f'margin-bottom:8px;">{html.escape(note_scope)}记录 · {note_md}（{note_cnt} 条）</div>'
+        f"{notes_block_html}"
+        '</td></tr>'
+        '<tr><td style="padding:20px 24px;background:#f8fafc;border-top:1px solid #e2e8f0;">'
+        '<div style="font-size:12px;font-weight:600;letter-spacing:0.06em;color:#475569;'
+        f'margin-bottom:10px;">今日日程 · {today.strftime("%m-%d")}</div>'
+        f"{sched_block_html}"
+        '</td></tr>'
+        '<tr><td style="padding:14px 24px;border-top:1px solid #f1f5f9;font-size:12px;color:#94a3b8;">'
+        f"{html.escape(footer_txt)}"
+        '</td></tr></table></body></html>'
+    )
+    return subject, text_body, html_body
+
+
+def _send_email_smtp_sync(
+    subject: str,
+    text_body: str,
+    html_body: str,
+    mail_from: str,
+    recipients: list[str],
+    host: str,
+    port: int,
+    user: str,
+    password: str,
+) -> None:
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = mail_from
+    msg["To"] = ", ".join(recipients)
+    msg["Date"] = formatdate(localtime=True)
+    _, bare_from = parseaddr(mail_from)
+    from_domain = bare_from.split("@", 1)[-1] if "@" in bare_from else None
+    msg["Message-ID"] = make_msgid(domain=from_domain)
+    msg.set_content(text_body, subtype="plain", charset="utf-8")
+    msg.add_alternative(html_body, subtype="html", charset="utf-8")
+
+    ssl_ctx = ssl.create_default_context()
+    if port == 465:
+        with smtplib.SMTP_SSL(host, port, timeout=20, context=ssl_ctx) as server:
+            server.login(user, password)
+            server.send_message(msg)
+    else:
+        with smtplib.SMTP(host, port, timeout=20) as server:
+            server.ehlo()
+            server.starttls(context=ssl_ctx)
+            server.ehlo()
+            server.login(user, password)
+            server.send_message(msg)
+
+
+async def _send_email_resend(
+    subject: str,
+    text_body: str,
+    html_body: str,
+    mail_from: str,
+    recipients: list[str],
+    api_key: str,
+    client: httpx.AsyncClient | None = None,
+) -> str:
+    payload = {
+        "from": mail_from,
+        "to": recipients,
+        "subject": subject,
+        "html": html_body,
+        "text": text_body,
+    }
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    if client is not None:
+        resp = await client.post(RESEND_EMAILS_API_URL, json=payload, headers=headers, timeout=20.0)
+    else:
+        async with httpx.AsyncClient(timeout=20.0) as tmp_client:
+            resp = await tmp_client.post(RESEND_EMAILS_API_URL, json=payload, headers=headers)
+
+    if resp.status_code >= 400:
+        detail = (resp.text or "")[:240]
+        raise RuntimeError(f"Resend HTTP {resp.status_code}: {detail}")
+    try:
+        return str(resp.json().get("id") or "")
+    except Exception:
+        return ""
+
+
+async def send_daily_email_briefing(
+    note_date: date | None = None,
+    now: datetime | None = None,
+    is_manual: bool = False,
+    client: httpx.AsyncClient | None = None,
+) -> dict:
+    """汇总指定日期的日常记录 + 今日日程与节假，并通过已配置的通道发送邮件"""
+    cur_now = now or datetime.now(TIMEZONE)
+    target_note_date = note_date or (cur_now.date() - timedelta(days=1))
+    ok_cfg, cfg_err = is_mail_configured()
+    if not ok_cfg:
+        return {
+            "ok": False,
+            "provider": "",
+            "subject": "",
+            "note_count": 0,
+            "target_count": 0,
+            "note_date": target_note_date.strftime("%Y-%m-%d"),
+            "error": cfg_err,
+        }
+
+    provider = get_active_mail_provider()
+    mail_from = get_effective_mail_from(provider)
+    recipients = get_mail_recipients()
+    notes = list_daily_notes(target_note_date)
+    upcoming_targets = get_upcoming_targets(cur_now.date())
+    holiday_info = get_next_holiday(cur_now.date())
+
+    subject, text_body, html_body = build_daily_email_content(
+        now=cur_now,
+        note_date=target_note_date,
+        notes=notes,
+        upcoming_targets=upcoming_targets,
+        holiday_info=holiday_info,
+        is_manual=is_manual,
+    )
+
+    try:
+        if provider == "smtp":
+            await asyncio.to_thread(
+                _send_email_smtp_sync,
+                subject,
+                text_body,
+                html_body,
+                mail_from,
+                recipients,
+                SMTP_HOST,
+                SMTP_PORT,
+                SMTP_USER,
+                SMTP_PASS,
+            )
+        elif provider == "resend":
+            await _send_email_resend(
+                subject,
+                text_body,
+                html_body,
+                mail_from,
+                recipients,
+                RESEND_API_KEY,
+                client=client,
+            )
+        else:
+            raise RuntimeError(f"未知发信通道: {provider}")
+    except Exception as exc:
+        err_str = str(exc)
+        if SMTP_PASS and SMTP_PASS in err_str:
+            err_str = err_str.replace(SMTP_PASS, "***")
+        if RESEND_API_KEY and RESEND_API_KEY in err_str:
+            err_str = err_str.replace(RESEND_API_KEY, "***")
+        return {
+            "ok": False,
+            "provider": provider,
+            "subject": subject,
+            "note_count": len(notes),
+            "target_count": len(upcoming_targets),
+            "note_date": target_note_date.strftime("%Y-%m-%d"),
+            "error": err_str,
+        }
+
+    set_setting("last_daily_mail_at", cur_now.strftime("%Y-%m-%d %H:%M:%S"))
+    return {
+        "ok": True,
+        "provider": provider,
+        "subject": subject,
+        "note_count": len(notes),
+        "target_count": len(upcoming_targets),
+        "note_date": target_note_date.strftime("%Y-%m-%d"),
+        "error": "",
+    }
+
+
+def build_mail_status_html(now: datetime | None = None) -> str:
+    cur_now = now or datetime.now(TIMEZONE)
+    ok_cfg, cfg_err = is_mail_configured()
+    provider = get_active_mail_provider()
+    recipients = get_mail_recipients()
+    masked_to = ", ".join(mask_email_address(a) for a in recipients) if recipients else "未填写"
+    mail_from = get_effective_mail_from(provider) if provider else (MAIL_FROM or "未填写")
+    last_sent = get_setting("last_daily_mail_at", "尚未发送") or "尚未发送"
+    sched_str = (
+        f"每天 {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d}（汇总昨日记录 + 今日日程）"
+        if is_daily_mail_schedule_enabled()
+        else "已关闭定时发送"
+    )
+    prov_label = (
+        f"SMTP（{SMTP_HOST}:{SMTP_PORT}）"
+        if provider == "smtp"
+        else ("Resend API" if provider == "resend" else "未配置")
+    )
+    status_line = "已就绪" if ok_cfg else f"未就绪（{cfg_err}）"
+    today_cnt = count_daily_notes(cur_now.date())
+    yest_cnt = count_daily_notes(cur_now.date() - timedelta(days=1))
+
+    return (
+        "<b>每日邮件配置状态</b>\n\n"
+        "<blockquote>"
+        f"• 状态：{html.escape(status_line)}\n"
+        f"• 发信通道：{html.escape(prov_label)}\n"
+        f"• 发件地址：<code>{html.escape(mail_from)}</code>\n"
+        f"• 收件地址：<code>{html.escape(masked_to)}</code>\n"
+        f"• 定时计划：{html.escape(sched_str)}\n"
+        f"• 记录统计：今日 {today_cnt} 条 · 昨日 {yest_cnt} 条\n"
+        f"• 最近发送：<code>{html.escape(last_sent)}</code>"
+        "</blockquote>\n\n"
+        "发送 <code>/mail</code> 立即发今日测试邮件，发送 <code>/mail yesterday</code> 测试 07:00 昨日汇总。"
+    )
+
+
+def build_notes_panel(
+    mode: str = "today",
+    now: datetime | None = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    cur_now = now or datetime.now(TIMEZONE)
+    today = cur_now.date()
+    target_d = resolve_note_date_token(mode, today=today) or today
+    notes = list_daily_notes(target_d)
+    wd_en = WEEKDAY_EN[target_d.weekday()]
+    date_label = f"{target_d.strftime('%m.%d')} {wd_en}"
+
+    if target_d == today:
+        title_txt = f"今日记录 · {date_label}"
+        switch_btn = InlineKeyboardButton("查看昨日记录", callback_data="p:notes:yesterday")
+        cur_mode = "today"
+    elif target_d == today - timedelta(days=1):
+        title_txt = f"昨日记录 · {date_label}"
+        switch_btn = InlineKeyboardButton("查看今日记录", callback_data="p:notes:today")
+        cur_mode = "yesterday"
+    else:
+        title_txt = f"日常记录 · {date_label}"
+        switch_btn = InlineKeyboardButton("查看今日记录", callback_data="p:notes:today")
+        cur_mode = target_d.strftime("%Y-%m-%d")
+
+    lines = [f"<b>{html.escape(title_txt)}</b>", ""]
+    if notes:
+        block: list[str] = []
+        for item in notes:
+            hm = html.escape(item["time_hm"] or "--:--")
+            body = html.escape(item["content"])
+            block.append(f"{item['idx']}. <code>{hm}</code>  {body}")
+        lines.append("<blockquote>" + "\n".join(block) + "</blockquote>")
+    else:
+        lines.append("<blockquote><i>该日期暂无日常记录。</i></blockquote>")
+
+    ok_cfg, _ = is_mail_configured()
+    mail_hint = (
+        f"每日 {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d} 自动汇总昨日记录与今日日程发至邮箱。"
+        if ok_cfg
+        else "邮件尚未配置 MAIL_TO，记录仍正常保存于本地数据库。"
+    )
+    lines.extend(
+        [
+            "",
+            f"{mail_hint}",
+            "快速记录：<code>/note 内容</code> · 删除：<code>/delnote 序号</code>",
+        ]
+    )
+
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("新增日常记录", callback_data="i:add_note"),
+                switch_btn,
+            ],
+            [
+                InlineKeyboardButton("发今日邮件", callback_data="a:mail:today"),
+                InlineKeyboardButton("发昨日汇总", callback_data="a:mail:yesterday"),
+            ],
+            [
+                InlineKeyboardButton("刷新列表", callback_data=f"p:notes:{cur_mode}"),
+                InlineKeyboardButton("返回控制中心", callback_data="p:home"),
+            ],
+        ]
+    )
+    return "\n".join(lines), kb
+
+
 # ==================== 鉴权校验 ====================
 async def auth_check(update: Update) -> bool:
     user = update.effective_user
@@ -2985,16 +3674,21 @@ HELP_TEXT = (
     "• <code>/del &lt;序号/区间/名称...&gt;</code> - 支持批量移除（如 <code>/del 3 5</code>、<code>/del 10-12</code> 或 <code>/del 源名</code>）\n"
     "• <code>/export</code> - 导出标准 .opml 订阅文件\n"
     "• <b>直接发送 .opml 文件</b> - 并发探测连通性并批量导入\n\n"
-    "<b>五、 日程倒数看板</b>\n"
+    "<b>五、 日常记录与每日邮件（每天 07:00 自动送达）</b>\n"
+    "• <code>/note &lt;内容&gt;</code> - 随时记录日常信息（支持多行，带时间戳存档）\n"
+    "• <code>/notes [yesterday|日期]</code> - 查看今日、昨日或指定日期的日常记录\n"
+    "• <code>/delnote [yesterday] &lt;序号/区间/all&gt;</code> - 删除指定日常记录\n"
+    "• <code>/mail [today|yesterday|status]</code> - 手动发送邮件或查看邮件配置状态\n\n"
+    "<b>六、 日程倒数看板</b>\n"
     "• <code>/targets</code> - 查看进行中的日程倒数（过期自动清理）\n"
     "• <code>/target &lt;日期&gt; &lt;事项&gt;</code> - 新增或更新日程目标\n"
     "  <i>例：<code>/target 2026-12-20 期末考试</code></i>\n"
     "• <code>/deltarget &lt;事项或序号...&gt;</code> - 手动移除一条或多条日程\n\n"
-    "<b>六、 关键词屏蔽（规则自动连续编号 #1..#N）</b>\n"
+    "<b>七、 关键词屏蔽（规则自动连续编号 #1..#N）</b>\n"
     "• <code>/blocklist</code> - 查看当前屏蔽规则列表\n"
     "• <code>/block &lt;源序号/名称/*&gt; &lt;词...&gt;</code> - 添加屏蔽词并追溯清理历史缓存\n"
     "• <code>/unblock &lt;规则序号/区间...&gt;</code> 或 <code>/unblock &lt;源&gt; &lt;词&gt;</code> - 批量解除屏蔽\n\n"
-    "<i>每日 06:00 送达早报与 ACM 简报，全天静默采集，每晚 22:00 准时为主人送达精编晚报。</i>"
+    "<i>每日 06:00 送达早报，07:00 邮件汇总昨日记录与今日日程，全天静默采集，每晚 22:00 准时送达晚报。</i>"
 )
 
 
@@ -3004,6 +3698,10 @@ def get_bot_commands() -> list[BotCommand]:
         BotCommand("menu", "控制中心 · 一键管理全部功能"),
         BotCommand("morning", "早报 · 预览今日 06:00 早报"),
         BotCommand("digest", "晚报 · 预览今日 22:00 晚报"),
+        BotCommand("note", "日常 · 记录一条日常信息 (/note 内容)"),
+        BotCommand("notes", "日常 · 查看今日/昨日日常记录"),
+        BotCommand("delnote", "日常 · 删除指定日常记录 (/delnote 序号)"),
+        BotCommand("mail", "邮件 · 手动发邮件或查看状态 (/mail)"),
         BotCommand("acm", "竞赛 · 三平台战绩与完整赛程"),
         BotCommand("cf", "竞赛 · 绑定或查看 Codeforces"),
         BotCommand("atcoder", "竞赛 · 绑定或查看 AtCoder"),
@@ -3115,6 +3813,16 @@ def _collect_system_snapshot(context: ContextTypes.DEFAULT_TYPE | None = None) -
         next_digest += timedelta(days=1)
     next_digest_delta = format_duration_cn((next_digest - now).total_seconds())
 
+    next_mail = now.replace(
+        hour=DAILY_MAIL_HOUR, minute=DAILY_MAIL_MINUTE, second=0, microsecond=0
+    )
+    if next_mail <= now:
+        next_mail += timedelta(days=1)
+    next_mail_delta = format_duration_cn((next_mail - now).total_seconds())
+    mail_ready, _ = is_mail_configured()
+    notes_today_count = count_daily_notes(now.date())
+    notes_yesterday_count = count_daily_notes(now.date() - timedelta(days=1))
+
     return {
         "now": now,
         "feed_count": feed_count,
@@ -3131,6 +3839,12 @@ def _collect_system_snapshot(context: ContextTypes.DEFAULT_TYPE | None = None) -
         "next_morning_delta": next_morning_delta,
         "next_digest": next_digest,
         "next_digest_delta": next_digest_delta,
+        "next_mail": next_mail,
+        "next_mail_delta": next_mail_delta,
+        "mail_ready": mail_ready,
+        "mail_provider": get_active_mail_provider(),
+        "notes_today_count": notes_today_count,
+        "notes_yesterday_count": notes_yesterday_count,
         "cf_handle": get_cf_handle(),
         "atcoder_handle": get_atcoder_handle(),
         "leetcode_handle": get_leetcode_handle(),
@@ -3214,14 +3928,17 @@ def build_home_panel(
                 InlineKeyboardButton(f"日程看板 ({len(upcoming)})", callback_data="p:targets"),
             ],
             [
+                InlineKeyboardButton(f"日常记录 ({snap['notes_today_count']})", callback_data="p:notes:today"),
                 InlineKeyboardButton(f"屏蔽过滤 ({filter_cnt})", callback_data="p:filters:0"),
-                InlineKeyboardButton("周期特刊预览", callback_data="p:digests"),
             ],
             [
+                InlineKeyboardButton("周期特刊预览", callback_data="p:digests"),
                 InlineKeyboardButton("系统状态详情", callback_data="p:status"),
-                InlineKeyboardButton("完整指令指南", callback_data="p:help"),
             ],
-            [InlineKeyboardButton("刷新总览", callback_data="p:home")],
+            [
+                InlineKeyboardButton("完整指令指南", callback_data="p:help"),
+                InlineKeyboardButton("刷新总览", callback_data="p:home"),
+            ],
         ]
     )
     return text, kb
@@ -3756,6 +4473,11 @@ def build_status_text(context: ContextTypes.DEFAULT_TYPE | None = None) -> str:
         acm_parts.append(f"LC <code>{html.escape(snap['leetcode_handle'])}</code>")
     acm_status = " · ".join(acm_parts) if acm_parts else "尚未绑定"
 
+    mail_status_str = (
+        f"{snap['next_mail'].strftime('%m-%d %H:%M')}（{snap['mail_provider'].upper()} · 距今 {snap['next_mail_delta']}）"
+        if snap["mail_ready"] and is_daily_mail_schedule_enabled()
+        else "未配置收件邮箱或通道"
+    )
     lines = [
         "<b>系统运转简报</b>",
         "",
@@ -3765,10 +4487,12 @@ def build_status_text(context: ContextTypes.DEFAULT_TYPE | None = None) -> str:
         f"• 订阅源数：<b>{feed_count}</b> 个（健康 {feed_count - len(unhealthy)} / 异常 {len(unhealthy)}）\n"
         f"• 过去 24h 待发池：<b>{snap['art_24h']}</b> 篇（库内累计 {snap['art_total']} 篇）\n"
         f"• 进行中日程：{len(snap['upcoming'])} 项\n"
+        f"• 日常记录：今日 {snap['notes_today_count']} 条 · 昨日 {snap['notes_yesterday_count']} 条\n"
         f"• 关键词屏蔽规则：{snap['filter_count']} 条\n"
         f"• ACM 竞赛账号：{acm_status}\n"
         f"• 最近轮询：{html.escape(snap['last_poll_at'])}\n"
         f"• 下次早报：{snap['next_morning'].strftime('%m-%d %H:%M')}（距今 {snap['next_morning_delta']}）\n"
+        f"• 下次邮件：{mail_status_str}\n"
         f"• 下次晚报：{snap['next_digest'].strftime('%m-%d %H:%M')}（距今 {snap['next_digest_delta']}）"
         "</blockquote>",
     ]
@@ -4375,6 +5099,202 @@ async def cmd_deltarget(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
+# ==================== 日常记录与邮件指令 ====================
+async def _execute_add_note(message, content: str) -> None:
+    saved = add_daily_note(content)
+    preview = _short_label(saved["content"].replace("\n", " / "), max_len=80)
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("查看今日记录", callback_data="p:notes:today"),
+                InlineKeyboardButton("发送今日邮件", callback_data="a:mail:today"),
+            ]
+        ]
+    )
+    await message.reply_text(
+        f"已记下（今日第 <b>{saved['day_count']}</b> 条 · <code>{saved['time_hm']}</code>）\n\n"
+        f"<blockquote>{html.escape(preview)}</blockquote>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
+    )
+
+
+async def cmd_note(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
+    _clear_pending(context)
+    body = extract_note_command_body(update.effective_message.text or "")
+    if not body:
+        _set_pending(context, "add_note")
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("查看今日记录", callback_data="p:notes:today"),
+                    InlineKeyboardButton("取消输入", callback_data="i:cancel:notes"),
+                ]
+            ]
+        )
+        await update.effective_message.reply_text(
+            "<b>新增日常记录</b>\n\n"
+            "请直接发送下一条消息作为今日记录（支持多行），或使用 <code>/note 内容</code> 直接记录。\n"
+            "5 分钟内有效。",
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+        )
+        return
+    await _execute_add_note(update.effective_message, body)
+
+
+async def cmd_notes(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
+    _clear_pending(context)
+    mode = context.args[0].strip() if context.args else "today"
+    if context.args and resolve_note_date_token(mode) is None:
+        await update.effective_message.reply_text(
+            "日期参数无效，支持：<code>/notes</code>、<code>/notes yesterday</code> 或 <code>/notes 2026-12-04</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    text, kb = build_notes_panel(mode)
+    await update.effective_message.reply_text(
+        text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
+    )
+
+
+async def cmd_delnote(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
+    _clear_pending(context)
+    tokens = _tokenize_batch_args(update.effective_message.text or "", "delnote")
+    if not tokens:
+        await update.effective_message.reply_text(
+            "请指定要删除的序号（如 <code>/delnote 1</code>、<code>/delnote 1-3</code>、<code>/delnote all</code>，或删昨日 <code>/delnote yesterday 1</code>）。",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    today = datetime.now(TIMEZONE).date()
+    target_d = today
+    first_low = tokens[0].lower()
+    if (
+        len(tokens) >= 2
+        and first_low not in ("all", "全部")
+        and _parse_range_or_int(tokens[0]) is None
+    ):
+        parsed_d = resolve_note_date_token(tokens[0], today=today)
+        if parsed_d is not None:
+            target_d = parsed_d
+            tokens = tokens[1:]
+
+    if len(tokens) == 1 and tokens[0].lower() in ("all", "全部", "*"):
+        cnt = clear_daily_notes(target_d)
+        await update.effective_message.reply_text(
+            f"已清空 <code>{target_d.strftime('%Y-%m-%d')}</code> 的日常记录（共 {cnt} 条）。",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    indices: list[int] = []
+    bad_tokens: list[str] = []
+    for tok in tokens:
+        parsed_rng = _parse_range_or_int(tok)
+        if parsed_rng is None:
+            bad_tokens.append(tok)
+        else:
+            indices.extend(parsed_rng)
+
+    if not indices:
+        await update.effective_message.reply_text(
+            f"未识别到有效序号：<code>{html.escape(', '.join(bad_tokens))}</code>，请先发 <code>/notes</code> 核对序号。",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    removed, invalid_idxs = delete_daily_notes_by_indices(target_d, indices)
+    if not removed:
+        await update.effective_message.reply_text(
+            f"<code>{target_d.strftime('%Y-%m-%d')}</code> 没有找到对应序号的记录，请发送 <code>/notes</code> 查看。",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    lines = [f"已删除 <code>{target_d.strftime('%Y-%m-%d')}</code> 的 <b>{len(removed)}</b> 条记录："]
+    for item in removed:
+        lines.append(
+            f"• <code>{item['time_hm']}</code>  {html.escape(_short_label(item['content'], max_len=40))}"
+        )
+    if invalid_idxs:
+        lines.append(f"\n未找到跳过序号：<code>{', '.join(str(x) for x in invalid_idxs)}</code>")
+    await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+async def _run_manual_mail_send(
+    message,
+    context: ContextTypes.DEFAULT_TYPE,
+    mode: str = "today",
+) -> None:
+    now = datetime.now(TIMEZONE)
+    target_d = resolve_note_date_token(mode, today=now.date())
+    if target_d is None:
+        await message.reply_text(
+            "日期参数无效，请使用：<code>/mail</code>（今日）、<code>/mail yesterday</code>（昨日汇总）、<code>/mail 2026-12-04</code> 或 <code>/mail status</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    ok_cfg, cfg_err = is_mail_configured()
+    if not ok_cfg:
+        await message.reply_text(
+            f"<b>暂无法发送邮件</b>\n\n原因：{html.escape(cfg_err)}\n\n"
+            + build_mail_status_html(now),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    status_msg = await message.reply_text("正在整理日常记录与日程并发送邮件...")
+    result = await send_daily_email_briefing(
+        note_date=target_d,
+        now=now,
+        is_manual=True,
+        client=get_http_client(context),
+    )
+    if result["ok"]:
+        recipients = ", ".join(mask_email_address(a) for a in get_mail_recipients())
+        await status_msg.edit_text(
+            "<b>邮件已发送</b>\n\n"
+            "<blockquote>"
+            f"• 主题：{html.escape(result['subject'])}\n"
+            f"• 通道：{result['provider'].upper()}\n"
+            f"• 收件：<code>{html.escape(recipients)}</code>\n"
+            f"• 内容：{result['note_date']} 日常记录 {result['note_count']} 条 + 日程 {result['target_count']} 项与节假"
+            "</blockquote>",
+            parse_mode=ParseMode.HTML,
+        )
+    else:
+        await status_msg.edit_text(
+            "<b>邮件发送失败</b>\n\n"
+            f"原因：<code>{html.escape(result['error'])}</code>",
+            parse_mode=ParseMode.HTML,
+        )
+
+
+async def cmd_mail(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
+    _clear_pending(context)
+    arg = context.args[0].strip().lower() if context.args else "today"
+    if arg in ("status", "info", "config", "状态"):
+        await update.effective_message.reply_text(
+            build_mail_status_html(),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    await _run_manual_mail_send(update.effective_message, context, mode=arg)
+
+
 # ==================== 关键词过滤指令 ====================
 async def _execute_add_block_multi(
     message,
@@ -4817,6 +5737,11 @@ async def handle_pending_text_input(update: Update, context: ContextTypes.DEFAUL
         await _execute_bind_leetcode(update.effective_message, context, handle_in)
         return
 
+    if action_type == "add_note":
+        _clear_pending(context)
+        await _execute_add_note(update.effective_message, raw_text)
+        return
+
 
 LEGACY_CALLBACK_MAP = {
     "menu_digest": "a:dg:daily",
@@ -4900,6 +5825,12 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     if data == "p:targets":
         _clear_pending(context)
         text, kb = build_targets_panel()
+        await _edit_panel(query, text, kb)
+        return
+
+    if len(parts) == 3 and parts[0] == "p" and parts[1] == "notes":
+        _clear_pending(context)
+        text, kb = build_notes_panel(parts[2])
         await _edit_panel(query, text, kb)
         return
 
@@ -5058,6 +5989,19 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         await _edit_panel(query, text, kb)
         return
 
+    if data == "i:add_note":
+        _set_pending(context, "add_note")
+        text = (
+            "<b>新增日常记录</b>\n\n"
+            "请直接发送要记录的内容（支持多行），发送后将附带当前北京时间存入今日记录。\n\n"
+            "5 分钟内有效。"
+        )
+        kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("取消并返回日常记录", callback_data="i:cancel:notes")]]
+        )
+        await _edit_panel(query, text, kb)
+        return
+
     if len(parts) == 3 and parts[0] == "i" and parts[1] == "add_block" and parts[2].isdigit():
         fid = int(parts[2])
         row = next((f for f in list_feeds_indexed() if f["id"] == fid), None)
@@ -5140,6 +6084,8 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             text, kb = build_feeds_panel(0)
         elif target == "targets":
             text, kb = build_targets_panel()
+        elif target == "notes":
+            text, kb = build_notes_panel("today")
         elif target == "filters":
             text, kb = build_filters_panel(0)
         elif target == "acm":
@@ -5190,6 +6136,12 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         _clear_pending(context)
         await query.answer("正在为主人整理今日早报...")
         await _run_morning_preview(update, context)
+        return
+
+    if len(parts) == 3 and parts[0] == "a" and parts[1] == "mail" and parts[2] in ("today", "yesterday"):
+        _clear_pending(context)
+        await query.answer("正在发送邮件...")
+        await _run_manual_mail_send(query.message, context, mode=parts[2])
         return
 
     # ---- 即时执行类动作 ----
@@ -7268,6 +8220,46 @@ async def job_morning_digest(context: ContextTypes.DEFAULT_TYPE) -> None:
     await send_morning_digest(context, is_preview=False)
 
 
+async def job_daily_email(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """每日固定时间（默认 07:00）汇总昨日日常记录 + 今日日程与节假并发送邮件"""
+    if not is_daily_mail_schedule_enabled():
+        return
+    ok_cfg, cfg_err = is_mail_configured()
+    if not ok_cfg:
+        logger.info("跳过定时每日邮件：%s", cfg_err)
+        return
+    now = datetime.now(TIMEZONE)
+    yesterday = now.date() - timedelta(days=1)
+    result = await send_daily_email_briefing(
+        note_date=yesterday,
+        now=now,
+        is_manual=False,
+        client=get_http_client(context),
+    )
+    if result["ok"]:
+        logger.info(
+            "定时每日邮件发送成功 (%s): %s（昨日记录 %d 条，日程 %d 项）",
+            result["provider"],
+            result["subject"],
+            result["note_count"],
+            result["target_count"],
+        )
+    else:
+        logger.warning("定时每日邮件发送失败: %s", result["error"])
+        try:
+            await context.bot.send_message(
+                chat_id=ADMIN_USER_ID,
+                text=(
+                    "<b>每日定时邮件发送失败</b>\n\n"
+                    f"原因：<code>{html.escape(result['error'])}</code>\n"
+                    "可稍后发送 <code>/mail yesterday</code> 手动补发。"
+                ),
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:
+            pass
+
+
 async def job_contest_reminders(context: ContextTypes.DEFAULT_TYPE) -> None:
     """每 10 分钟静默巡检：仅对推荐计分赛在开赛前约 30 分钟发送 1 次温和提醒，绝不刷屏"""
     now = datetime.now(TIMEZONE)
@@ -7749,6 +8741,12 @@ def main() -> None:
     app.add_handler(CommandHandler("targets", cmd_targets))
     app.add_handler(CommandHandler("deltarget", cmd_deltarget))
 
+    # 日常记录与每日邮件指令
+    app.add_handler(CommandHandler("note", cmd_note))
+    app.add_handler(CommandHandler("notes", cmd_notes))
+    app.add_handler(CommandHandler("delnote", cmd_delnote))
+    app.add_handler(CommandHandler("mail", cmd_mail))
+
     # 关键词屏蔽指令
     app.add_handler(CommandHandler("block", cmd_block))
     app.add_handler(CommandHandler("blocklist", cmd_blocklist))
@@ -7773,6 +8771,14 @@ def main() -> None:
     job_queue.run_daily(
         job_morning_digest,
         time=morning_time,
+        job_kwargs={"misfire_grace_time": 300, "coalesce": True, "max_instances": 1},
+    )
+    daily_mail_time = dt_module.time(
+        hour=DAILY_MAIL_HOUR, minute=DAILY_MAIL_MINUTE, tzinfo=TIMEZONE
+    )
+    job_queue.run_daily(
+        job_daily_email,
+        time=daily_mail_time,
         job_kwargs={"misfire_grace_time": 300, "coalesce": True, "max_instances": 1},
     )
     digest_time = dt_module.time(
