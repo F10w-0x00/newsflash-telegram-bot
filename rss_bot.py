@@ -3233,64 +3233,38 @@ def build_daily_email_content(
     holiday_info: tuple[str, int, str],
     is_manual: bool = False,
 ) -> tuple[str, str, str]:
-    """生成极简清爽的每日备忘邮件（主题、纯文本正文、内联样式 HTML 正文，严格零 Emoji）"""
-    today = now.date()
+    """生成极致精简的每日邮件（仅主题日期、非空记录、日程与节假，剔除一切元信息与空占位，零 Emoji）"""
     wd_en = WEEKDAY_EN[now.weekday()]
     date_pill = f"{now.strftime('%m.%d')} {wd_en}"
-    full_date_pill = f"{now.strftime('%Y.%m.%d')} {wd_en}"
-    note_md = note_date.strftime("%m-%d")
-
-    if note_date == today - timedelta(days=1):
-        note_scope = "昨日"
-    elif note_date == today:
-        note_scope = "今日"
-    else:
-        note_scope = note_md
-
-    note_cnt = len(notes)
-    if note_cnt > 0:
-        subject = f"{date_pill} · 日常与日程（{note_cnt} 条记录）"
-    else:
-        subject = f"{date_pill} · 今日日程（{note_scope}无记录）"
+    subject = date_pill
 
     # ---- 纯文本正文 ----
-    txt_lines: list[str] = [
-        f"{full_date_pill} · 日常与日程",
-        "",
-        f"[ {note_scope}记录 · {note_md} ]",
-    ]
+    txt_lines: list[str] = [date_pill]
     if notes:
+        txt_lines.extend(["", "记录"])
         for item in notes:
             hm = item.get("time_hm") or "--:--"
             body_lines = (item.get("content") or "").splitlines() or [""]
-            txt_lines.append(f"{item['idx']}. [{hm}] {body_lines[0]}")
+            txt_lines.append(f"{hm}  {body_lines[0]}")
             for extra_ln in body_lines[1:]:
-                txt_lines.append(f"          {extra_ln}")
-    else:
-        txt_lines.append(f"{note_scope}无日常记录。")
+                txt_lines.append(f"       {extra_ln}")
 
-    txt_lines.extend(["", f"[ 今日日程 · {today.strftime('%m-%d')} ]"])
+    txt_lines.extend(["", "日程"])
     for t in upcoming_targets:
         d_cnt = int(t["days"])
-        badge = "今天" if d_cnt <= 0 else f"{d_cnt} 天"
+        badge = "今天" if d_cnt <= 0 else f"{d_cnt}天"
         short_d = _format_short_date(t["target_date"], d_cnt)
-        txt_lines.append(f"- {badge:>4}  {t['title']} ({short_d})")
+        txt_lines.append(f"{badge:>4}  {t['title']} · {short_d}")
     if upcoming_targets:
-        txt_lines.append("----------")
+        txt_lines.append("──────────")
     h_name, h_days, h_date = holiday_info
-    h_badge = "今天" if h_days <= 0 else f"{h_days} 天"
+    h_badge = "今天" if h_days <= 0 else f"{h_days}天"
     h_short = _format_short_date(h_date, h_days)
-    txt_lines.append(f"- {h_badge:>4}  {h_name} ({h_short})")
-
-    footer_txt = (
-        f"手动触发发送 · {now.strftime('%Y-%m-%d %H:%M')} (Asia/Shanghai)"
-        if is_manual
-        else f"每日定时送达 · {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d} (Asia/Shanghai)"
-    )
-    txt_lines.extend(["", "---", footer_txt])
+    txt_lines.append(f"{h_badge:>4}  {h_name} · {h_short}")
     text_body = "\n".join(txt_lines)
 
-    # ---- 极简刊物风 HTML 正文（纯内联样式，无外链图片/字体，兼容各主流邮箱客户端） ----
+    # ---- 极简刊物风 HTML 正文（纯内联样式，无外链资源、无空区块、无页脚元信息） ----
+    notes_section_html = ""
     if notes:
         note_rows: list[str] = []
         for idx_i, item in enumerate(notes):
@@ -3300,43 +3274,41 @@ def build_daily_email_content(
             )
             border_css = "border-top:1px solid #eceef2;" if idx_i > 0 else ""
             note_rows.append(
-                f'<tr>'
-                f'<td style="padding:10px 12px 10px 0;{border_css}vertical-align:top;width:54px;'
+                '<tr>'
+                f'<td style="padding:10px 12px 10px 0;{border_css}vertical-align:top;width:50px;'
                 f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;'
                 f'color:#64748b;white-space:nowrap;">{hm}</td>'
                 f'<td style="padding:10px 0;{border_css}vertical-align:top;font-size:14px;'
                 f'line-height:1.65;color:#1e293b;word-break:break-word;">{content_html}</td>'
-                f'</tr>'
+                '</tr>'
             )
-        notes_block_html = (
+        notes_section_html = (
+            '<tr><td style="padding:20px 24px;border-bottom:1px solid #e2e8f0;">'
+            '<div style="font-size:12px;font-weight:600;letter-spacing:0.06em;color:#475569;'
+            'margin-bottom:8px;">记录</div>'
             '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
             'style="border-collapse:collapse;">'
             + "".join(note_rows)
-            + "</table>"
-        )
-    else:
-        notes_block_html = (
-            f'<p style="margin:6px 0 0;font-size:14px;line-height:1.6;color:#64748b;">'
-            f"{html.escape(note_scope)}无日常记录。</p>"
+            + '</table></td></tr>'
         )
 
     sched_rows: list[str] = []
     for t in upcoming_targets:
         d_cnt = int(t["days"])
-        badge_txt = "今天" if d_cnt <= 0 else f"{d_cnt} 天"
+        badge_txt = "今天" if d_cnt <= 0 else f"{d_cnt}天"
         badge_bg = "#1e293b" if d_cnt <= 0 else "#f1f5f9"
         badge_fg = "#ffffff" if d_cnt <= 0 else "#334155"
         short_d = html.escape(_format_short_date(t["target_date"], d_cnt))
         sched_rows.append(
             '<tr>'
-            f'<td style="padding:6px 10px 6px 0;width:58px;vertical-align:middle;white-space:nowrap;">'
-            f'<span style="display:inline-block;min-width:44px;text-align:center;padding:2px 6px;'
+            '<td style="padding:6px 10px 6px 0;width:54px;vertical-align:middle;white-space:nowrap;">'
+            f'<span style="display:inline-block;min-width:42px;text-align:center;padding:2px 6px;'
             f'border-radius:4px;background:{badge_bg};color:{badge_fg};'
             f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;">'
             f'{badge_txt}</span></td>'
             f'<td style="padding:6px 8px 6px 0;font-size:14px;color:#0f172a;vertical-align:middle;">'
             f'{html.escape(t["title"])}</td>'
-            f'<td style="padding:6px 0;text-align:right;white-space:nowrap;vertical-align:middle;'
+            '<td style="padding:6px 0;text-align:right;white-space:nowrap;vertical-align:middle;'
             f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:#64748b;">'
             f'{short_d}</td>'
             '</tr>'
@@ -3351,23 +3323,27 @@ def build_daily_email_content(
     h_badge_fg = "#ffffff" if h_days <= 0 else "#3730a3"
     sched_rows.append(
         '<tr>'
-        f'<td style="padding:6px 10px 6px 0;width:58px;vertical-align:middle;white-space:nowrap;">'
-        f'<span style="display:inline-block;min-width:44px;text-align:center;padding:2px 6px;'
+        '<td style="padding:6px 10px 6px 0;width:54px;vertical-align:middle;white-space:nowrap;">'
+        f'<span style="display:inline-block;min-width:42px;text-align:center;padding:2px 6px;'
         f'border-radius:4px;background:{h_badge_bg};color:{h_badge_fg};'
         f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;">'
         f'{h_badge}</span></td>'
         f'<td style="padding:6px 8px 6px 0;font-size:14px;font-weight:600;color:#0f172a;vertical-align:middle;">'
         f'{html.escape(h_name)}</td>'
-        f'<td style="padding:6px 0;text-align:right;white-space:nowrap;vertical-align:middle;'
+        '<td style="padding:6px 0;text-align:right;white-space:nowrap;vertical-align:middle;'
         f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:#64748b;">'
         f'{html.escape(h_short)}</td>'
         '</tr>'
     )
-    sched_block_html = (
+    sched_bg = "background:#f8fafc;" if notes else "background:#ffffff;"
+    sched_section_html = (
+        f'<tr><td style="padding:20px 24px;{sched_bg}">'
+        '<div style="font-size:12px;font-weight:600;letter-spacing:0.06em;color:#475569;'
+        'margin-bottom:10px;">日程</div>'
         '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
         'style="border-collapse:collapse;">'
         + "".join(sched_rows)
-        + "</table>"
+        + '</table></td></tr>'
     )
 
     html_body = (
@@ -3378,26 +3354,15 @@ def build_daily_email_content(
         'font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',\'PingFang SC\','
         '\'Microsoft YaHei\',sans-serif;color:#0f172a;">'
         '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
-        'style="max-width:580px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;'
+        'style="max-width:560px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;'
         'border-radius:10px;overflow:hidden;">'
-        '<tr><td style="padding:24px 24px 16px;border-bottom:1px solid #f1f5f9;">'
+        '<tr><td style="padding:18px 24px;border-bottom:1px solid #f1f5f9;">'
         '<div style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
-        f'font-size:12px;letter-spacing:0.08em;color:#64748b;">{full_date_pill}</div>'
-        '<h1 style="margin:6px 0 0;font-size:20px;font-weight:600;color:#0f172a;">日常与日程</h1>'
+        f'font-size:13px;font-weight:600;letter-spacing:0.08em;color:#334155;">{date_pill}</div>'
         '</td></tr>'
-        '<tr><td style="padding:20px 24px;">'
-        '<div style="font-size:12px;font-weight:600;letter-spacing:0.06em;color:#475569;'
-        f'margin-bottom:8px;">{html.escape(note_scope)}记录 · {note_md}（{note_cnt} 条）</div>'
-        f"{notes_block_html}"
-        '</td></tr>'
-        '<tr><td style="padding:20px 24px;background:#f8fafc;border-top:1px solid #e2e8f0;">'
-        '<div style="font-size:12px;font-weight:600;letter-spacing:0.06em;color:#475569;'
-        f'margin-bottom:10px;">今日日程 · {today.strftime("%m-%d")}</div>'
-        f"{sched_block_html}"
-        '</td></tr>'
-        '<tr><td style="padding:14px 24px;border-top:1px solid #f1f5f9;font-size:12px;color:#94a3b8;">'
-        f"{html.escape(footer_txt)}"
-        '</td></tr></table></body></html>'
+        f"{notes_section_html}"
+        f"{sched_section_html}"
+        '</table></body></html>'
     )
     return subject, text_body, html_body
 
