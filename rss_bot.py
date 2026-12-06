@@ -8,7 +8,7 @@ NewsFlash Telegram Bot
 - 全局 100% 纯文本极简排版，严格零 Emoji，唯一称谓「主人」
 - 主人个人博客专享 ID = 1（列表置顶、专栏置顶、全周期写作活跃度陪伴）
 - 每日 06:00 极简早报：日程倒数 + 节假 + Codeforces / AtCoder / LeetCode 战绩与上海时间赛程 + 英文今日格言 + 赛前 30 分钟提醒
-- 日常记录与每日 07:00 定时邮件：随时 /note 记录日常（支持 Markdown），次日 07:00 自动汇总近 24 小时记录与今日日程/节假发至邮箱（兼容 SMTP 与 Resend 双通道）
+- 日常记录与每日 08:00 定时邮件：随时 /note 记录日常（支持 Markdown），次日 08:00 自动汇总近 24 小时记录与今日日程/节假发至邮箱（兼容 SMTP 与 Resend 双通道）
 - 日程倒数看板：支持完整年份 YYYY-MM-DD，到期自动清理，与节假分区清晰展示
 - 智能时序晋级周期特刊：日报 / 周报 / 月报 / 年报，每晚 22:00 仅推最高层级 1 张精编卡片
 - 自托管 M3E 单页 WebApp 长报引擎 + Telegra.ph 多卷自动降级：零分卷、零重复、等宽精确时间戳、卡片内直达阅读
@@ -111,7 +111,7 @@ POLL_INTERVAL_MINUTES = max(5, int(os.getenv("POLL_INTERVAL_MINUTES", "30") or "
 MORNING_DIGEST_HOUR = int(os.getenv("MORNING_DIGEST_HOUR", "6") or "6")
 MORNING_DIGEST_MINUTE = int(os.getenv("MORNING_DIGEST_MINUTE", "0") or "0")
 DAILY_MAIL_ENABLED = os.getenv("DAILY_MAIL_ENABLED", "").strip().lower()
-DAILY_MAIL_HOUR = int(os.getenv("DAILY_MAIL_HOUR", "7") or "7")
+DAILY_MAIL_HOUR = int(os.getenv("DAILY_MAIL_HOUR", "8") or "8")
 DAILY_MAIL_MINUTE = int(os.getenv("DAILY_MAIL_MINUTE", "0") or "0")
 MAIL_PROVIDER = (os.getenv("MAIL_PROVIDER", "auto").strip().lower() or "auto")
 SMTP_HOST = os.getenv("SMTP_HOST", "").strip()
@@ -3109,7 +3109,7 @@ def count_daily_notes(target_date: date | str | None = None) -> int:
 
 def get_daily_mail_window(now: datetime | None = None) -> tuple[datetime, datetime]:
     """计算当日定时邮件对应的 24 小时统计窗口 [start, end)
-    以当日 DAILY_MAIL_HOUR:DAILY_MAIL_MINUTE 为截止线（默认 [昨日 07:00:00, 今日 07:00:00)），
+    以当日 DAILY_MAIL_HOUR:DAILY_MAIL_MINUTE 为截止线（默认 [昨日 08:00:00, 今日 08:00:00)），
     完整覆盖昨日白天、昨晚以及今日凌晨（如 00:04）写下的所有记录，不漏发也不跨日重复。
     """
     cur = now or datetime.now(TIMEZONE)
@@ -4142,7 +4142,7 @@ HELP_TEXT = (
     "• <code>/del &lt;序号/区间/名称...&gt;</code> - 支持批量移除（如 <code>/del 3 5</code>、<code>/del 10-12</code> 或 <code>/del 源名</code>）\n"
     "• <code>/export</code> - 导出标准 .opml 订阅文件\n"
     "• <b>直接发送 .opml 文件</b> - 并发探测连通性并批量导入\n\n"
-    "<b>五、 日常记录与每日邮件（每天 07:00 自动送达）</b>\n"
+    f"<b>五、 日常记录与每日邮件（每天 {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d} 自动送达）</b>\n"
     "• <code>/note &lt;内容&gt;</code> - 随时记录日常信息（支持多行与 Markdown，带时间戳存档）\n"
     "• <code>/notes [yesterday|日期]</code> - 查看今日、昨日或指定日期的日常记录\n"
     "• <code>/delnote [yesterday] &lt;序号/区间/all&gt;</code> - 删除指定日常记录\n"
@@ -4156,7 +4156,7 @@ HELP_TEXT = (
     "• <code>/blocklist</code> - 查看当前屏蔽规则列表\n"
     "• <code>/block &lt;源序号/名称/*&gt; &lt;词...&gt;</code> - 添加屏蔽词并追溯清理历史缓存\n"
     "• <code>/unblock &lt;规则序号/区间...&gt;</code> 或 <code>/unblock &lt;源&gt; &lt;词&gt;</code> - 批量解除屏蔽\n\n"
-    "<i>每日 06:00 送达早报，07:00 邮件汇总近 24 小时记录与今日日程，全天静默采集，每晚 22:00 准时送达晚报。</i>"
+    f"<i>每日 {MORNING_DIGEST_HOUR:02d}:{MORNING_DIGEST_MINUTE:02d} 送达早报，{DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d} 邮件汇总近 24 小时记录与今日日程，全天静默采集，每晚 {EVENING_DIGEST_HOUR:02d}:{EVENING_DIGEST_MINUTE:02d} 准时送达晚报。</i>"
 )
 
 
@@ -8829,7 +8829,7 @@ async def job_morning_digest(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def job_daily_email(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """每日固定时间（默认 07:00）汇总近 24 小时日常记录（含凌晨记录）+ 今日日程与节假并发送邮件"""
+    """每日固定时间（默认 08:00）汇总近 24 小时日常记录（含凌晨记录）+ 今日日程与节假并发送邮件"""
     if not is_daily_mail_schedule_enabled():
         return
     ok_cfg, cfg_err = is_mail_configured()
