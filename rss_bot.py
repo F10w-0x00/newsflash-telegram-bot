@@ -8,7 +8,7 @@ NewsFlash Telegram Bot
 - 全局 100% 纯文本极简排版，严格零 Emoji，唯一称谓「主人」
 - 主人个人博客专享 ID = 1（列表置顶、专栏置顶、全周期写作活跃度陪伴）
 - 每日 06:00 极简早报：日程倒数 + 节假 + Codeforces / AtCoder / LeetCode 战绩与上海时间赛程 + 英文今日格言 + 赛前 30 分钟提醒
-- 日常记录与每日 07:00 定时邮件：随时 /note 记录日常，次日 07:00 自动汇总昨日记录与今日日程/节假发至邮箱（兼容 SMTP 与 Resend 双通道）
+- 日常记录与每日 07:00 定时邮件：随时 /note 记录日常（支持 Markdown），次日 07:00 自动汇总近 24 小时记录与今日日程/节假发至邮箱（兼容 SMTP 与 Resend 双通道）
 - 日程倒数看板：支持完整年份 YYYY-MM-DD，到期自动清理，与节假分区清晰展示
 - 智能时序晋级周期特刊：日报 / 周报 / 月报 / 年报，每晚 22:00 仅推最高层级 1 张精编卡片
 - 自托管 M3E 单页 WebApp 长报引擎 + Telegra.ph 多卷自动降级：零分卷、零重复、等宽精确时间戳、卡片内直达阅读
@@ -421,6 +421,9 @@ def init_db() -> None:
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_daily_notes_date ON daily_notes(note_date, id);"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_daily_notes_created_at ON daily_notes(created_at, id);"
         )
 
         conn.execute(
@@ -2982,12 +2985,12 @@ async def build_morning_digest_payload(
 
 # ==================== 日常记录与每日定时邮件引擎 ====================
 def extract_note_command_body(raw_text: str) -> str:
-    """提取 /note 命令后的完整正文（保留用户多行换行与内容格式）"""
+    """提取 /note 命令后的完整正文（保留用户多行换行、缩进与 Markdown 格式）"""
     text = raw_text or ""
-    match = re.match(r"^/note(?:@[A-Za-z0-9_]+)?(?:\s+|$)", text, flags=re.IGNORECASE)
+    match = re.match(r"^/note(?:@[A-Za-z0-9_]+)?(?:[ \t]*\r?\n|[ \t]+|$)", text, flags=re.IGNORECASE)
     if not match:
-        return text.strip()
-    return text[match.end() :].strip()
+        return text.strip("\r\n").rstrip()
+    return text[match.end() :].strip("\r\n").rstrip()
 
 
 def resolve_note_date_token(token: str, today: date | None = None) -> date | None:
@@ -3101,6 +3104,67 @@ def count_daily_notes(target_date: date | str | None = None) -> int:
     with get_db() as conn:
         return conn.execute(
             "SELECT COUNT(*) FROM daily_notes WHERE note_date = ?", (d_str,)
+        ).fetchone()[0]
+
+
+def get_daily_mail_window(now: datetime | None = None) -> tuple[datetime, datetime]:
+    """计算当日定时邮件对应的 24 小时统计窗口 [start, end)
+    以当日 DAILY_MAIL_HOUR:DAILY_MAIL_MINUTE 为截止线（默认 [昨日 07:00:00, 今日 07:00:00)），
+    完整覆盖昨日白天、昨晚以及今日凌晨（如 00:04）写下的所有记录，不漏发也不跨日重复。
+    """
+    cur = now or datetime.now(TIMEZONE)
+    cutoff_end = cur.replace(
+        hour=DAILY_MAIL_HOUR,
+        minute=DAILY_MAIL_MINUTE,
+        second=0,
+        microsecond=0,
+    )
+    cutoff_start = cutoff_end - timedelta(days=1)
+    return cutoff_start, cutoff_end
+
+
+def get_next_daily_mail_window(now: datetime | None = None) -> tuple[datetime, datetime]:
+    """计算下一封即将发出的定时邮件所对应的 24 小时统计窗口 [start, end)"""
+    cur = now or datetime.now(TIMEZONE)
+    win_start, win_end = get_daily_mail_window(cur)
+    if cur < win_end:
+        return win_start, win_end
+    return win_end, win_end + timedelta(days=1)
+
+
+def list_daily_notes_in_window(start_dt: datetime, end_dt: datetime) -> list[dict]:
+    """按时间升序返回 [start_dt, end_dt) 时间窗口内的全部日常记录"""
+    start_str = start_dt.strftime("%Y-%m-%d %H:%M:%S")
+    end_str = end_dt.strftime("%Y-%m-%d %H:%M:%S")
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT id, note_date, created_at, content FROM daily_notes "
+            "WHERE created_at >= ? AND created_at < ? ORDER BY created_at ASC, id ASC",
+            (start_str, end_str),
+        ).fetchall()
+    result: list[dict] = []
+    for idx, r in enumerate(rows, 1):
+        created = r["created_at"] or ""
+        result.append(
+            {
+                "idx": idx,
+                "id": r["id"],
+                "note_date": r["note_date"],
+                "created_at": created,
+                "time_hm": created[11:16] if len(created) >= 16 else "",
+                "content": r["content"],
+            }
+        )
+    return result
+
+
+def count_daily_notes_in_window(start_dt: datetime, end_dt: datetime) -> int:
+    start_str = start_dt.strftime("%Y-%m-%d %H:%M:%S")
+    end_str = end_dt.strftime("%Y-%m-%d %H:%M:%S")
+    with get_db() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) FROM daily_notes WHERE created_at >= ? AND created_at < ?",
+            (start_str, end_str),
         ).fetchone()[0]
 
 
@@ -3225,6 +3289,396 @@ def is_mail_configured() -> tuple[bool, str]:
     return True, ""
 
 
+_MD_INLINE_CODE_RE = re.compile(r"(``+)(.+?)\1|`([^`\n]+)`")
+_MD_LINK_RE = re.compile(
+    r"\[([^\]]+)\]\(((?:https?://|mailto:)[^\s()<>]+(?:\([^\s()<>]*\)[^\s()<>]*)*)\)"
+)
+_MD_AUTOLINK_RE = re.compile(r"(?<![A-Za-z0-9_])(https?://[^\s<>\"']+)")
+_MD_BOLD_ITALIC_RE = re.compile(r"\*\*\*(?=\S)(.+?)(?<=\S)\*\*\*")
+_MD_BOLD_STAR_RE = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
+_MD_BOLD_UNDER_RE = re.compile(r"(?<![A-Za-z0-9_])__(?=\S)(.+?)(?<=\S)__(?![A-Za-z0-9_])")
+_MD_STRIKE_RE = re.compile(r"~~(?=\S)(.+?)(?<=\S)~~")
+_MD_ITALIC_STAR_RE = re.compile(r"(?<!\*)\*(?=\S)([^*\n]+?)(?<=\S)\*(?!\*)")
+_MD_ITALIC_UNDER_RE = re.compile(r"(?<![A-Za-z0-9_])_(?=\S)([^_\n]+?)(?<=\S)_(?![A-Za-z0-9_])")
+
+_MD_FENCE_RE = re.compile(r"^\s*(```+|~~~+)(.*)$")
+_MD_HEADING_RE = re.compile(r"^\s*(#{1,6})\s+(.+?)\s*#*\s*$")
+_MD_HR_RE = re.compile(r"^\s*(?:[-*_]\s*){3,}$")
+_MD_QUOTE_RE = re.compile(r"^\s*>\s?(.*)$")
+_MD_TASK_RE = re.compile(r"^([ \t]*)[-*+]\s+\[([ xX]?)\](?!\()\s*(.+)$")
+_MD_UL_RE = re.compile(r"^([ \t]*)[-*+]\s+(.+)$")
+_MD_OL_RE = re.compile(r"^([ \t]*)(\d+)[.)]\s+(.+)$")
+_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
+
+
+def _apply_markdown_emphasis(escaped_text: str) -> str:
+    """在已 HTML 转义且占位保护后的文本上渲染加粗、斜体与删除线"""
+    s = _MD_BOLD_ITALIC_RE.sub(
+        r'<strong style="font-weight:600;color:#0f172a;"><em>\1</em></strong>', escaped_text
+    )
+    s = _MD_BOLD_STAR_RE.sub(r'<strong style="font-weight:600;color:#0f172a;">\1</strong>', s)
+    s = _MD_BOLD_UNDER_RE.sub(r'<strong style="font-weight:600;color:#0f172a;">\1</strong>', s)
+    s = _MD_STRIKE_RE.sub(r'<del style="color:#94a3b8;">\1</del>', s)
+    s = _MD_ITALIC_STAR_RE.sub(r"<em>\1</em>", s)
+    s = _MD_ITALIC_UNDER_RE.sub(r"<em>\1</em>", s)
+    return s
+
+
+def _render_markdown_inline(text: str) -> str:
+    """将单行内联 Markdown 安全渲染为邮件内联样式 HTML（严格转义原始 HTML，防 XSS）"""
+    clean = (text or "").replace("\x00", "")
+    stash: list[str] = []
+
+    def _hold(snippet: str) -> str:
+        idx = len(stash)
+        stash.append(snippet)
+        return f"\x00MD{idx}\x00"
+
+    def _repl_code(m: re.Match) -> str:
+        if m.group(1):
+            code_txt = m.group(2)
+            if len(code_txt) >= 2 and code_txt.startswith(" ") and code_txt.endswith(" "):
+                code_txt = code_txt[1:-1]
+        else:
+            code_txt = m.group(3) or ""
+        return _hold(
+            '<code style="padding:1px 5px;border-radius:4px;background:#f1f5f9;'
+            'color:#0f172a;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
+            f'font-size:12.5px;">{html.escape(code_txt, quote=False)}</code>'
+        )
+
+    s = _MD_INLINE_CODE_RE.sub(_repl_code, clean)
+    s = html.escape(s, quote=True)
+
+    def _repl_link(m: re.Match) -> str:
+        label_html = _apply_markdown_emphasis(m.group(1))
+        url_escaped = m.group(2)
+        return _hold(
+            f'<a href="{url_escaped}" style="color:#2563eb;text-decoration:underline;">'
+            f"{label_html}</a>"
+        )
+
+    s = _MD_LINK_RE.sub(_repl_link, s)
+
+    def _repl_autolink(m: re.Match) -> str:
+        raw_url = m.group(1)
+        trailing = ""
+        while raw_url and raw_url[-1] in ".,;!?)]。，；！？）】":
+            if raw_url[-1] == ")" and raw_url.count("(") >= raw_url.count(")"):
+                break
+            trailing = raw_url[-1] + trailing
+            raw_url = raw_url[:-1]
+        if not raw_url:
+            return m.group(0)
+        return (
+            _hold(
+                f'<a href="{raw_url}" style="color:#2563eb;text-decoration:underline;'
+                f'word-break:break-all;">{raw_url}</a>'
+            )
+            + trailing
+        )
+
+    s = _MD_AUTOLINK_RE.sub(_repl_autolink, s)
+    s = _apply_markdown_emphasis(s)
+
+    for idx in range(len(stash) - 1, -1, -1):
+        s = s.replace(f"\x00MD{idx}\x00", stash[idx])
+    return s
+
+
+def _split_md_table_row(line: str) -> list[str]:
+    stripped = line.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|"):
+        stripped = stripped[:-1]
+    return [cell.strip() for cell in stripped.split("|")]
+
+
+def _is_md_block_starter(lines: list[str], idx: int) -> bool:
+    line = lines[idx]
+    if not line.strip():
+        return True
+    if (
+        _MD_FENCE_RE.match(line)
+        or _MD_HEADING_RE.match(line)
+        or _MD_HR_RE.match(line)
+        or _MD_QUOTE_RE.match(line)
+        or _MD_TASK_RE.match(line)
+        or _MD_UL_RE.match(line)
+        or _MD_OL_RE.match(line)
+    ):
+        return True
+    if idx + 1 < len(lines) and "|" in line and _MD_TABLE_SEP_RE.match(lines[idx + 1]):
+        return True
+    return False
+
+
+def render_note_markdown_html(raw: str, _depth: int = 0) -> str:
+    """将日常记录中的 Markdown 渲染为邮件客户端兼容的内联样式 HTML（零外部依赖、零 Emoji、XSS 安全）"""
+    text = (raw or "").replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    n = len(lines)
+    i = 0
+    blocks: list[str] = []
+
+    while i < n:
+        line = lines[i]
+        if not line.strip():
+            i += 1
+            continue
+
+        is_first = len(blocks) == 0
+
+        # 1. 围栏代码块 ``` / ~~~
+        m_fence = _MD_FENCE_RE.match(line)
+        if m_fence:
+            fence_char = m_fence.group(1)[0]
+            fence_len = len(m_fence.group(1))
+            code_lines: list[str] = []
+            i += 1
+            while i < n:
+                close_m = re.match(
+                    rf"^\s*{re.escape(fence_char)}{{{fence_len},}}\s*$", lines[i]
+                )
+                if close_m:
+                    i += 1
+                    break
+                code_lines.append(lines[i])
+                i += 1
+            mt = "0" if is_first else "8px"
+            code_escaped = html.escape("\n".join(code_lines), quote=False)
+            blocks.append(
+                f'<pre style="margin:{mt} 0 0;padding:10px 12px;background:#f8fafc;'
+                'border:1px solid #e2e8f0;border-radius:6px;overflow-x:auto;'
+                'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
+                'font-size:12px;line-height:1.55;color:#1e293b;white-space:pre-wrap;'
+                f'word-break:break-word;"><code>{code_escaped}</code></pre>'
+            )
+            continue
+
+        # 2. 标题 # .. ######
+        m_head = _MD_HEADING_RE.match(line)
+        if m_head:
+            level = len(m_head.group(1))
+            inner = _render_markdown_inline(m_head.group(2))
+            mt = "0" if is_first else ("12px" if level <= 2 else "10px")
+            if level == 1:
+                style = (
+                    f"margin:{mt} 0 4px;font-size:16px;font-weight:700;"
+                    "color:#0f172a;line-height:1.4;"
+                )
+            elif level == 2:
+                style = (
+                    f"margin:{mt} 0 4px;padding-bottom:3px;border-bottom:1px solid #f1f5f9;"
+                    "font-size:14.5px;font-weight:700;color:#0f172a;line-height:1.4;"
+                )
+            else:
+                style = (
+                    f"margin:{mt} 0 3px;font-size:13.5px;font-weight:600;"
+                    "color:#334155;line-height:1.4;"
+                )
+            blocks.append(f'<div style="{style}">{inner}</div>')
+            i += 1
+            continue
+
+        # 3. 分割线 --- / *** / ___
+        if _MD_HR_RE.match(line):
+            mt = "0" if is_first else "10px"
+            blocks.append(
+                f'<div style="height:1px;background:#e2e8f0;margin:{mt} 0 4px;"></div>'
+            )
+            i += 1
+            continue
+
+        # 4. 引用块 >
+        if _MD_QUOTE_RE.match(line):
+            q_lines: list[str] = []
+            while i < n:
+                mq = _MD_QUOTE_RE.match(lines[i])
+                if not mq:
+                    break
+                q_lines.append(mq.group(1))
+                i += 1
+            mt = "0" if is_first else "8px"
+            if _depth < 2:
+                inner_q = render_note_markdown_html("\n".join(q_lines), _depth=_depth + 1)
+            else:
+                inner_q = "<br>".join(_render_markdown_inline(ql) for ql in q_lines)
+            blocks.append(
+                f'<div style="margin:{mt} 0 0;padding:6px 12px;border-left:3px solid #cbd5e1;'
+                'background:#f8fafc;color:#475569;font-size:13.5px;line-height:1.6;">'
+                f"{inner_q}</div>"
+            )
+            continue
+
+        # 5. Markdown 表格
+        if i + 1 < n and "|" in line and _MD_TABLE_SEP_RE.match(lines[i + 1]):
+            headers = _split_md_table_row(line)
+            sep_cells = _split_md_table_row(lines[i + 1])
+            aligns: list[str] = []
+            for sc in sep_cells:
+                if sc.startswith(":") and sc.endswith(":"):
+                    aligns.append("center")
+                elif sc.endswith(":"):
+                    aligns.append("right")
+                else:
+                    aligns.append("left")
+            i += 2
+            body_rows: list[list[str]] = []
+            while i < n and lines[i].strip() and "|" in lines[i]:
+                body_rows.append(_split_md_table_row(lines[i]))
+                i += 1
+            mt = "0" if is_first else "8px"
+            col_count = max(len(headers), max((len(r) for r in body_rows), default=0))
+            th_html = []
+            for c_idx in range(col_count):
+                al = aligns[c_idx] if c_idx < len(aligns) else "left"
+                h_txt = _render_markdown_inline(headers[c_idx]) if c_idx < len(headers) else ""
+                th_html.append(
+                    f'<th style="padding:6px 8px;text-align:{al};background:#f8fafc;'
+                    'border-bottom:1px solid #e2e8f0;font-weight:600;color:#334155;'
+                    f'font-size:12.5px;">{h_txt}</th>'
+                )
+            tr_html = [f"<tr>{''.join(th_html)}</tr>"]
+            for r_cells in body_rows:
+                td_html = []
+                for c_idx in range(col_count):
+                    al = aligns[c_idx] if c_idx < len(aligns) else "left"
+                    c_txt = (
+                        _render_markdown_inline(r_cells[c_idx]) if c_idx < len(r_cells) else ""
+                    )
+                    td_html.append(
+                        f'<td style="padding:6px 8px;text-align:{al};'
+                        'border-top:1px solid #f1f5f9;color:#1e293b;font-size:13px;'
+                        f'vertical-align:top;">{c_txt}</td>'
+                    )
+                tr_html.append(f"<tr>{''.join(td_html)}</tr>")
+            blocks.append(
+                f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+                f'style="border-collapse:collapse;margin:{mt} 0 0;border:1px solid #e2e8f0;">'
+                + "".join(tr_html)
+                + "</table>"
+            )
+            continue
+
+        # 6. 列表块（任务清单 - [ ] / - [] / - [x]、无序列表、有序列表）
+        if _MD_TASK_RE.match(line) or _MD_UL_RE.match(line) or _MD_OL_RE.match(line):
+            list_rows: list[str] = []
+            while i < n:
+                cur = lines[i]
+                m_task = _MD_TASK_RE.match(cur)
+                m_ul = None if m_task else _MD_UL_RE.match(cur)
+                m_ol = None if (m_task or m_ul) else _MD_OL_RE.match(cur)
+                if not (m_task or m_ul or m_ol):
+                    break
+                i += 1
+                if m_task:
+                    indent_str, mark_ch, body_txt = m_task.group(1), m_task.group(2), m_task.group(3)
+                    item_kind = "task"
+                    checked = mark_ch.lower() == "x"
+                    marker_num = ""
+                elif m_ul:
+                    indent_str, body_txt = m_ul.group(1), m_ul.group(2)
+                    item_kind = "ul"
+                    checked = False
+                    marker_num = ""
+                else:
+                    indent_str, marker_num, body_txt = m_ol.group(1), m_ol.group(2), m_ol.group(3)
+                    item_kind = "ol"
+                    checked = False
+
+                # 吸收紧随其后的缩进续行
+                cont_lines = [body_txt]
+                while (
+                    i < n
+                    and lines[i].strip()
+                    and (lines[i].startswith("  ") or lines[i].startswith("\t"))
+                    and not _is_md_block_starter(lines, i)
+                ):
+                    cont_lines.append(lines[i].strip())
+                    i += 1
+
+                indent_lvl = min(len(indent_str.expandtabs(2)) // 2, 3)
+                pad_left = indent_lvl * 16
+                rendered_body = "<br>".join(_render_markdown_inline(cl) for cl in cont_lines)
+
+                if item_kind == "task":
+                    if checked:
+                        box_html = (
+                            '<span style="display:inline-block;width:11px;height:11px;'
+                            'border:1.5px solid #334155;border-radius:3px;background:#334155;'
+                            'line-height:11px;font-size:10px;">&nbsp;</span>'
+                        )
+                        txt_style = (
+                            "vertical-align:top;padding:2px 0;font-size:14px;line-height:1.6;"
+                            "color:#94a3b8;text-decoration:line-through;word-break:break-word;"
+                        )
+                    else:
+                        box_html = (
+                            '<span style="display:inline-block;width:11px;height:11px;'
+                            'border:1.5px solid #94a3b8;border-radius:3px;background:#ffffff;'
+                            'line-height:11px;font-size:10px;">&nbsp;</span>'
+                        )
+                        txt_style = (
+                            "vertical-align:top;padding:2px 0;font-size:14px;line-height:1.6;"
+                            "color:#1e293b;word-break:break-word;"
+                        )
+                    list_rows.append(
+                        "<tr>"
+                        f'<td style="width:{20 + pad_left}px;vertical-align:top;'
+                        f'padding:4px 6px 2px {pad_left}px;white-space:nowrap;">{box_html}</td>'
+                        f'<td style="{txt_style}">{rendered_body}</td>'
+                        "</tr>"
+                    )
+                elif item_kind == "ul":
+                    list_rows.append(
+                        "<tr>"
+                        f'<td style="width:{14 + pad_left}px;vertical-align:top;'
+                        f'padding:2px 4px 2px {pad_left}px;color:#94a3b8;font-size:14px;'
+                        'line-height:1.6;white-space:nowrap;">&bull;</td>'
+                        '<td style="vertical-align:top;padding:2px 0;font-size:14px;'
+                        f'line-height:1.6;color:#1e293b;word-break:break-word;">{rendered_body}</td>'
+                        "</tr>"
+                    )
+                else:
+                    list_rows.append(
+                        "<tr>"
+                        f'<td style="width:{22 + pad_left}px;vertical-align:top;'
+                        f'padding:2px 6px 2px {pad_left}px;'
+                        'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
+                        f'font-size:12.5px;line-height:1.8;color:#64748b;white-space:nowrap;">'
+                        f"{html.escape(marker_num)}.</td>"
+                        '<td style="vertical-align:top;padding:2px 0;font-size:14px;'
+                        f'line-height:1.6;color:#1e293b;word-break:break-word;">{rendered_body}</td>'
+                        "</tr>"
+                    )
+
+            mt = "0" if is_first else "4px"
+            blocks.append(
+                f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+                f'style="border-collapse:collapse;margin:{mt} 0 0;">'
+                + "".join(list_rows)
+                + "</table>"
+            )
+            continue
+
+        # 7. 普通段落（连续非块起始行合并为软换行）
+        p_lines = [line]
+        i += 1
+        while i < n and not _is_md_block_starter(lines, i):
+            p_lines.append(lines[i])
+            i += 1
+        mt = "0" if is_first else "6px"
+        p_inner = "<br>".join(_render_markdown_inline(pl) for pl in p_lines)
+        blocks.append(
+            f'<div style="margin:{mt} 0 0;font-size:14px;line-height:1.65;'
+            f'color:#1e293b;word-break:break-word;">{p_inner}</div>'
+        )
+
+    return "".join(blocks)
+
+
 def build_daily_email_content(
     now: datetime,
     note_date: date,
@@ -3233,7 +3687,7 @@ def build_daily_email_content(
     holiday_info: tuple[str, int, str],
     is_manual: bool = False,
 ) -> tuple[str, str, str]:
-    """生成极致精简的每日邮件（仅主题日期、非空记录、日程与节假，剔除一切元信息与空占位，零 Emoji）"""
+    """生成极致精简的每日邮件（支持 Markdown 渲染、仅主题日期/非空记录/日程节假、剔除一切元信息与空占位，零 Emoji）"""
     wd_en = WEEKDAY_EN[now.weekday()]
     date_pill = f"{now.strftime('%m.%d')} {wd_en}"
     subject = date_pill
@@ -3269,15 +3723,13 @@ def build_daily_email_content(
         note_rows: list[str] = []
         for idx_i, item in enumerate(notes):
             hm = html.escape(item.get("time_hm") or "--:--")
-            content_html = "<br>".join(
-                html.escape(ln) for ln in (item.get("content") or "").splitlines()
-            )
+            content_html = render_note_markdown_html(item.get("content") or "")
             border_css = "border-top:1px solid #eceef2;" if idx_i > 0 else ""
             note_rows.append(
                 '<tr>'
                 f'<td style="padding:10px 12px 10px 0;{border_css}vertical-align:top;width:50px;'
                 f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;'
-                f'color:#64748b;white-space:nowrap;">{hm}</td>'
+                f'line-height:1.65;color:#64748b;white-space:nowrap;">{hm}</td>'
                 f'<td style="padding:10px 0;{border_css}vertical-align:top;font-size:14px;'
                 f'line-height:1.65;color:#1e293b;word-break:break-word;">{content_html}</td>'
                 '</tr>'
@@ -3443,10 +3895,23 @@ async def send_daily_email_briefing(
     now: datetime | None = None,
     is_manual: bool = False,
     client: httpx.AsyncClient | None = None,
+    note_window: tuple[datetime, datetime] | None = None,
 ) -> dict:
-    """汇总指定日期的日常记录 + 今日日程与节假，并通过已配置的通道发送邮件"""
+    """汇总指定时间窗口或指定日期的日常记录 + 今日日程与节假，并通过已配置的通道发送邮件"""
     cur_now = now or datetime.now(TIMEZONE)
-    target_note_date = note_date or (cur_now.date() - timedelta(days=1))
+    if note_window is not None:
+        win_start, win_end = note_window
+        target_note_date = win_start.date()
+        range_label = f"{win_start.strftime('%m-%d %H:%M')}~{win_end.strftime('%m-%d %H:%M')}"
+    elif note_date is not None:
+        win_start = win_end = None
+        target_note_date = note_date
+        range_label = target_note_date.strftime("%Y-%m-%d")
+    else:
+        win_start, win_end = get_daily_mail_window(cur_now)
+        target_note_date = win_start.date()
+        range_label = f"{win_start.strftime('%m-%d %H:%M')}~{win_end.strftime('%m-%d %H:%M')}"
+
     ok_cfg, cfg_err = is_mail_configured()
     if not ok_cfg:
         return {
@@ -3455,14 +3920,17 @@ async def send_daily_email_briefing(
             "subject": "",
             "note_count": 0,
             "target_count": 0,
-            "note_date": target_note_date.strftime("%Y-%m-%d"),
+            "note_date": range_label,
             "error": cfg_err,
         }
 
     provider = get_active_mail_provider()
     mail_from = get_effective_mail_from(provider)
     recipients = get_mail_recipients()
-    notes = list_daily_notes(target_note_date)
+    if win_start is not None and win_end is not None:
+        notes = list_daily_notes_in_window(win_start, win_end)
+    else:
+        notes = list_daily_notes(target_note_date)
     upcoming_targets = get_upcoming_targets(cur_now.date())
     holiday_info = get_next_holiday(cur_now.date())
 
@@ -3513,7 +3981,7 @@ async def send_daily_email_briefing(
             "subject": subject,
             "note_count": len(notes),
             "target_count": len(upcoming_targets),
-            "note_date": target_note_date.strftime("%Y-%m-%d"),
+            "note_date": range_label,
             "error": err_str,
         }
 
@@ -3524,7 +3992,7 @@ async def send_daily_email_briefing(
         "subject": subject,
         "note_count": len(notes),
         "target_count": len(upcoming_targets),
-        "note_date": target_note_date.strftime("%Y-%m-%d"),
+        "note_date": range_label,
         "error": "",
     }
 
@@ -3538,7 +4006,7 @@ def build_mail_status_html(now: datetime | None = None) -> str:
     mail_from = get_effective_mail_from(provider) if provider else (MAIL_FROM or "未填写")
     last_sent = get_setting("last_daily_mail_at", "尚未发送") or "尚未发送"
     sched_str = (
-        f"每天 {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d}（汇总昨日记录 + 今日日程）"
+        f"每天 {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d}（汇总近 24 小时记录 + 今日日程）"
         if is_daily_mail_schedule_enabled()
         else "已关闭定时发送"
     )
@@ -3550,6 +4018,8 @@ def build_mail_status_html(now: datetime | None = None) -> str:
     status_line = "已就绪" if ok_cfg else f"未就绪（{cfg_err}）"
     today_cnt = count_daily_notes(cur_now.date())
     yest_cnt = count_daily_notes(cur_now.date() - timedelta(days=1))
+    next_win = get_next_daily_mail_window(cur_now)
+    next_cycle_cnt = count_daily_notes_in_window(*next_win)
 
     return (
         "<b>每日邮件配置状态</b>\n\n"
@@ -3559,11 +4029,11 @@ def build_mail_status_html(now: datetime | None = None) -> str:
         f"• 发件地址：<code>{html.escape(mail_from)}</code>\n"
         f"• 收件地址：<code>{html.escape(masked_to)}</code>\n"
         f"• 定时计划：{html.escape(sched_str)}\n"
-        f"• 记录统计：今日 {today_cnt} 条 · 昨日 {yest_cnt} 条\n"
+        f"• 记录统计：今日 {today_cnt} 条 · 昨日 {yest_cnt} 条 · 下期定时 {next_cycle_cnt} 条\n"
         f"• 最近发送：<code>{html.escape(last_sent)}</code>"
         "</blockquote>\n\n"
         "绑定/更换收件邮箱：<code>/mail 你的邮箱地址</code>（解绑：<code>/mail off</code>）\n"
-        "立即发信：<code>/mail</code>（今日）· <code>/mail yesterday</code>（昨日汇总）"
+        "立即发信：<code>/mail</code>（当前/今日）· <code>/mail morning</code>（今早 24h 窗口）· <code>/mail yesterday</code>"
     )
 
 
@@ -3604,7 +4074,7 @@ def build_notes_panel(
 
     ok_cfg, _ = is_mail_configured()
     mail_hint = (
-        f"每日 {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d} 自动汇总昨日记录与今日日程发至邮箱。"
+        f"每日 {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d} 自动汇总近 24 小时记录与今日日程发至邮箱（支持 Markdown）。"
         if ok_cfg
         else "尚未绑定收件邮箱：发送 <code>/mail 你的邮箱地址</code> 或点下方按钮即可绑定。"
     )
@@ -3624,7 +4094,7 @@ def build_notes_panel(
             ],
             [
                 InlineKeyboardButton("发今日邮件", callback_data="a:mail:today"),
-                InlineKeyboardButton("发昨日汇总", callback_data="a:mail:yesterday"),
+                InlineKeyboardButton("发今早汇总", callback_data="a:mail:morning"),
             ],
             [
                 InlineKeyboardButton("设置收件邮箱", callback_data="i:bind_mail_to"),
@@ -3673,10 +4143,10 @@ HELP_TEXT = (
     "• <code>/export</code> - 导出标准 .opml 订阅文件\n"
     "• <b>直接发送 .opml 文件</b> - 并发探测连通性并批量导入\n\n"
     "<b>五、 日常记录与每日邮件（每天 07:00 自动送达）</b>\n"
-    "• <code>/note &lt;内容&gt;</code> - 随时记录日常信息（支持多行，带时间戳存档）\n"
+    "• <code>/note &lt;内容&gt;</code> - 随时记录日常信息（支持多行与 Markdown，带时间戳存档）\n"
     "• <code>/notes [yesterday|日期]</code> - 查看今日、昨日或指定日期的日常记录\n"
     "• <code>/delnote [yesterday] &lt;序号/区间/all&gt;</code> - 删除指定日常记录\n"
-    "• <code>/mail [邮箱地址|off|today|yesterday|status]</code> - 绑定收件邮箱、手动发信或查看状态\n\n"
+    "• <code>/mail [邮箱地址|off|morning|today|yesterday|status]</code> - 绑定收件邮箱、手动发信或查看状态\n\n"
     "<b>六、 日程倒数看板</b>\n"
     "• <code>/targets</code> - 查看进行中的日程倒数（过期自动清理）\n"
     "• <code>/target &lt;日期&gt; &lt;事项&gt;</code> - 新增或更新日程目标\n"
@@ -3686,7 +4156,7 @@ HELP_TEXT = (
     "• <code>/blocklist</code> - 查看当前屏蔽规则列表\n"
     "• <code>/block &lt;源序号/名称/*&gt; &lt;词...&gt;</code> - 添加屏蔽词并追溯清理历史缓存\n"
     "• <code>/unblock &lt;规则序号/区间...&gt;</code> 或 <code>/unblock &lt;源&gt; &lt;词&gt;</code> - 批量解除屏蔽\n\n"
-    "<i>每日 06:00 送达早报，07:00 邮件汇总昨日记录与今日日程，全天静默采集，每晚 22:00 准时送达晚报。</i>"
+    "<i>每日 06:00 送达早报，07:00 邮件汇总近 24 小时记录与今日日程，全天静默采集，每晚 22:00 准时送达晚报。</i>"
 )
 
 
@@ -5232,16 +5702,29 @@ async def cmd_delnote(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 async def _run_manual_mail_send(
     message,
     context: ContextTypes.DEFAULT_TYPE,
-    mode: str = "today",
+    mode: str = "auto",
 ) -> None:
     now = datetime.now(TIMEZONE)
-    target_d = resolve_note_date_token(mode, today=now.date())
-    if target_d is None:
-        await message.reply_text(
-            "日期参数无效，请使用：<code>/mail</code>（今日）、<code>/mail yesterday</code>（昨日汇总）、<code>/mail 2026-12-04</code> 或 <code>/mail status</code>",
-            parse_mode=ParseMode.HTML,
-        )
-        return
+    mode_low = (mode or "auto").strip().lower()
+    note_window: tuple[datetime, datetime] | None = None
+    target_d: date | None = None
+
+    if mode_low in ("morning", "cycle", "24h", "今早", "晨间", "近24小时"):
+        note_window = get_daily_mail_window(now)
+    elif mode_low == "auto":
+        win_start, win_end = get_daily_mail_window(now)
+        if now < win_end:
+            note_window = (win_start, win_end)
+        else:
+            target_d = now.date()
+    else:
+        target_d = resolve_note_date_token(mode_low, today=now.date())
+        if target_d is None:
+            await message.reply_text(
+                "日期参数无效，请使用：<code>/mail</code>（当前/今日）、<code>/mail morning</code>（今早 24h 窗口）、<code>/mail yesterday</code>、<code>/mail 2026-12-04</code> 或 <code>/mail status</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
 
     ok_cfg, cfg_err = is_mail_configured()
     if not ok_cfg:
@@ -5262,6 +5745,7 @@ async def _run_manual_mail_send(
         now=now,
         is_manual=True,
         client=get_http_client(context),
+        note_window=note_window,
     )
     if result["ok"]:
         recipients = ", ".join(mask_email_address(a) for a in get_mail_recipients())
@@ -5313,7 +5797,7 @@ async def _execute_bind_mail_to(message, raw_addr: str) -> None:
     await message.reply_text(
         "<b>收件邮箱已绑定</b>\n\n"
         f"<blockquote>• 收件地址：<code>{html.escape(masked)}</code>\n"
-        f"• 定时计划：每天 {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d} 自动汇总昨日记录与今日日程</blockquote>\n\n"
+        f"• 定时计划：每天 {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d} 自动汇总近 24 小时记录与今日日程</blockquote>\n\n"
         "现在就可以点下方按钮或发送 <code>/mail</code> 实测收信。",
         parse_mode=ParseMode.HTML,
         reply_markup=kb,
@@ -5326,7 +5810,7 @@ async def cmd_mail(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _clear_pending(context)
     args = context.args or []
     if not args:
-        await _run_manual_mail_send(update.effective_message, context, mode="today")
+        await _run_manual_mail_send(update.effective_message, context, mode="auto")
         return
 
     first = args[0].strip()
@@ -6262,7 +6746,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         await _run_morning_preview(update, context)
         return
 
-    if len(parts) == 3 and parts[0] == "a" and parts[1] == "mail" and parts[2] in ("today", "yesterday"):
+    if len(parts) == 3 and parts[0] == "a" and parts[1] == "mail" and parts[2] in ("today", "yesterday", "morning", "auto"):
         _clear_pending(context)
         await query.answer("正在发送邮件...")
         await _run_manual_mail_send(query.message, context, mode=parts[2])
@@ -8345,7 +8829,7 @@ async def job_morning_digest(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def job_daily_email(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """每日固定时间（默认 07:00）汇总昨日日常记录 + 今日日程与节假并发送邮件"""
+    """每日固定时间（默认 07:00）汇总近 24 小时日常记录（含凌晨记录）+ 今日日程与节假并发送邮件"""
     if not is_daily_mail_schedule_enabled():
         return
     ok_cfg, cfg_err = is_mail_configured()
@@ -8353,18 +8837,19 @@ async def job_daily_email(context: ContextTypes.DEFAULT_TYPE) -> None:
         logger.info("跳过定时每日邮件：%s", cfg_err)
         return
     now = datetime.now(TIMEZONE)
-    yesterday = now.date() - timedelta(days=1)
+    mail_window = get_daily_mail_window(now)
     result = await send_daily_email_briefing(
-        note_date=yesterday,
+        note_window=mail_window,
         now=now,
         is_manual=False,
         client=get_http_client(context),
     )
     if result["ok"]:
         logger.info(
-            "定时每日邮件发送成功 (%s): %s（昨日记录 %d 条，日程 %d 项）",
+            "定时每日邮件发送成功 (%s): %s（%s 记录 %d 条，日程 %d 项）",
             result["provider"],
             result["subject"],
+            result["note_date"],
             result["note_count"],
             result["target_count"],
         )
@@ -8376,7 +8861,7 @@ async def job_daily_email(context: ContextTypes.DEFAULT_TYPE) -> None:
                 text=(
                     "<b>每日定时邮件发送失败</b>\n\n"
                     f"原因：<code>{html.escape(result['error'])}</code>\n"
-                    "可稍后发送 <code>/mail yesterday</code> 手动补发。"
+                    "可稍后发送 <code>/mail morning</code> 手动补发。"
                 ),
                 parse_mode=ParseMode.HTML,
             )
