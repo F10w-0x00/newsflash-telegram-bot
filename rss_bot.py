@@ -19,6 +19,7 @@ NewsFlash Telegram Bot
 
 import asyncio
 import datetime as dt_module
+import gc
 import html
 import io
 import json
@@ -1512,6 +1513,7 @@ async def _poll_all_feeds_locked(
         new_articles,
         elapsed,
     )
+    gc.collect()
     return {
         "total_feeds": len(feeds),
         "updated_feeds": updated_feeds,
@@ -6817,7 +6819,13 @@ def _group_articles_for_digest(valid_articles: list[dict]) -> list[dict]:
     source_groups: list[dict] = []
     if master_articles:
         source_groups.append({"name": "主人专栏", "items": master_articles})
-    for _, data in sorted(grouped.items(), key=lambda kv: kv[0]):
+    for _, data in sorted(
+        grouped.items(),
+        key=lambda kv: (
+            1 if len(kv[1]["items"]) >= WEB_DIGEST_AUTO_FOLD_THRESHOLD else 0,
+            kv[0],
+        ),
+    ):
         source_groups.append(data)
     return source_groups
 
@@ -6833,6 +6841,7 @@ _WEB_SOURCE_ACCENTS: list[tuple[str, str]] = [
     ("#9a3412", "#fdba74"),  # Terracotta
 ]
 _WEB_MASTER_ACCENT: tuple[str, str] = ("#8b468c", "#d8b4f8")
+WEB_DIGEST_AUTO_FOLD_THRESHOLD = 40
 
 
 def _extract_web_domain(link: str) -> str:
@@ -6974,7 +6983,11 @@ def render_web_digest_html(
             )
 
         monogram = html.escape(_source_monogram(name, is_master))
+        auto_folded = (not is_master) and len(items) >= WEB_DIGEST_AUTO_FOLD_THRESHOLD
         sec_cls = "feed-sec feed-master" if is_master else "feed-sec"
+        if auto_folded:
+            sec_cls += " folded"
+        fold_expanded = "false" if auto_folded else "true"
         section_blocks.append(
             f'<section class="{sec_cls}" data-src="{src_key}" data-name="{html.escape(name.lower(), quote=True)}" style="{acc_style}">'
             f'<div class="sec-head">'
@@ -6984,7 +6997,7 @@ def render_web_digest_html(
             f"</div>"
             f'<div class="sec-actions">'
             f'<span class="sec-cnt">{len(items)} 篇</span>'
-            f'<button type="button" class="sec-fold" aria-expanded="true" aria-label="折叠或展开此来源">{chev_ico}</button>'
+            f'<button type="button" class="sec-fold" aria-expanded="{fold_expanded}" aria-label="折叠或展开此来源">{chev_ico}</button>'
             f"</div>"
             f"</div>"
             f'<ul class="art-list">{"".join(li_html_parts)}</ul>'
@@ -7530,6 +7543,8 @@ html, body {{
   justify-content: space-between;
   gap: 12px;
   padding: 0 4px 10px;
+  cursor: pointer;
+  user-select: none;
 }}
 .sec-id {{
   display: flex;
@@ -7975,7 +7990,7 @@ html, body {{
   function saveReadSet() {{
     try {{
       var arr = Array.from(readSet);
-      if (arr.length > 2000) arr = arr.slice(arr.length - 2000);
+      if (arr.length > 3000) arr = arr.slice(arr.length - 3000);
       localStorage.setItem(READ_KEY, JSON.stringify(arr));
     }} catch (e) {{}}
   }}
@@ -7992,6 +8007,7 @@ html, body {{
     var srcName = sec.dataset.name || "";
     var cntEl = sec.querySelector(".sec-cnt");
     var secReadEl = sec.querySelector(".sec-read");
+    var secHead = sec.querySelector(".sec-head");
     var foldBtn = sec.querySelector(".sec-fold");
     var items = Array.from(sec.querySelectorAll(".art-item")).map(function(li) {{
       var a = li.querySelector(".art-row");
@@ -8004,13 +8020,15 @@ html, body {{
       if (isRead) li.classList.add("read");
       return {{ li: li, a: a, readBtn: readBtn, url: url, q: q, isRead: isRead }};
     }});
-    if (foldBtn) {{
-      foldBtn.addEventListener("click", function() {{
+    var toggleTarget = secHead || foldBtn;
+    if (toggleTarget) {{
+      toggleTarget.addEventListener("click", function() {{
+        if (window.getSelection && String(window.getSelection()).length) return;
         var folded = sec.classList.toggle("folded");
-        foldBtn.setAttribute("aria-expanded", folded ? "false" : "true");
+        if (foldBtn) foldBtn.setAttribute("aria-expanded", folded ? "false" : "true");
       }});
     }}
-    return {{ sec: sec, srcKey: srcKey, cntEl: cntEl, secReadEl: secReadEl, items: items }};
+    return {{ sec: sec, srcKey: srcKey, cntEl: cntEl, secReadEl: secReadEl, foldBtn: foldBtn, items: items }};
   }});
 
   function updateReadCount() {{
@@ -8116,8 +8134,9 @@ html, body {{
       if (lastVis) lastVis.classList.add("seg-last");
       sr.sec.style.display = secVisible > 0 ? "" : "none";
       if (sr.cntEl) sr.cntEl.textContent = secVisible + " 篇";
-      if (kw && secVisible > 0 && sr.sec.classList.contains("folded")) {{
+      if ((kw || (activeSrc !== "all" && srcMatch)) && secVisible > 0 && sr.sec.classList.contains("folded")) {{
         sr.sec.classList.remove("folded");
+        if (sr.foldBtn) sr.foldBtn.setAttribute("aria-expanded", "true");
       }}
       visibleTotal += secVisible;
     }}
@@ -8793,6 +8812,7 @@ async def send_digest_dispatch(
         link_preview_options=LinkPreviewOptions(is_disabled=True),
         reply_markup=reply_markup,
     )
+    gc.collect()
 
 
 # ==================== 定时任务与预览指令 ====================
