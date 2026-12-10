@@ -6831,16 +6831,16 @@ def _group_articles_for_digest(valid_articles: list[dict]) -> list[dict]:
 
 
 _WEB_SOURCE_ACCENTS: list[tuple[str, str]] = [
-    ("#3355c4", "#8fb4ff"),  # Indigo Cobalt
-    ("#0f766e", "#5eead4"),  # Emerald Teal
-    ("#b45309", "#fbbf24"),  # Warm Amber
-    ("#be3455", "#fda4af"),  # Coral Rose
-    ("#2f7a4d", "#86efac"),  # Sage Forest
-    ("#6d4aff", "#c4b5fd"),  # Deep Violet
-    ("#0369a1", "#7dd3fc"),  # Ocean Cyan
-    ("#9a3412", "#fdba74"),  # Terracotta
+    ("#b86b52", "#da9b84"),  # Morandi Terracotta
+    ("#5c7e6e", "#8fb5a3"),  # Morandi Sage
+    ("#5b7a94", "#92b0c9"),  # Morandi Slate Blue
+    ("#8f7556", "#c2aa8c"),  # Morandi Oat Brown
+    ("#7c6d8a", "#b2a4bf"),  # Morandi Dusty Mauve
+    ("#4d7777", "#84aeae"),  # Morandi Pine Teal
+    ("#a66a73", "#cf98a0"),  # Morandi Dusty Rose
+    ("#737d58", "#a3ad88"),  # Morandi Olive
 ]
-_WEB_MASTER_ACCENT: tuple[str, str] = ("#8b468c", "#d8b4f8")
+_WEB_MASTER_ACCENT: tuple[str, str] = ("#9e4f39", "#df8464")
 WEB_DIGEST_AUTO_FOLD_THRESHOLD = 40
 
 
@@ -6882,7 +6882,7 @@ def render_web_digest_html(
     page_title: str,
     valid_articles: list[dict],
 ) -> str:
-    """生成精雕版 Material 3 Expressive (M3E) 杂志感单页 WebApp 阅读器（双主题切换、分源色标、两行编辑排版、严格零 Emoji）"""
+    """生成 Anthropic 暖纸刊物 × 莫兰迪矿物色 × Apple 克制排印单页 WebApp 阅读器（划线消隐、原生合成音效、五阶全屏烟花、严格零 Emoji）"""
     source_groups = _group_articles_for_digest(valid_articles)
     total_articles = len(valid_articles)
     total_sources = len(source_groups)
@@ -6913,10 +6913,15 @@ def render_web_digest_html(
         '<symbol id="i-moon" viewBox="0 0 24 24">'
         '<path d="M12.2 3.1a8.8 8.8 0 1 0 8.7 10.6 7.1 7.1 0 0 1-8.7-10.6z" fill="currentColor"/>'
         "</symbol>"
+        '<symbol id="i-vol-on" viewBox="0 0 24 24">'
+        '<path d="M14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77zm2.5 8.77c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM3 9v6h4l5 5V4L7 9H3z" fill="currentColor"/>'
+        "</symbol>"
+        '<symbol id="i-vol-off" viewBox="0 0 24 24">'
+        '<path d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3L3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4L9.91 6.09 12 8.18V4z" fill="currentColor"/>'
+        "</symbol>"
         "</svg>"
     )
     pill_chk = '<svg class="pill-ico" aria-hidden="true"><use href="#i-chk"/></svg>'
-    read_chk = '<svg class="read-ico" aria-hidden="true"><use href="#i-chk"/></svg>'
     ext_ico = '<svg class="ext-ico" aria-hidden="true"><use href="#i-ext"/></svg>'
     chev_ico = '<svg class="chev-ico" aria-hidden="true"><use href="#i-chev"/></svg>'
 
@@ -6970,16 +6975,22 @@ def render_web_digest_html(
                 seg_cls += " seg-last"
             li_html_parts.append(
                 f'<li class="{seg_cls}">'
+                f'<div class="art-wrap"><div class="art-card">'
+                f'<button type="button" class="art-chk" aria-label="划掉此条">'
+                f'<span class="chk-ring"><svg class="chk-mark" aria-hidden="true"><use href="#i-chk"/></svg></span>'
+                f"</button>"
                 f'<a class="art-row" href="{safe_link}" target="_blank" rel="noopener noreferrer">'
                 f'<span class="art-body">'
                 f'<span class="art-head">{tag_html}<span class="art-title">{html.escape(clean_title)}</span></span>'
                 f'<span class="art-meta"><span class="ts">{html.escape(ts_raw)}</span>{dom_html}</span>'
                 f"</span>"
                 f'<span class="art-tail">'
-                f'<span class="read-tag" title="点击可取消已读">{read_chk}已读</span>'
+                f'<span class="read-tag" title="链接已打开">已看</span>'
                 f"{ext_ico}"
                 f"</span>"
-                f"</a></li>"
+                f"</a>"
+                f"</div></div>"
+                f"</li>"
             )
 
         monogram = html.escape(_source_monogram(name, is_master))
@@ -6989,7 +7000,7 @@ def render_web_digest_html(
             sec_cls += " folded"
         fold_expanded = "false" if auto_folded else "true"
         section_blocks.append(
-            f'<section class="{sec_cls}" data-src="{src_key}" data-name="{html.escape(name.lower(), quote=True)}" style="{acc_style}">'
+            f'<section class="{sec_cls}" data-src="{src_key}" data-name="{html.escape(name.lower(), quote=True)}" data-label="{html.escape(name, quote=True)}" style="{acc_style}">'
             f'<div class="sec-head">'
             f'<div class="sec-id">'
             f'<span class="sec-mono" aria-hidden="true">{monogram}</span>'
@@ -6997,6 +7008,7 @@ def render_web_digest_html(
             f"</div>"
             f'<div class="sec-actions">'
             f'<span class="sec-cnt">{len(items)} 篇</span>'
+            f'<button type="button" class="sec-clear" title="一键划掉本组全部" aria-label="一键划掉本组全部">全划</button>'
             f'<button type="button" class="sec-fold" aria-expanded="{fold_expanded}" aria-label="折叠或展开此来源">{chev_ico}</button>'
             f"</div>"
             f"</div>"
@@ -7026,32 +7038,37 @@ def render_web_digest_html(
         )
         body_main = (
             f'<main id="list">{"".join(section_blocks)}'
-            '<div id="no-match" class="empty-box" role="status" hidden>没有匹配当前筛选条件的文章。</div>'
+            '<div id="all-done-box" class="empty-box done-box" role="status" hidden>'
+            '<p class="done-title">今日篇目已全部划清</p>'
+            '<p class="done-sub">所有动态仅在本地标记完成，数据库保持完整。可切换上方「已划掉」随时回顾。</p>'
+            '<button type="button" class="done-view-btn" id="view-done-btn">查看已划掉清单</button>'
+            "</div>"
+            '<div id="no-match" class="empty-box" role="status" hidden>当前筛选条件下暂无文章。</div>'
             "</main>"
         )
         hero_sub = f"共收录 {total_articles} 篇精选动态 · 来自 {total_sources} 个订阅源"
         hero_right_html = (
             '<div class="hero-panel">'
-            '<div class="read-meter" title="本页阅读进度">'
+            '<div class="read-meter" title="本页划除进度">'
             '<svg class="read-ring" viewBox="0 0 36 36" aria-hidden="true">'
             '<circle class="ring-bg" cx="18" cy="18" r="15.5"/>'
             '<circle class="ring-fg" id="ring-fg" cx="18" cy="18" r="15.5" stroke-dasharray="97.4" stroke-dashoffset="97.4"/>'
             "</svg>"
             '<div class="meter-txt">'
             f'<span class="meter-val" id="read-stat">0 / {total_articles}</span>'
-            '<span class="meter-lbl" id="read-pct">已读 0%</span>'
+            '<span class="meter-lbl" id="read-pct">已划 0%</span>'
             "</div>"
             "</div>"
-            '<div class="seg-switch" role="group" aria-label="阅读状态筛选">'
-            '<button type="button" class="seg-btn active" id="mode-all" aria-pressed="true">全部</button>'
-            '<button type="button" class="seg-btn" id="unread-toggle" aria-pressed="false">仅看未读</button>'
+            '<div class="seg-switch" role="group" aria-label="视图筛选">'
+            '<button type="button" class="seg-btn active" id="mode-all" aria-pressed="true">待看</button>'
+            '<button type="button" class="seg-btn" id="unread-toggle" aria-pressed="false">已划掉</button>'
             "</div>"
             "</div>"
         )
         footer_html = (
             '<footer class="colophon">'
-            f'<span class="col-note">本期全部 {total_articles} 篇已呈现</span>'
-            '<button type="button" class="col-reset" id="clear-read">清空已读记录</button>'
+            f'<span class="col-note">本期共 {total_articles} 篇 · 点左侧圆圈划除，点标题阅读原文</span>'
+            '<button type="button" class="col-reset" id="clear-read">恢复本页全部</button>'
             "</footer>"
         )
 
@@ -7098,53 +7115,54 @@ def render_web_digest_html(
 </script>
 <style>
 :root {{
-  --bg-canvas: #f2f4f8;
-  --bg-sticky: rgba(242, 244, 248, 0.84);
+  --bg-canvas: #faf8f4;
+  --bg-sticky: rgba(250, 248, 244, 0.88);
   --card: #ffffff;
-  --card-hover: #f9fbff;
-  --card-read: #f7f8fb;
-  --card-border: rgba(15, 23, 42, 0.075);
-  --card-border-strong: rgba(15, 23, 42, 0.13);
-  --card-shadow: 0 1px 2px rgba(15, 23, 42, 0.045);
-  --card-shadow-lg: 0 8px 28px -12px rgba(15, 23, 42, 0.12), 0 1px 3px rgba(15, 23, 42, 0.04);
-  --ink: #111827;
-  --ink-2: #4b5568;
-  --ink-3: #808b9e;
-  --primary: #2b59c3;
+  --card-hover: #fdfbf7;
+  --card-read: #f5f1e9;
+  --card-border: rgba(38, 30, 22, 0.08);
+  --card-border-strong: rgba(38, 30, 22, 0.16);
+  --card-shadow: 0 1px 2px rgba(38, 30, 22, 0.035);
+  --card-shadow-lg: 0 10px 30px -14px rgba(38, 30, 22, 0.10), 0 1px 3px rgba(38, 30, 22, 0.035);
+  --ink: #1f1b17;
+  --ink-2: #5c544b;
+  --ink-3: #91877c;
+  --primary: #c45d3e;
   --on-primary: #ffffff;
-  --primary-soft: #eaf0ff;
-  --primary-ink: #1e429f;
-  --track: #e6eaf2;
-  --master-bg: linear-gradient(135deg, #ffffff 0%, #fbf7fc 100%);
-  --hero-glow: radial-gradient(420px 220px at 94% -10%, rgba(51, 85, 196, 0.11), transparent 72%),
-               radial-gradient(300px 180px at 78% 115%, rgba(139, 70, 140, 0.08), transparent 70%);
-  --ring-track: rgba(15, 23, 42, 0.09);
-  --md-spring-spatial: cubic-bezier(0.34, 1.24, 0.64, 1);
-  --md-spring-shape: cubic-bezier(0.22, 1.08, 0.36, 1);
-  --md-ease-effects: cubic-bezier(0.2, 0, 0, 1);
+  --primary-soft: rgba(196, 93, 62, 0.10);
+  --primary-ink: #9e4429;
+  --track: #eae4d9;
+  --master-bg: linear-gradient(135deg, #ffffff 0%, #faf5ef 100%);
+  --hero-glow: radial-gradient(460px 240px at 94% -10%, rgba(196, 93, 62, 0.075), transparent 72%),
+               radial-gradient(320px 190px at 78% 115%, rgba(143, 117, 86, 0.065), transparent 70%);
+  --ring-track: rgba(38, 30, 22, 0.09);
+  --font-serif: Georgia, "Times New Roman", "Songti SC", "Noto Serif SC", "Source Han Serif SC", serif;
+  --md-spring-spatial: cubic-bezier(0.22, 1, 0.36, 1);
+  --md-spring-shape: cubic-bezier(0.22, 1, 0.36, 1);
+  --md-ease-effects: cubic-bezier(0.25, 0.1, 0.25, 1);
 }}
 :root[data-theme="dark"] {{
-  --bg-canvas: #0c0f15;
-  --bg-sticky: rgba(12, 15, 21, 0.84);
-  --card: #151a24;
-  --card-hover: #1b2230;
-  --card-read: #11151d;
-  --card-border: rgba(255, 255, 255, 0.072);
-  --card-border-strong: rgba(255, 255, 255, 0.14);
-  --card-shadow: 0 1px 3px rgba(0, 0, 0, 0.32);
-  --card-shadow-lg: 0 12px 32px -12px rgba(0, 0, 0, 0.55), 0 1px 2px rgba(0, 0, 0, 0.3);
-  --ink: #edf1f8;
-  --ink-2: #9ba6ba;
-  --ink-3: #6c778c;
-  --primary: #93b8ff;
-  --on-primary: #0a1f44;
-  --primary-soft: rgba(147, 184, 255, 0.15);
-  --primary-ink: #cfe0ff;
-  --track: #1f2635;
-  --master-bg: linear-gradient(135deg, #171a26 0%, #1d1828 100%);
-  --hero-glow: radial-gradient(460px 240px at 94% -10%, rgba(147, 184, 255, 0.14), transparent 72%),
-               radial-gradient(320px 180px at 78% 115%, rgba(216, 180, 248, 0.11), transparent 70%);
-  --ring-track: rgba(255, 255, 255, 0.11);
+  --bg-canvas: #171513;
+  --bg-sticky: rgba(23, 21, 19, 0.88);
+  --card: #201d1a;
+  --card-hover: #27231f;
+  --card-read: #1b1815;
+  --card-border: rgba(245, 238, 226, 0.078);
+  --card-border-strong: rgba(245, 238, 226, 0.16);
+  --card-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+  --card-shadow-lg: 0 14px 34px -14px rgba(0, 0, 0, 0.52), 0 1px 2px rgba(0, 0, 0, 0.26);
+  --ink: #f2ece1;
+  --ink-2: #b2a799;
+  --ink-3: #7d7469;
+  --primary: #df8464;
+  --on-primary: #1f1410;
+  --primary-soft: rgba(223, 132, 100, 0.14);
+  --primary-ink: #f0ae94;
+  --track: #2b2723;
+  --master-bg: linear-gradient(135deg, #221e1b 0%, #27201c 100%);
+  --hero-glow: radial-gradient(460px 240px at 94% -10%, rgba(223, 132, 100, 0.10), transparent 72%),
+               radial-gradient(320px 180px at 78% 115%, rgba(194, 170, 140, 0.08), transparent 70%);
+  --ring-track: rgba(245, 238, 226, 0.11);
 }}
 .pill, .feed-sec {{
   --acc: var(--al, var(--primary));
@@ -7231,6 +7249,16 @@ html, body {{
   width: 14px;
   height: 14px;
 }}
+.hero-utils {{
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}}
+.ico-vol-off {{ display: none; }}
+.ico-vol-on {{ display: block; }}
+.theme-btn.muted .ico-vol-off {{ display: block; }}
+.theme-btn.muted .ico-vol-on {{ display: none; }}
+.theme-btn.muted {{ opacity: 0.72; }}
 .ico-sun {{ display: none; }}
 .ico-moon {{ display: block; }}
 :root[data-theme="dark"] .ico-sun {{ display: block; }}
@@ -7249,10 +7277,11 @@ html, body {{
 }}
 .hero h1 {{
   margin: 0;
-  font-size: clamp(24px, 3.6vw, 32px);
-  font-weight: 800;
-  letter-spacing: -0.03em;
-  line-height: 1.18;
+  font-family: var(--font-serif);
+  font-size: clamp(25px, 3.6vw, 33px);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.22;
   color: var(--ink);
 }}
 .hero-sub {{
@@ -7508,7 +7537,7 @@ html, body {{
   box-shadow: 0 3px 10px -4px color-mix(in srgb, var(--acc, var(--primary)) 55%, transparent);
 }}
 :root[data-theme="dark"] .pill.active {{
-  color: #0b1220;
+  color: #171513;
 }}
 .pill.active .pill-dot {{
   width: 0;
@@ -7595,12 +7624,35 @@ html, body {{
 }}
 .sec-cnt {{
   font-size: 12px;
-  font-weight: 650;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
   padding: 3px 10px;
   border-radius: 12px;
   background: color-mix(in srgb, var(--acc) 11%, var(--card));
   color: var(--acc);
+}}
+.sec-clear {{
+  border: 1px solid var(--card-border);
+  background: transparent;
+  color: var(--ink-3);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 10px;
+  cursor: pointer;
+  transition: background 150ms var(--md-ease-effects), color 150ms var(--md-ease-effects), border-color 150ms var(--md-ease-effects), transform 160ms var(--md-spring-spatial);
+}}
+.sec-clear:hover {{
+  background: var(--primary-soft);
+  border-color: color-mix(in srgb, var(--primary) 30%, transparent);
+  color: var(--primary-ink);
+}}
+.sec-clear:active {{
+  transform: scale(0.94);
+}}
+.sec-clear[hidden] {{
+  display: none;
 }}
 .sec-fold {{
   width: 28px;
@@ -7646,15 +7698,101 @@ html, body {{
   position: relative;
   background: var(--card);
   border: 1px solid var(--card-border);
-  border-radius: 6px;
+  border-radius: 8px;
   box-shadow: var(--card-shadow);
   content-visibility: auto;
-  contain-intrinsic-size: auto 74px;
+  contain-intrinsic-size: auto 72px;
   overflow: hidden;
   transition:
     background 160ms var(--md-ease-effects),
     border-color 160ms var(--md-ease-effects),
+    opacity 220ms var(--md-ease-effects),
+    margin 220ms var(--md-ease-effects);
+}}
+.art-item.striking,
+.art-item.collapsing {{
+  content-visibility: visible;
+}}
+.art-wrap {{
+  display: grid;
+  grid-template-rows: 1fr;
+  transition: grid-template-rows 240ms var(--md-spring-spatial), opacity 200ms var(--md-ease-effects);
+}}
+.art-item.collapsing .art-wrap {{
+  grid-template-rows: 0fr;
+  opacity: 0;
+}}
+.art-item.collapsing {{
+  border-color: transparent;
+  box-shadow: none;
+  margin-top: -3px;
+  pointer-events: none;
+}}
+.art-card {{
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  align-items: stretch;
+}}
+.art-chk {{
+  flex: 0 0 auto;
+  width: 44px;
+  border: none;
+  background: transparent;
+  padding: 0 0 0 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  color: var(--ink-3);
+  transition: transform 160ms var(--md-spring-spatial);
+}}
+.art-chk:active {{
+  transform: scale(0.86);
+}}
+.art-chk:focus-visible {{
+  outline: 2px solid var(--primary);
+  outline-offset: -4px;
+}}
+.chk-ring {{
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1.6px solid var(--card-border-strong);
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition:
+    background 180ms var(--md-ease-effects),
+    border-color 180ms var(--md-ease-effects),
     transform 200ms var(--md-spring-spatial);
+}}
+.art-chk:hover .chk-ring {{
+  border-color: var(--acc, var(--primary));
+  background: color-mix(in srgb, var(--acc, var(--primary)) 10%, transparent);
+}}
+.chk-mark {{
+  width: 12px;
+  height: 12px;
+  color: #ffffff;
+  opacity: 0;
+  transform: scale(0.45);
+  transition: opacity 150ms var(--md-ease-effects), transform 200ms var(--md-spring-spatial);
+}}
+:root[data-theme="dark"] .chk-mark {{
+  color: #171513;
+}}
+.art-item.striking .chk-ring,
+.art-item.done .chk-ring {{
+  background: var(--acc, var(--primary));
+  border-color: var(--acc, var(--primary));
+  transform: scale(1.04);
+}}
+.art-item.striking .chk-mark,
+.art-item.done .chk-mark {{
+  opacity: 1;
+  transform: scale(1);
 }}
 .art-item::before {{
   content: "";
@@ -7682,26 +7820,25 @@ html, body {{
   transform: scaleY(1);
 }}
 .art-item.seg-first {{
-  border-top-left-radius: 20px;
-  border-top-right-radius: 20px;
+  border-top-left-radius: 18px;
+  border-top-right-radius: 18px;
 }}
 .art-item.seg-last {{
-  border-bottom-left-radius: 20px;
-  border-bottom-right-radius: 20px;
+  border-bottom-left-radius: 18px;
+  border-bottom-right-radius: 18px;
 }}
 .art-item:hover {{
   background: var(--card-hover);
   border-color: var(--card-border-strong);
 }}
-.art-item:active {{
-  transform: scale(0.994);
-}}
 .art-row {{
+  flex: 1 1 auto;
+  min-width: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
-  padding: 13px 18px;
+  gap: 12px;
+  padding: 13px 16px 13px 10px;
   text-decoration: none;
   color: var(--ink);
   border-radius: inherit;
@@ -7718,7 +7855,7 @@ html, body {{
   gap: 4px;
   transition: transform 200ms var(--md-spring-spatial);
 }}
-.art-item:hover .art-body {{
+.art-row:hover .art-body {{
   transform: translateX(2px);
 }}
 .art-head {{
@@ -7731,7 +7868,7 @@ html, body {{
   display: inline-flex;
   align-items: center;
   font-size: 11.5px;
-  font-weight: 650;
+  font-weight: 600;
   line-height: 1.3;
   padding: 1.5px 8px;
   border-radius: 7px;
@@ -7740,14 +7877,28 @@ html, body {{
   flex: 0 0 auto;
 }}
 .art-title {{
+  position: relative;
+  display: inline;
   font-size: 15.25px;
-  font-weight: 560;
-  line-height: 1.48;
+  font-weight: 540;
+  line-height: 1.52;
   color: var(--ink);
   word-break: break-word;
-  transition: color 160ms var(--md-ease-effects), opacity 180ms var(--md-ease-effects);
+  background-image: linear-gradient(currentColor, currentColor);
+  background-position: 0 54%;
+  background-repeat: no-repeat;
+  background-size: 0% 1.5px;
+  transition:
+    color 160ms var(--md-ease-effects),
+    opacity 180ms var(--md-ease-effects),
+    background-size 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }}
-.art-item:hover .art-title {{
+.art-item.striking .art-title,
+.art-item.done .art-title {{
+  color: var(--ink-3);
+  background-size: 100% 1.5px;
+}}
+.art-row:hover .art-title {{
   color: var(--primary);
 }}
 .art-meta {{
@@ -7838,6 +7989,127 @@ html, body {{
   border-radius: 22px;
   font-size: 14.5px;
   font-weight: 500;
+}}
+
+.done-box {{
+  padding: 40px 22px;
+}}
+.done-title {{
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--ink);
+}}
+.done-sub {{
+  margin: 8px auto 16px;
+  max-width: 420px;
+  font-size: 13.5px;
+  color: var(--ink-2);
+  line-height: 1.6;
+}}
+.done-view-btn {{
+  border: 1px solid var(--card-border-strong);
+  background: var(--bg-canvas);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 8px 16px;
+  border-radius: 14px;
+  cursor: pointer;
+  transition: background 150ms var(--md-ease-effects), border-color 150ms var(--md-ease-effects);
+}}
+.done-view-btn:hover {{
+  background: var(--primary-soft);
+  border-color: var(--primary);
+  color: var(--primary-ink);
+}}
+
+/* ---- Fullscreen Celebration Canvas, Milestone Banner & Undo Toast ---- */
+#fx-canvas {{
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 60;
+}}
+.fx-banner {{
+  position: fixed;
+  top: clamp(24px, 10vh, 84px);
+  left: 50%;
+  transform: translateX(-50%) translateY(-10px) scale(0.95);
+  z-index: 65;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  padding: 13px 22px;
+  border-radius: 20px;
+  background: var(--bg-sticky);
+  backdrop-filter: blur(18px) saturate(1.4);
+  -webkit-backdrop-filter: blur(18px) saturate(1.4);
+  border: 1px solid color-mix(in srgb, var(--primary) 32%, var(--card-border));
+  box-shadow: 0 18px 46px -14px rgba(38, 30, 22, 0.25);
+  opacity: 0;
+  transition: opacity 280ms var(--md-ease-effects), transform 340ms var(--md-spring-spatial);
+}}
+.fx-banner[hidden] {{ display: none; }}
+.fx-banner.show {{
+  opacity: 1;
+  transform: translateX(-50%) translateY(0) scale(1);
+}}
+.fx-pct {{
+  font-family: var(--font-serif);
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--primary);
+  font-variant-numeric: tabular-nums;
+}}
+.fx-msg {{
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+}}
+.undo-toast {{
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%) translateY(14px);
+  z-index: 50;
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px 10px 18px;
+  border-radius: 16px;
+  background: var(--ink);
+  color: var(--bg-canvas);
+  font-size: 13px;
+  font-weight: 500;
+  box-shadow: 0 12px 32px -8px rgba(0, 0, 0, 0.28);
+  opacity: 0;
+  transition: opacity 180ms var(--md-ease-effects), transform 220ms var(--md-spring-spatial);
+}}
+.undo-toast[hidden] {{ display: none; }}
+.undo-toast.show {{
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}}
+.undo-btn {{
+  border: none;
+  background: var(--primary);
+  color: var(--on-primary);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 650;
+  padding: 5px 12px;
+  border-radius: 10px;
+  cursor: pointer;
+}}
+.undo-btn:hover {{
+  filter: brightness(1.06);
 }}
 
 /* ---- Colophon Footer ---- */
@@ -7939,11 +8211,18 @@ html, body {{
   <header class="hero">
     <div class="hero-top">
       <div class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span><span>Evening Edition</span></div>
-      <button type="button" class="theme-btn" id="theme-btn" aria-label="切换深色或浅色主题">
-        <svg class="ico-sun" aria-hidden="true"><use href="#i-sun"/></svg>
-        <svg class="ico-moon" aria-hidden="true"><use href="#i-moon"/></svg>
-        <span id="theme-lbl">深色</span>
-      </button>
+      <div class="hero-utils">
+        <button type="button" class="theme-btn" id="sound-btn" aria-label="开启或关闭音效">
+          <svg class="ico-vol-on" aria-hidden="true"><use href="#i-vol-on"/></svg>
+          <svg class="ico-vol-off" aria-hidden="true"><use href="#i-vol-off"/></svg>
+          <span id="sound-lbl">音效</span>
+        </button>
+        <button type="button" class="theme-btn" id="theme-btn" aria-label="切换深色或浅色主题">
+          <svg class="ico-sun" aria-hidden="true"><use href="#i-sun"/></svg>
+          <svg class="ico-moon" aria-hidden="true"><use href="#i-moon"/></svg>
+          <span id="theme-lbl">深色</span>
+        </button>
+      </div>
     </div>
     <div class="hero-main">
       <div class="hero-copy">
@@ -7958,6 +8237,9 @@ html, body {{
   {footer_html}
 </div>
 <button id="to-top" type="button" aria-label="返回顶部"><svg class="fab-ico" aria-hidden="true"><use href="#i-up"/></svg><span>顶部</span></button>
+<canvas id="fx-canvas" aria-hidden="true"></canvas>
+<div id="fx-banner" class="fx-banner" role="status" aria-live="polite" hidden><span class="fx-pct" id="fx-pct"></span><span class="fx-msg" id="fx-msg"></span></div>
+<div id="undo-toast" class="undo-toast" role="status" hidden><span id="undo-txt"></span><button type="button" id="undo-btn" class="undo-btn">撤销</button></div>
 <script>
 (function() {{
   var tg = window.Telegram && window.Telegram.WebApp;
@@ -7980,19 +8262,284 @@ html, body {{
     }});
   }}
 
-  var READ_KEY = "nf_read_v1";
-  var readSet = new Set();
+  var SOUND_KEY = "nf_sound_v1";
+  var soundEnabled = true;
   try {{
-    var saved = JSON.parse(localStorage.getItem(READ_KEY) || "[]");
-    if (Array.isArray(saved)) saved.forEach(function(u) {{ readSet.add(u); }});
+    if (localStorage.getItem(SOUND_KEY) === "0") soundEnabled = false;
+  }} catch (e) {{}}
+  var soundBtn = document.getElementById("sound-btn");
+  var soundLbl = document.getElementById("sound-lbl");
+  function refreshSoundBtn() {{
+    if (soundBtn) {{
+      soundBtn.classList.toggle("muted", !soundEnabled);
+      soundBtn.setAttribute("aria-pressed", soundEnabled ? "true" : "false");
+    }}
+    if (soundLbl) soundLbl.textContent = soundEnabled ? "音效" : "静音";
+  }}
+  refreshSoundBtn();
+
+  var audioCtx = null;
+  var streakStep = 0;
+  var lastTickAt = 0;
+  var PENTATONIC = [0, 2, 4, 7, 9, 12, 14, 16];
+
+  function ensureAudio() {{
+    if (!soundEnabled) return null;
+    var Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return null;
+    if (!audioCtx) {{
+      try {{ audioCtx = new Ctx(); }} catch (e) {{ return null; }}
+    }}
+    if (audioCtx.state === "suspended") {{
+      try {{ audioCtx.resume(); }} catch (e) {{}}
+    }}
+    return audioCtx;
+  }}
+
+  function playTone(ctx, freq, delay, dur, gainPeak, type) {{
+    var now = ctx.currentTime + (delay || 0);
+    var osc = ctx.createOscillator();
+    var gain = ctx.createGain();
+    osc.type = type || "triangle";
+    osc.frequency.setValueAtTime(freq, now);
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.exponentialRampToValueAtTime(gainPeak, now + 0.012);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + dur + 0.02);
+  }}
+
+  function playNoiseBurst(ctx, delay, dur, gainPeak, hpFreq) {{
+    try {{
+      var len = Math.max(128, Math.floor(ctx.sampleRate * dur));
+      var buf = ctx.createBuffer(1, len, ctx.sampleRate);
+      var data = buf.getChannelData(0);
+      for (var i = 0; i < len; i++) {{
+        data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+      }}
+      var src = ctx.createBufferSource();
+      src.buffer = buf;
+      var filter = ctx.createBiquadFilter();
+      filter.type = "bandpass";
+      filter.frequency.value = hpFreq || 2400;
+      filter.Q.value = 1.2;
+      var g = ctx.createGain();
+      var start = ctx.currentTime + (delay || 0);
+      g.gain.setValueAtTime(gainPeak, start);
+      g.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+      src.connect(filter);
+      filter.connect(g);
+      g.connect(ctx.destination);
+      src.start(start);
+    }} catch (e) {{}}
+  }}
+
+  function playStrikeSound() {{
+    var ctx = ensureAudio();
+    if (!ctx) return;
+    var nowMs = Date.now();
+    if (nowMs - lastTickAt < 1800) streakStep = Math.min(PENTATONIC.length - 1, streakStep + 1);
+    else streakStep = 0;
+    lastTickAt = nowMs;
+    var semi = PENTATONIC[streakStep];
+    var base = 523.25 * Math.pow(2, semi / 12);
+    playNoiseBurst(ctx, 0, 0.032, 0.045, 2900);
+    playTone(ctx, base, 0.01, 0.13, 0.07, "triangle");
+    playTone(ctx, base * 1.5, 0.035, 0.11, 0.028, "sine");
+  }}
+
+  function playRestoreSound() {{
+    var ctx = ensureAudio();
+    if (!ctx) return;
+    playTone(ctx, 440, 0, 0.09, 0.045, "sine");
+    playTone(ctx, 349.23, 0.045, 0.11, 0.04, "sine");
+  }}
+
+  function playSweepSound() {{
+    var ctx = ensureAudio();
+    if (!ctx) return;
+    var notes = [523.25, 659.25, 783.99, 1046.5];
+    for (var i = 0; i < notes.length; i++) {{
+      playTone(ctx, notes[i], i * 0.055, 0.16, 0.055, "triangle");
+    }}
+  }}
+
+  function playMilestoneSound(pct) {{
+    var ctx = ensureAudio();
+    if (!ctx) return;
+    var chord = pct >= 100
+      ? [523.25, 659.25, 783.99, 987.77, 1046.5, 1318.5]
+      : (pct >= 60 ? [523.25, 659.25, 783.99, 1046.5] : [523.25, 659.25, 783.99]);
+    for (var i = 0; i < chord.length; i++) {{
+      playTone(ctx, chord[i], i * 0.075, 0.42, 0.068, "triangle");
+    }}
+    var pops = pct >= 100 ? 4 : (pct >= 60 ? 3 : 2);
+    for (var k = 0; k < pops; k++) {{
+      var d = 0.08 + k * 0.28;
+      playTone(ctx, 96 - k * 6, d, 0.22, 0.075, "sine");
+      playNoiseBurst(ctx, d + 0.03, 0.16, 0.055, 1900 + k * 450);
+    }}
+  }}
+
+  if (soundBtn) {{
+    soundBtn.addEventListener("click", function() {{
+      soundEnabled = !soundEnabled;
+      try {{ localStorage.setItem(SOUND_KEY, soundEnabled ? "1" : "0"); }} catch (e) {{}}
+      refreshSoundBtn();
+      if (soundEnabled) playStrikeSound();
+    }});
+  }}
+
+  var fxCanvas = document.getElementById("fx-canvas");
+  var fxBanner = document.getElementById("fx-banner");
+  var fxPctEl = document.getElementById("fx-pct");
+  var fxMsgEl = document.getElementById("fx-msg");
+  var fxBannerTimer = 0;
+  var fxParticles = [];
+  var fxRaf = 0;
+  var fxPalette = ["#c45d3e", "#df8464", "#d9a45b", "#e8c58e", "#5c7e6e", "#8fb5a3", "#5b7a94", "#92b0c9", "#a66a73", "#f2ece1"];
+  var reduceMotion = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  var TIER_INFO = {{
+    20: {{ msg: "轻启一页 · 完成两成", bursts: 3, count: 44, hold: 2300 }},
+    40: {{ msg: "渐入佳境 · 完成四成", bursts: 5, count: 52, hold: 2500 }},
+    60: {{ msg: "过半从容 · 完成六成", bursts: 7, count: 64, hold: 2800 }},
+    80: {{ msg: "尾声将至 · 完成八成", bursts: 9, count: 72, hold: 3100 }},
+    100: {{ msg: "今日已全部清零", bursts: 14, count: 86, hold: 3800 }}
+  }};
+
+  function resizeFxCanvas() {{
+    if (!fxCanvas) return;
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    fxCanvas.width = Math.floor(window.innerWidth * dpr);
+    fxCanvas.height = Math.floor(window.innerHeight * dpr);
+  }}
+
+  function spawnFireworkBurst(cx, cy, count) {{
+    var baseHue = fxPalette[Math.floor(Math.random() * fxPalette.length)];
+    for (var i = 0; i < count; i++) {{
+      var angle = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.28;
+      var speed = 2.4 + Math.random() * 6.4;
+      var isRibbon = i % 4 === 0;
+      fxParticles.push({{
+        x: cx,
+        y: cy,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed - 1.2,
+        gravity: isRibbon ? 0.055 : 0.11,
+        drag: isRibbon ? 0.965 : 0.975,
+        size: isRibbon ? 4.4 : (2.1 + Math.random() * 2.2),
+        color: i % 3 === 0 ? baseHue : fxPalette[Math.floor(Math.random() * fxPalette.length)],
+        alpha: 1,
+        decay: isRibbon ? 0.011 : (0.014 + Math.random() * 0.012),
+        ribbon: isRibbon,
+        rot: Math.random() * Math.PI * 2,
+        vrot: (Math.random() - 0.5) * 0.25
+      }});
+    }}
+  }}
+
+  function tickFxLoop() {{
+    if (!fxCanvas) return;
+    var ctx = fxCanvas.getContext("2d");
+    if (!ctx) return;
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+
+    var nextList = [];
+    for (var i = 0; i < fxParticles.length; i++) {{
+      var p = fxParticles[i];
+      p.vx *= p.drag;
+      p.vy = p.vy * p.drag + p.gravity;
+      p.x += p.vx;
+      p.y += p.vy;
+      p.alpha -= p.decay;
+      p.rot += p.vrot;
+      if (p.alpha <= 0.02) continue;
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, p.alpha);
+      ctx.fillStyle = p.color;
+      if (p.ribbon) {{
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.rot);
+        ctx.fillRect(-p.size, -p.size * 0.42, p.size * 2, p.size * 0.84);
+      }} else {{
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+        ctx.fill();
+      }}
+      ctx.restore();
+      nextList.push(p);
+    }}
+    fxParticles = nextList;
+    if (fxParticles.length > 0) {{
+      fxRaf = window.requestAnimationFrame(tickFxLoop);
+    }} else {{
+      fxRaf = 0;
+      ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+    }}
+  }}
+
+  function triggerCelebration(pct) {{
+    var tier = TIER_INFO[pct];
+    if (!tier) return;
+    playMilestoneSound(pct);
+    if (fxBanner && fxPctEl && fxMsgEl) {{
+      fxPctEl.textContent = pct + "%";
+      fxMsgEl.textContent = tier.msg;
+      fxBanner.hidden = false;
+      window.requestAnimationFrame(function() {{ fxBanner.classList.add("show"); }});
+      window.clearTimeout(fxBannerTimer);
+      fxBannerTimer = window.setTimeout(function() {{
+        fxBanner.classList.remove("show");
+        window.setTimeout(function() {{
+          if (!fxBanner.classList.contains("show")) fxBanner.hidden = true;
+        }}, 300);
+      }}, tier.hold);
+    }}
+    if (reduceMotion || !fxCanvas) return;
+    resizeFxCanvas();
+    for (var b = 0; b < tier.bursts; b++) {{
+      (function(idx) {{
+        window.setTimeout(function() {{
+          var w = window.innerWidth;
+          var h = window.innerHeight;
+          var bx = w * (0.16 + Math.random() * 0.68);
+          var by = h * (0.16 + Math.random() * 0.44);
+          spawnFireworkBurst(bx, by, tier.count);
+          if (!fxRaf) fxRaf = window.requestAnimationFrame(tickFxLoop);
+        }}, idx * (pct >= 100 ? 250 : 210));
+      }})(b);
+    }}
+  }}
+
+  var READ_KEY = "nf_read_v1";
+  var DONE_KEY = "nf_done_v2";
+  var MS_KEY = "nf_ms_v1:" + (window.location ? window.location.pathname : "");
+  var readSet = new Set();
+  var doneSet = new Set();
+  var maxMilestone = 0;
+  try {{
+    var savedRead = JSON.parse(localStorage.getItem(READ_KEY) || "[]");
+    if (Array.isArray(savedRead)) savedRead.forEach(function(u) {{ readSet.add(u); }});
+    var savedDone = JSON.parse(localStorage.getItem(DONE_KEY) || "[]");
+    if (Array.isArray(savedDone)) savedDone.forEach(function(u) {{ doneSet.add(u); }});
+    var savedMs = parseInt(localStorage.getItem(MS_KEY) || "0", 10);
+    if (!isNaN(savedMs)) maxMilestone = savedMs;
   }} catch (e) {{}}
 
-  function saveReadSet() {{
+  function saveUrlSet(key, setObj) {{
     try {{
-      var arr = Array.from(readSet);
+      var arr = Array.from(setObj);
       if (arr.length > 3000) arr = arr.slice(arr.length - 3000);
-      localStorage.setItem(READ_KEY, JSON.stringify(arr));
+      localStorage.setItem(key, JSON.stringify(arr));
     }} catch (e) {{}}
+  }}
+  function saveMilestone(val) {{
+    maxMilestone = val;
+    try {{ localStorage.setItem(MS_KEY, String(val)); }} catch (e) {{}}
   }}
 
   var totalCount = {total_articles};
@@ -8000,25 +8547,29 @@ html, body {{
   var readStatEl = document.getElementById("read-stat");
   var readPctEl = document.getElementById("read-pct");
   var ringFg = document.getElementById("ring-fg");
-  var unreadOnly = false;
+  var showDone = false;
 
   var secRecords = Array.from(document.querySelectorAll(".feed-sec")).map(function(sec) {{
     var srcKey = sec.dataset.src || "";
     var srcName = sec.dataset.name || "";
+    var srcLabel = sec.dataset.label || srcName;
     var cntEl = sec.querySelector(".sec-cnt");
     var secReadEl = sec.querySelector(".sec-read");
     var secHead = sec.querySelector(".sec-head");
+    var secClearBtn = sec.querySelector(".sec-clear");
     var foldBtn = sec.querySelector(".sec-fold");
     var items = Array.from(sec.querySelectorAll(".art-item")).map(function(li) {{
       var a = li.querySelector(".art-row");
+      var chkBtn = li.querySelector(".art-chk");
       var headEl = li.querySelector(".art-head");
       var domEl = li.querySelector(".dom");
-      var readBtn = li.querySelector(".read-tag");
       var url = a ? a.href : "";
       var q = (srcName + " " + (headEl ? headEl.textContent : "") + " " + (domEl ? domEl.textContent : "")).toLowerCase();
       var isRead = Boolean(url && readSet.has(url));
+      var isDone = Boolean(url && doneSet.has(url));
       if (isRead) li.classList.add("read");
-      return {{ li: li, a: a, readBtn: readBtn, url: url, q: q, isRead: isRead }};
+      if (isDone) li.classList.add("done");
+      return {{ li: li, a: a, chkBtn: chkBtn, url: url, q: q, isRead: isRead, isDone: isDone, animating: false }};
     }});
     var toggleTarget = secHead || foldBtn;
     if (toggleTarget) {{
@@ -8028,29 +8579,63 @@ html, body {{
         if (foldBtn) foldBtn.setAttribute("aria-expanded", folded ? "false" : "true");
       }});
     }}
-    return {{ sec: sec, srcKey: srcKey, cntEl: cntEl, secReadEl: secReadEl, foldBtn: foldBtn, items: items }};
+    return {{ sec: sec, srcKey: srcKey, srcLabel: srcLabel, cntEl: cntEl, secReadEl: secReadEl, secClearBtn: secClearBtn, foldBtn: foldBtn, items: items }};
   }});
 
-  function updateReadCount() {{
+  function computeDoneCount() {{
     var count = 0;
     for (var i = 0; i < secRecords.length; i++) {{
       var sr = secRecords[i];
-      var secRead = 0;
+      var secDone = 0;
       for (var j = 0; j < sr.items.length; j++) {{
-        if (sr.items[j].isRead) secRead++;
+        if (sr.items[j].isDone) secDone++;
       }}
-      count += secRead;
+      count += secDone;
       if (sr.secReadEl) {{
-        sr.secReadEl.textContent = secRead > 0 ? ("已读 " + secRead + "/" + sr.items.length) : "";
+        sr.secReadEl.textContent = secDone > 0 ? ("已划 " + secDone + "/" + sr.items.length) : "";
       }}
     }}
     if (readStatEl) readStatEl.textContent = count + " / " + totalCount;
     var pct = totalCount > 0 ? Math.round((count / totalCount) * 100) : 0;
-    if (readPctEl) readPctEl.textContent = "已读 " + pct + "%";
+    if (readPctEl) readPctEl.textContent = "已划 " + pct + "%";
     if (ringFg) {{
       var ratio = totalCount > 0 ? (count / totalCount) : 0;
       ringFg.style.strokeDashoffset = (RING_CIRC * (1 - ratio)).toFixed(2);
     }}
+    return {{ count: count, pct: pct }};
+  }}
+
+  function checkMilestones(pct) {{
+    var tiers = [20, 40, 60, 80, 100];
+    var crossed = 0;
+    for (var i = 0; i < tiers.length; i++) {{
+      if (pct >= tiers[i] && tiers[i] > maxMilestone) crossed = tiers[i];
+    }}
+    if (crossed > 0) {{
+      saveMilestone(crossed);
+      triggerCelebration(crossed);
+    }}
+  }}
+
+  var undoToast = document.getElementById("undo-toast");
+  var undoTxt = document.getElementById("undo-txt");
+  var undoBtn = document.getElementById("undo-btn");
+  var undoTimer = 0;
+  var lastUndoBatch = [];
+
+  function showUndo(batch, label) {{
+    lastUndoBatch = batch.slice();
+    if (!undoToast || !undoTxt) return;
+    undoTxt.textContent = label;
+    undoToast.hidden = false;
+    window.requestAnimationFrame(function() {{ undoToast.classList.add("show"); }});
+    window.clearTimeout(undoTimer);
+    undoTimer = window.setTimeout(function() {{
+      undoToast.classList.remove("show");
+      window.setTimeout(function() {{
+        if (!undoToast.classList.contains("show")) undoToast.hidden = true;
+      }}, 220);
+    }}, 4800);
   }}
 
   function setItemRead(rec, state) {{
@@ -8059,21 +8644,113 @@ html, body {{
     rec.li.classList.toggle("read", state);
     if (state) readSet.add(rec.url);
     else readSet.delete(rec.url);
-    saveReadSet();
-    updateReadCount();
-    if (unreadOnly) applyFilter();
+    saveUrlSet(READ_KEY, readSet);
   }}
 
+  function dismissSingle(rec) {{
+    if (rec.animating || rec.isDone) return;
+    rec.animating = true;
+    playStrikeSound();
+    rec.li.classList.add("striking");
+    var collapseDelay = reduceMotion ? 10 : 180;
+    var finishDelay = reduceMotion ? 20 : 410;
+    window.setTimeout(function() {{
+      if (rec.li.classList.contains("striking")) rec.li.classList.add("collapsing");
+    }}, collapseDelay);
+    window.setTimeout(function() {{
+      rec.animating = false;
+      rec.isDone = true;
+      rec.li.classList.remove("striking", "collapsing");
+      rec.li.classList.add("done");
+      doneSet.add(rec.url);
+      saveUrlSet(DONE_KEY, doneSet);
+      var st = computeDoneCount();
+      applyFilter();
+      showUndo([rec], "已划掉 1 篇");
+      checkMilestones(st.pct);
+    }}, finishDelay);
+  }}
+
+  function restoreSingle(rec) {{
+    if (!rec.isDone) return;
+    playRestoreSound();
+    rec.isDone = false;
+    rec.li.classList.remove("done", "striking", "collapsing");
+    doneSet.delete(rec.url);
+    saveUrlSet(DONE_KEY, doneSet);
+    computeDoneCount();
+    applyFilter();
+  }}
+
+  if (undoBtn) {{
+    undoBtn.addEventListener("click", function() {{
+      if (!lastUndoBatch.length) return;
+      playRestoreSound();
+      for (var i = 0; i < lastUndoBatch.length; i++) {{
+        var r = lastUndoBatch[i];
+        r.isDone = false;
+        r.animating = false;
+        r.li.classList.remove("done", "striking", "collapsing");
+        doneSet.delete(r.url);
+      }}
+      lastUndoBatch = [];
+      saveUrlSet(DONE_KEY, doneSet);
+      computeDoneCount();
+      applyFilter();
+      if (undoToast) {{
+        undoToast.classList.remove("show");
+        undoToast.hidden = true;
+      }}
+    }});
+  }}
+
+  var activeSrc = "all";
+  var qInput = document.getElementById("q");
+  var clearBtn = document.getElementById("q-clear");
+  var statEl = document.getElementById("match-stat");
+  var allDoneBox = document.getElementById("all-done-box");
+  var viewDoneBtn = document.getElementById("view-done-btn");
+  var noMatchEl = document.getElementById("no-match");
+  var modeAllBtn = document.getElementById("mode-all");
+  var unreadToggle = document.getElementById("unread-toggle");
+
   secRecords.forEach(function(secRec) {{
+    if (secRec.secClearBtn) {{
+      secRec.secClearBtn.addEventListener("click", function(ev) {{
+        ev.preventDefault();
+        ev.stopPropagation();
+        var kwNow = (qInput ? qInput.value : "").trim().toLowerCase();
+        var batch = [];
+        for (var j = 0; j < secRec.items.length; j++) {{
+          var r = secRec.items[j];
+          if (!r.isDone && !r.animating && (!kwNow || r.q.indexOf(kwNow) !== -1)) batch.push(r);
+        }}
+        if (!batch.length) return;
+        playSweepSound();
+        for (var k = 0; k < batch.length; k++) {{
+          batch[k].isDone = true;
+          batch[k].animating = false;
+          batch[k].li.classList.remove("striking", "collapsing");
+          batch[k].li.classList.add("done");
+          doneSet.add(batch[k].url);
+        }}
+        saveUrlSet(DONE_KEY, doneSet);
+        var st = computeDoneCount();
+        applyFilter();
+        showUndo(batch, "已划掉「" + secRec.srcLabel + "」" + batch.length + " 篇");
+        checkMilestones(st.pct);
+      }});
+    }}
     secRec.items.forEach(function(rec) {{
-      if (!rec.a) return;
-      if (rec.readBtn) {{
-        rec.readBtn.addEventListener("click", function(ev) {{
+      if (rec.chkBtn) {{
+        rec.chkBtn.addEventListener("click", function(ev) {{
           ev.preventDefault();
           ev.stopPropagation();
-          setItemRead(rec, false);
+          if (showDone) restoreSingle(rec);
+          else dismissSingle(rec);
         }});
       }}
+      if (!rec.a) return;
       rec.a.addEventListener("click", function(ev) {{
         setItemRead(rec, true);
         if (inTg && typeof tg.openLink === "function") {{
@@ -8086,24 +8763,15 @@ html, body {{
       }});
     }});
   }});
-  updateReadCount();
-
-  var activeSrc = "all";
-  var qInput = document.getElementById("q");
-  var clearBtn = document.getElementById("q-clear");
-  var statEl = document.getElementById("match-stat");
-  var noMatchEl = document.getElementById("no-match");
-  var modeAllBtn = document.getElementById("mode-all");
-  var unreadToggle = document.getElementById("unread-toggle");
 
   function syncReadModeBtns() {{
     if (modeAllBtn) {{
-      modeAllBtn.classList.toggle("active", !unreadOnly);
-      modeAllBtn.setAttribute("aria-pressed", unreadOnly ? "false" : "true");
+      modeAllBtn.classList.toggle("active", !showDone);
+      modeAllBtn.setAttribute("aria-pressed", showDone ? "false" : "true");
     }}
     if (unreadToggle) {{
-      unreadToggle.classList.toggle("active", unreadOnly);
-      unreadToggle.setAttribute("aria-pressed", unreadOnly ? "true" : "false");
+      unreadToggle.classList.toggle("active", showDone);
+      unreadToggle.setAttribute("aria-pressed", showDone ? "true" : "false");
     }}
   }}
 
@@ -8111,6 +8779,7 @@ html, body {{
     var kw = (qInput ? qInput.value : "").trim().toLowerCase();
     if (clearBtn) clearBtn.hidden = !kw;
     var visibleTotal = 0;
+    var pendingTotal = 0;
 
     for (var i = 0; i < secRecords.length; i++) {{
       var sr = secRecords[i];
@@ -8121,7 +8790,9 @@ html, body {{
 
       for (var j = 0; j < sr.items.length; j++) {{
         var rec = sr.items[j];
-        var ok = srcMatch && (!unreadOnly || !rec.isRead) && (!kw || rec.q.indexOf(kw) !== -1);
+        if (!rec.isDone) pendingTotal++;
+        var stateOk = showDone ? rec.isDone : !rec.isDone;
+        var ok = srcMatch && stateOk && (!kw || rec.q.indexOf(kw) !== -1);
         rec.li.style.display = ok ? "" : "none";
         rec.li.classList.remove("seg-first", "seg-last");
         if (ok) {{
@@ -8134,6 +8805,7 @@ html, body {{
       if (lastVis) lastVis.classList.add("seg-last");
       sr.sec.style.display = secVisible > 0 ? "" : "none";
       if (sr.cntEl) sr.cntEl.textContent = secVisible + " 篇";
+      if (sr.secClearBtn) sr.secClearBtn.hidden = showDone || secVisible === 0;
       if ((kw || (activeSrc !== "all" && srcMatch)) && secVisible > 0 && sr.sec.classList.contains("folded")) {{
         sr.sec.classList.remove("folded");
         if (sr.foldBtn) sr.foldBtn.setAttribute("aria-expanded", "true");
@@ -8141,25 +8813,38 @@ html, body {{
       visibleTotal += secVisible;
     }}
 
-    if (statEl) statEl.textContent = (kw || activeSrc !== "all" || unreadOnly) ? ("显示 " + visibleTotal + " 篇") : "";
-    if (noMatchEl) noMatchEl.hidden = visibleTotal > 0;
+    if (statEl) statEl.textContent = (kw || activeSrc !== "all" || showDone) ? ("显示 " + visibleTotal + " 篇") : "";
+    var isAllDone = !showDone && !kw && activeSrc === "all" && totalCount > 0 && pendingTotal === 0;
+    if (allDoneBox) allDoneBox.hidden = !isAllDone;
+    if (noMatchEl) noMatchEl.hidden = isAllDone || visibleTotal > 0;
   }}
 
   if (modeAllBtn) {{
     modeAllBtn.addEventListener("click", function() {{
-      if (!unreadOnly) return;
-      unreadOnly = false;
+      if (!showDone) return;
+      showDone = false;
       syncReadModeBtns();
       applyFilter();
     }});
   }}
   if (unreadToggle) {{
     unreadToggle.addEventListener("click", function() {{
-      unreadOnly = !unreadOnly;
+      if (showDone) return;
+      showDone = true;
       syncReadModeBtns();
       applyFilter();
     }});
   }}
+  if (viewDoneBtn) {{
+    viewDoneBtn.addEventListener("click", function() {{
+      showDone = true;
+      syncReadModeBtns();
+      applyFilter();
+    }});
+  }}
+
+  computeDoneCount();
+  applyFilter();
 
   var pillsWrap = document.getElementById("pills");
   if (pillsWrap) {{
@@ -8188,10 +8873,10 @@ html, body {{
       if (ev.key === "/" && document.activeElement !== qInput) {{
         ev.preventDefault();
         qInput.focus();
-      }} else if (ev.key === "Escape" && (qInput.value || activeSrc !== "all" || unreadOnly)) {{
+      }} else if (ev.key === "Escape" && (qInput.value || activeSrc !== "all" || showDone)) {{
         qInput.value = "";
         activeSrc = "all";
-        unreadOnly = false;
+        showDone = false;
         syncReadModeBtns();
         if (pillsWrap) {{
           pillsWrap.querySelectorAll(".pill").forEach(function(p) {{
@@ -8212,26 +8897,34 @@ html, body {{
     clearReadBtn.addEventListener("click", function() {{
       if (!clearReadBtn.classList.contains("confirm")) {{
         clearReadBtn.classList.add("confirm");
-        clearReadBtn.textContent = "再次点击确认清空";
+        clearReadBtn.textContent = "再次点击确认恢复";
         clearArmTimer = window.setTimeout(function() {{
           clearReadBtn.classList.remove("confirm");
-          clearReadBtn.textContent = "清空已读记录";
+          clearReadBtn.textContent = "恢复本页全部";
         }}, 3500);
         return;
       }}
       window.clearTimeout(clearArmTimer);
       clearReadBtn.classList.remove("confirm");
-      clearReadBtn.textContent = "清空已读记录";
+      clearReadBtn.textContent = "恢复本页全部";
+      playRestoreSound();
       for (var i = 0; i < secRecords.length; i++) {{
         var items = secRecords[i].items;
         for (var j = 0; j < items.length; j++) {{
           items[j].isRead = false;
-          items[j].li.classList.remove("read");
+          items[j].isDone = false;
+          items[j].animating = false;
+          items[j].li.classList.remove("read", "done", "striking", "collapsing");
           readSet.delete(items[j].url);
+          doneSet.delete(items[j].url);
         }}
       }}
-      saveReadSet();
-      updateReadCount();
+      showDone = false;
+      syncReadModeBtns();
+      saveUrlSet(READ_KEY, readSet);
+      saveUrlSet(DONE_KEY, doneSet);
+      saveMilestone(0);
+      computeDoneCount();
       applyFilter();
     }});
   }}
