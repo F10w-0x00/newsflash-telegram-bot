@@ -7,9 +7,9 @@ NewsFlash Telegram Bot
 - 33 套二次元伴侣人设无重复袋式轮换（纯净台词，绝无设定标签与自我标称）
 - 全局 100% 纯文本极简排版，严格零 Emoji，唯一称谓「主人」
 - 主人个人博客专享 ID = 1（列表置顶、专栏置顶、全周期写作活跃度陪伴）
-- 每日 06:00 极简早报：日程倒数 + 节假 + Codeforces / AtCoder / LeetCode 战绩与上海时间赛程 + 英文今日格言 + 赛前 30 分钟提醒
+- 每日 06:00 极简早报：日程倒数（支持 24 小时制时间段与提前 24h 提醒）+ 节假 + Codeforces / AtCoder / LeetCode 战绩与上海时间赛程 + 英文今日格言 + 赛前 30 分钟提醒
 - 日常记录与每日 08:00 定时邮件：随时 /note 记录日常（支持 Markdown），次日 08:00 自动汇总近 24 小时记录与今日日程/节假发至邮箱（兼容 SMTP 与 Resend 双通道）
-- 日程倒数看板：支持完整年份 YYYY-MM-DD，到期自动清理，与节假分区清晰展示
+- 日程倒数看板：支持 YYYY-MM-DD 与可选 24 小时制时间/时间段（如 12-23 15:05-16:40），到期自动清理，与节假分区清晰展示
 - 智能时序晋级周期特刊：日报 / 周报 / 月报 / 年报，每晚 22:00 仅推最高层级 1 张精编卡片
 - 自托管 M3E 单页 WebApp 长报引擎 + Telegra.ph 多卷自动降级：零分卷、零重复、等宽精确时间戳、卡片内直达阅读
 - 并发 RSS/Atom 静默轮询（支持 ETag / Last-Modified 条件请求、源健康度监控、自动清理过期缓存）
@@ -409,6 +409,7 @@ def init_db() -> None:
             """
         )
         _ensure_column(conn, "countdown_targets", "remark", "TEXT DEFAULT ''")
+        _ensure_column(conn, "countdown_targets", "time_range", "TEXT DEFAULT ''")
 
         conn.execute(
             """
@@ -604,13 +605,23 @@ def delete_targets_by_db_ids(target_ids: list[int]) -> list[dict]:
     with get_db() as conn:
         placeholders = ",".join("?" for _ in clean_ids)
         rows = conn.execute(
-            f"SELECT id, title, target_date FROM countdown_targets WHERE id IN ({placeholders}) ORDER BY target_date ASC, id ASC",
+            "SELECT id, title, target_date, COALESCE(time_range, '') AS time_range FROM countdown_targets WHERE id IN ({placeholders}) ORDER BY target_date ASC, id ASC".format(
+                placeholders=placeholders
+            ),
             clean_ids,
         ).fetchall()
         if not rows:
             return []
         conn.execute(f"DELETE FROM countdown_targets WHERE id IN ({placeholders})", clean_ids)
-        return [{"id": r["id"], "title": r["title"], "target_date": r["target_date"]} for r in rows]
+        return [
+            {
+                "id": r["id"],
+                "title": r["title"],
+                "target_date": r["target_date"],
+                "time_range": (r["time_range"] or "").strip(),
+            }
+            for r in rows
+        ]
 
 
 def _parse_range_or_int(token: str) -> list[int] | None:
@@ -1709,15 +1720,38 @@ def get_next_holiday(today: date | None = None) -> tuple[str, int, str]:
     return "元旦", (next_new_year - now).days, next_new_year.strftime("%Y-%m-%d")
 
 
+def _extract_target_start_time(time_range: str) -> str:
+    tr = (time_range or "").strip()
+    if not tr:
+        return ""
+    return tr.split("-", 1)[0].strip()
+
+
+def _format_target_datetime_label(
+    target_date: str,
+    days: int | None = None,
+    time_range: str = "",
+    short: bool = True,
+) -> str:
+    """组合日程日期与可选 24 小时制时间段（如 12-23 15:05-16:40）"""
+    if short and days is not None:
+        base = _format_short_date(target_date, days)
+    else:
+        base = target_date
+    tr = (time_range or "").strip()
+    return f"{base} {tr}" if tr else base
+
+
 def get_upcoming_targets(today: date | None = None) -> list[dict]:
-    """单事务清理已过期日程并返回按临近程度排序的未来日程列表"""
+    """单事务清理已过期日程（当天保留，次日清理）并返回按日期与开始时间排序的未来日程列表"""
     now = today or datetime.now(TIMEZONE).date()
     today_str = now.strftime("%Y-%m-%d")
     with get_db() as conn:
         res = conn.execute("DELETE FROM countdown_targets WHERE target_date < ?", (today_str,))
         deleted = res.rowcount or 0
         rows = conn.execute(
-            "SELECT id, title, target_date FROM countdown_targets ORDER BY target_date ASC, id ASC"
+            "SELECT id, title, target_date, COALESCE(time_range, '') AS time_range "
+            "FROM countdown_targets ORDER BY target_date ASC, id ASC"
         ).fetchall()
     if deleted > 0:
         logger.info("已自动清理 %d 条已过期的日程记录", deleted)
@@ -1730,14 +1764,25 @@ def get_upcoming_targets(today: date | None = None) -> list[dict]:
             continue
         diff = (t_date - now).days
         if diff >= 0:
+            tr = (r["time_range"] or "").strip()
             upcoming.append(
                 {
                     "id": r["id"],
                     "title": r["title"],
                     "target_date": r["target_date"],
+                    "time_range": tr,
+                    "start_time": _extract_target_start_time(tr),
                     "days": diff,
                 }
             )
+    upcoming.sort(
+        key=lambda item: (
+            item["target_date"],
+            1 if not item["start_time"] else 0,
+            item["start_time"],
+            item["id"],
+        )
+    )
     return upcoming
 
 
@@ -1765,6 +1810,60 @@ def parse_target_date(date_str: str, today: date | None = None) -> tuple[str | N
         return target_date.strftime("%Y-%m-%d"), None
     except ValueError as exc:
         return None, f"日期解析失败：{exc}"
+
+
+_TARGET_TIME_LOOKALIKE_RE = re.compile(
+    r"^\d{1,2}[:：]\d{1,2}(?:\s*(?:[-~–—]|至|到)\s*\d{1,2}[:：]\d{1,2})?$"
+)
+_TARGET_TIME_STRICT_RE = re.compile(
+    r"^([01]?\d|2[0-3]):([0-5]\d)(?:\s*(?:[-~–—]|至|到)\s*([01]?\d|2[0-3]):([0-5]\d))?$"
+)
+
+
+def parse_target_time_range(token: str) -> tuple[str | None, str | None]:
+    """解析 24 小时制时间或时间段（如 15:05 / 15:05-16:40）；非法 24h 格式返回错误信息"""
+    raw = (token or "").strip().replace("：", ":")
+    m = _TARGET_TIME_STRICT_RE.fullmatch(raw)
+    if not m:
+        return None, (
+            "时间格式无效，请使用 24 小时制（例如 15:05 或 15:05-16:40，小时 00-23，分钟 00-59）。"
+        )
+    sh, sm = int(m.group(1)), int(m.group(2))
+    start_str = f"{sh:02d}:{sm:02d}"
+    if m.group(3) is None or m.group(4) is None:
+        return start_str, None
+    eh, em = int(m.group(3)), int(m.group(4))
+    if (eh * 60 + em) <= (sh * 60 + sm):
+        return None, "结束时间必须晚于开始时间（例如 15:05-16:40）。"
+    return f"{start_str}-{eh:02d}:{em:02d}", None
+
+
+def parse_target_submission(
+    raw_body: str, today: date | None = None
+) -> tuple[str | None, str, str, str | None]:
+    """统一解析日程输入：<日期> [HH:MM | HH:MM-HH:MM] <事项名称>"""
+    parts = (raw_body or "").strip().split(None, 1)
+    if len(parts) < 2 or not parts[1].strip():
+        return None, "", "", "请按「日期 [时间] 事项名称」格式输入，例如：12-23 15:05-16:40 期末考试"
+    date_token, rest = parts[0].strip(), parts[1].strip()
+    target_date, err = parse_target_date(date_token, today=today)
+    if err or not target_date:
+        return None, "", "", err or "日期格式无效"
+
+    rest_parts = rest.split(None, 1)
+    maybe_time = rest_parts[0].strip().replace("：", ":")
+    time_range = ""
+    title = rest
+    if _TARGET_TIME_LOOKALIKE_RE.fullmatch(maybe_time):
+        parsed_tr, t_err = parse_target_time_range(maybe_time)
+        if t_err or not parsed_tr:
+            return None, "", "", t_err or "时间格式无效"
+        time_range = parsed_tr
+        title = rest_parts[1].strip() if len(rest_parts) > 1 else ""
+
+    if not title:
+        return None, "", "", "事项名称不能为空，请补充后重试（例如：12-23 15:05-16:40 期末考试）。"
+    return target_date, time_range, title, None
 
 
 # ==================== 竞赛引擎（Codeforces + AtCoder + LeetCode）与 06:00 早报排版 ====================
@@ -2784,9 +2883,11 @@ def build_morning_digest_card_html(
     if upcoming_targets:
         cal_lines = ["<b>日程</b>"]
         for t in upcoming_targets:
-            short_d = _format_short_date(t["target_date"], t["days"])
+            dt_lbl = _format_target_datetime_label(
+                t["target_date"], t["days"], t.get("time_range", ""), short=True
+            )
             cal_lines.append(
-                f"{_format_padded_day_badge(t['days'])}  {html.escape(t['title'])} · <i>{short_d}</i>"
+                f"{_format_padded_day_badge(t['days'])}  {html.escape(t['title'])} · <i>{html.escape(dt_lbl)}</i>"
             )
         cal_lines.append("──────────")
         cal_lines.append(h_line)
@@ -3709,8 +3810,10 @@ def build_daily_email_content(
     for t in upcoming_targets:
         d_cnt = int(t["days"])
         badge = "今天" if d_cnt <= 0 else f"{d_cnt}天"
-        short_d = _format_short_date(t["target_date"], d_cnt)
-        txt_lines.append(f"{badge:>4}  {t['title']} · {short_d}")
+        dt_lbl = _format_target_datetime_label(
+            t["target_date"], d_cnt, t.get("time_range", ""), short=True
+        )
+        txt_lines.append(f"{badge:>4}  {t['title']} · {dt_lbl}")
     if upcoming_targets:
         txt_lines.append("──────────")
     h_name, h_days, h_date = holiday_info
@@ -3752,7 +3855,11 @@ def build_daily_email_content(
         badge_txt = "今天" if d_cnt <= 0 else f"{d_cnt}天"
         badge_bg = "#1e293b" if d_cnt <= 0 else "#f1f5f9"
         badge_fg = "#ffffff" if d_cnt <= 0 else "#334155"
-        short_d = html.escape(_format_short_date(t["target_date"], d_cnt))
+        dt_lbl = html.escape(
+            _format_target_datetime_label(
+                t["target_date"], d_cnt, t.get("time_range", ""), short=True
+            )
+        )
         sched_rows.append(
             '<tr>'
             '<td style="padding:6px 10px 6px 0;width:54px;vertical-align:middle;white-space:nowrap;">'
@@ -3764,7 +3871,7 @@ def build_daily_email_content(
             f'{html.escape(t["title"])}</td>'
             '<td style="padding:6px 0;text-align:right;white-space:nowrap;vertical-align:middle;'
             f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:#64748b;">'
-            f'{short_d}</td>'
+            f'{dt_lbl}</td>'
             '</tr>'
         )
     if upcoming_targets:
@@ -4150,9 +4257,9 @@ HELP_TEXT = (
     "• <code>/delnote [yesterday] &lt;序号/区间/all&gt;</code> - 删除指定日常记录\n"
     "• <code>/mail [邮箱地址|off|morning|today|yesterday|status]</code> - 绑定收件邮箱、手动发信或查看状态\n\n"
     "<b>六、 日程倒数看板</b>\n"
-    "• <code>/targets</code> - 查看进行中的日程倒数（过期自动清理）\n"
-    "• <code>/target &lt;日期&gt; &lt;事项&gt;</code> - 新增或更新日程目标\n"
-    "  <i>例：<code>/target 2026-12-20 期末考试</code></i>\n"
+    "• <code>/targets</code> - 查看进行中的日程倒数（提前 24h 自动提醒，次日清理过期项）\n"
+    "• <code>/target &lt;日期&gt; [时间段] &lt;事项&gt;</code> - 新增或更新日程目标（支持 24h 制）\n"
+    "  <i>例：<code>/target 12-23 15:05-16:40 期末考试</code> 或 <code>/target 12-23 期末考试</code></i>\n"
     "• <code>/deltarget &lt;事项或序号...&gt;</code> - 手动移除一条或多条日程\n\n"
     "<b>七、 关键词屏蔽（规则自动连续编号 #1..#N）</b>\n"
     "• <code>/blocklist</code> - 查看当前屏蔽规则列表\n"
@@ -4750,8 +4857,11 @@ def build_targets_panel() -> tuple[str, InlineKeyboardMarkup]:
     if upcoming:
         for t in upcoming:
             day_label = "<b>就在今天</b>" if t["days"] == 0 else f"<code>{t['days']}</code> 天后"
+            dt_lbl = _format_target_datetime_label(
+                t["target_date"], t["days"], t.get("time_range", ""), short=False
+            )
             quote_lines.append(
-                f"• {day_label} · {html.escape(t['title'])}（<code>{t['target_date']}</code>）"
+                f"• {day_label} · {html.escape(t['title'])}（<code>{html.escape(dt_lbl)}</code>）"
             )
     else:
         quote_lines.append("• 暂无进行中的个人日程")
@@ -4763,7 +4873,7 @@ def build_targets_panel() -> tuple[str, InlineKeyboardMarkup]:
     text = (
         "<b>日程倒数看板</b>\n\n"
         f"<blockquote>{chr(10).join(quote_lines)}</blockquote>\n\n"
-        "<i>过期日程会自动清理。</i>"
+        "<i>每项日程将提前 24 小时自动提醒，当日保留并在次日自动清理。</i>"
     )
 
     action_row = [InlineKeyboardButton("添加日程", callback_data="i:add_target")]
@@ -4786,8 +4896,10 @@ def build_targets_del_panel() -> tuple[str, InlineKeyboardMarkup]:
     text = "<b>删除日程</b>\n\n请点击要移除的日程："
     rows: list[list[InlineKeyboardButton]] = []
     for t in upcoming:
-        short_d = t["target_date"][5:] if len(t["target_date"]) >= 10 else t["target_date"]
-        lbl = f"{_short_label(t['title'], 18)} · {short_d}"
+        dt_lbl = _format_target_datetime_label(
+            t["target_date"], t["days"], t.get("time_range", ""), short=True
+        )
+        lbl = f"{_short_label(t['title'], 16)} · {dt_lbl}"
         rows.append([InlineKeyboardButton(lbl, callback_data=f"p:tdel_cf:{t['id']}")])
     rows.append([InlineKeyboardButton("返回日程看板", callback_data="p:targets")])
     return text, InlineKeyboardMarkup(rows)
@@ -4796,14 +4908,19 @@ def build_targets_del_panel() -> tuple[str, InlineKeyboardMarkup]:
 def build_target_del_confirm_panel(target_id: int) -> tuple[str, InlineKeyboardMarkup]:
     with get_db() as conn:
         row = conn.execute(
-            "SELECT id, title, target_date FROM countdown_targets WHERE id = ?", (target_id,)
+            "SELECT id, title, target_date, COALESCE(time_range, '') AS time_range "
+            "FROM countdown_targets WHERE id = ?",
+            (target_id,),
         ).fetchone()
     if not row:
         return build_targets_panel()
 
+    dt_lbl = _format_target_datetime_label(
+        row["target_date"], None, row["time_range"] or "", short=False
+    )
     text = (
         "<b>确认删除日程</b>\n\n"
-        f"<b>{html.escape(row['title'])}</b>（<code>{row['target_date']}</code>）"
+        f"<b>{html.escape(row['title'])}</b>（<code>{html.escape(dt_lbl)}</code>）"
     )
     kb = InlineKeyboardMarkup(
         [
@@ -5446,15 +5563,15 @@ async def cmd_export(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 # ==================== 日程倒数指令 ====================
 async def _execute_add_target(
     message,
-    date_str: str,
-    title: str,
+    raw_input: str,
     post_kb: InlineKeyboardMarkup | None = None,
 ) -> tuple[bool, str | None]:
-    target_date, err = parse_target_date(date_str)
+    now_dt = datetime.now(TIMEZONE)
+    now = now_dt.date()
+    target_date, time_range, title, err = parse_target_submission(raw_input, today=now)
     if err or not target_date:
-        return False, err or "日期格式无效"
+        return False, err or "输入格式无效"
 
-    now = datetime.now(TIMEZONE).date()
     t_date = datetime.strptime(target_date, "%Y-%m-%d").date()
     diff_days = (t_date - now).days
     if diff_days < 0:
@@ -5469,23 +5586,25 @@ async def _execute_add_target(
         if existing:
             new_id = existing["id"]
             cur.execute(
-                "UPDATE countdown_targets SET target_date = ?, remark = '' WHERE id = ?",
-                (target_date, new_id),
+                "UPDATE countdown_targets SET target_date = ?, time_range = ?, remark = '' WHERE id = ?",
+                (target_date, time_range, new_id),
             )
             conn.commit()
             action_desc = "已为主人更新日程倒数"
         else:
             cur.execute(
-                "INSERT INTO countdown_targets (title, target_date, remark) VALUES (?, ?, '')",
-                (title, target_date),
+                "INSERT INTO countdown_targets (title, target_date, time_range, remark) VALUES (?, ?, ?, '')",
+                (title, target_date, time_range),
             )
             conn.commit()
             new_id = cur.lastrowid
             action_desc = "已为主人记入日程倒数"
 
     desc = "<b>就在今天</b>" if diff_days == 0 else f"<b>{diff_days}</b> 天后"
+    dt_lbl = _format_target_datetime_label(target_date, diff_days, time_range, short=False)
+    remind_hint = "\n<i>将提前 24 小时自动提醒。</i>" if diff_days > 0 or time_range else ""
     await message.reply_text(
-        f"{action_desc}：\n<b>{html.escape(title)}</b> · {desc}（<code>{target_date}</code>）",
+        f"{action_desc}：\n<b>{html.escape(title)}</b> · {desc}（<code>{html.escape(dt_lbl)}</code>）{remind_hint}",
         parse_mode=ParseMode.HTML,
         reply_markup=post_kb,
     )
@@ -5498,19 +5617,17 @@ async def cmd_target(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     _clear_pending(context)
     if not context.args or len(context.args) < 2:
         await update.effective_message.reply_text(
-            "格式错误，请使用：<code>/target &lt;日期&gt; &lt;事项名称&gt;</code>\n"
-            "<i>示例：<code>/target 2026-12-20 期末考试</code></i>",
+            "格式错误，请使用：<code>/target &lt;日期&gt; [时间段] &lt;事项名称&gt;</code>\n"
+            "<i>示例：\n"
+            "• <code>/target 12-23 15:05-16:40 期末考试</code>\n"
+            "• <code>/target 12-23 15:05 面试</code>\n"
+            "• <code>/target 2026-12-23 期末考试</code></i>",
             parse_mode=ParseMode.HTML,
         )
         return
 
-    date_str = context.args[0].strip()
-    title = " ".join(context.args[1:]).strip()
-    if not title:
-        await update.effective_message.reply_text("事项名称不能为空，请补充后重试。")
-        return
-
-    ok, err_msg = await _execute_add_target(update.effective_message, date_str, title)
+    raw_body = " ".join(context.args).strip()
+    ok, err_msg = await _execute_add_target(update.effective_message, raw_body)
     if not ok and err_msg:
         await update.effective_message.reply_text(html.escape(err_msg), parse_mode=ParseMode.HTML)
 
@@ -5559,11 +5676,17 @@ async def cmd_deltarget(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     removed = delete_targets_by_db_ids([t["id"] for t in matched])
     if len(removed) == 1:
         r0 = removed[0]
-        lines = [f"已从看板中移除 <b>{html.escape(r0['title'])}</b>（<code>{r0['target_date']}</code>）。"]
+        dt_lbl = _format_target_datetime_label(
+            r0["target_date"], None, r0.get("time_range", ""), short=False
+        )
+        lines = [f"已从看板中移除 <b>{html.escape(r0['title'])}</b>（<code>{html.escape(dt_lbl)}</code>）。"]
     else:
         lines = [f"<b>已批量移除 {len(removed)} 项日程：</b>"]
         for r in removed:
-            lines.append(f"• {html.escape(r['title'])}（<code>{r['target_date']}</code>）")
+            dt_lbl = _format_target_datetime_label(
+                r["target_date"], None, r.get("time_range", ""), short=False
+            )
+            lines.append(f"• {html.escape(r['title'])}（<code>{html.escape(dt_lbl)}</code>）")
     if unmatched:
         lines.append(f"\n<i>未匹配跳过：<code>{html.escape(', '.join(unmatched))}</code></i>")
     await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
@@ -6193,17 +6316,6 @@ async def handle_pending_text_input(update: Update, context: ContextTypes.DEFAUL
         return
 
     if action_type == "add_target":
-        parts = raw_text.split(None, 1)
-        if len(parts) < 2 or not parts[1].strip():
-            cancel_kb = InlineKeyboardMarkup(
-                [[InlineKeyboardButton("取消并返回日程看板", callback_data="i:cancel:targets")]]
-            )
-            await update.effective_message.reply_text(
-                "请按「<code>日期 事项名称</code>」格式发送，例如：\n<code>2026-12-20 期末考试</code>",
-                parse_mode=ParseMode.HTML,
-                reply_markup=cancel_kb,
-            )
-            return
         post_kb = InlineKeyboardMarkup(
             [
                 [
@@ -6214,7 +6326,7 @@ async def handle_pending_text_input(update: Update, context: ContextTypes.DEFAUL
             ]
         )
         ok, err_msg = await _execute_add_target(
-            update.effective_message, parts[0].strip(), parts[1].strip(), post_kb=post_kb
+            update.effective_message, raw_text, post_kb=post_kb
         )
         if ok:
             _clear_pending(context)
@@ -6566,10 +6678,11 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         _set_pending(context, "add_target")
         text = (
             "<b>添加日程倒数</b>\n\n"
-            "请直接发送「<code>日期 事项名称</code>」：\n"
-            "• <code>2026-12-20 期末考试</code>\n"
+            "请直接发送「<code>日期 [24h时间/时间段] 事项名称</code>」：\n"
+            "• <code>12-23 15:05-16:40 期末考试</code>\n"
+            "• <code>12-23 15:05 面试</code>\n"
             "• <code>01-15 寒假开始</code>\n\n"
-            "<i>同名事项将自动更新日期（5 分钟内有效）。</i>"
+            "<i>每项日程会提前 24 小时提醒；同名事项将自动更新时间（5 分钟内有效）。</i>"
         )
         kb = InlineKeyboardMarkup(
             [[InlineKeyboardButton("取消并返回日程看板", callback_data="i:cancel:targets")]]
@@ -9661,6 +9774,136 @@ async def job_contest_reminders(context: ContextTypes.DEFAULT_TYPE) -> None:
         set_setting("reminded_contests", json.dumps(reminded[-60:], ensure_ascii=False))
 
 
+def _format_target_countdown_phrase(minutes_left: int) -> str:
+    """格式化日程距离开始的中文相对时长提示"""
+    if 23 * 60 + 40 <= minutes_left <= 24 * 60 + 15:
+        return "约 24 小时"
+    if minutes_left >= 60:
+        h, m = divmod(minutes_left, 60)
+        return f"约 {h} 小时" if m == 0 else f"约 {h} 小时 {m} 分钟"
+    return f"约 {max(1, minutes_left)} 分钟"
+
+
+def evaluate_due_target_reminders(
+    now: datetime | None = None,
+    reminded_keys: set[str] | None = None,
+) -> list[dict]:
+    """筛选当前达到提前 24h 提醒条件（纯日期按前一天 09:00，不足 24h 补发 1 次）的日程"""
+    cur_now = (now or datetime.now(TIMEZONE)).astimezone(TIMEZONE)
+    upcoming = get_upcoming_targets(cur_now.date())
+    seen_keys = reminded_keys or set()
+    due: list[dict] = []
+
+    for t in upcoming:
+        try:
+            y, m, d = (int(p) for p in t["target_date"].split("-"))
+        except Exception:
+            continue
+        start_hm = t.get("start_time") or _extract_target_start_time(t.get("time_range", ""))
+        rem_key = f"{t['id']}:{t['target_date']}:{start_hm or 'ALLDAY'}"
+        if rem_key in seen_keys:
+            continue
+
+        if start_hm:
+            try:
+                sh, sm = (int(p) for p in start_hm.split(":"))
+                event_dt = datetime(y, m, d, sh, sm, tzinfo=TIMEZONE)
+            except Exception:
+                continue
+            remind_at = event_dt - timedelta(hours=24)
+            if remind_at <= cur_now < event_dt:
+                mins_left = max(1, int((event_dt - cur_now).total_seconds() // 60))
+                dt_lbl = _format_target_datetime_label(
+                    t["target_date"], t["days"], t.get("time_range", ""), short=True
+                )
+                due.append(
+                    {
+                        **t,
+                        "reminder_key": rem_key,
+                        "dt_label": dt_lbl,
+                        "is_timed": True,
+                        "countdown_phrase": _format_target_countdown_phrase(mins_left),
+                    }
+                )
+        else:
+            prev_day = date(y, m, d) - timedelta(days=1)
+            remind_at = datetime(prev_day.year, prev_day.month, prev_day.day, 9, 0, tzinfo=TIMEZONE)
+            cutoff_dt = datetime(y, m, d, 0, 0, tzinfo=TIMEZONE)
+            if remind_at <= cur_now < cutoff_dt:
+                dt_lbl = _format_target_datetime_label(t["target_date"], t["days"], "", short=True)
+                due.append(
+                    {
+                        **t,
+                        "reminder_key": rem_key,
+                        "dt_label": dt_lbl,
+                        "is_timed": False,
+                        "countdown_phrase": "明天",
+                    }
+                )
+    return due
+
+
+async def run_target_reminders_check(
+    bot,
+    chat_id: int,
+    now: datetime | None = None,
+) -> list[dict]:
+    """执行一轮日程提前 24h 提醒巡检与持久化去重，返回成功发送的条目"""
+    try:
+        reminded: list[str] = json.loads(get_setting("reminded_targets", "[]") or "[]")
+        if not isinstance(reminded, list):
+            reminded = []
+    except Exception:
+        reminded = []
+    reminded_set = set(reminded)
+
+    due = evaluate_due_target_reminders(now=now, reminded_keys=reminded_set)
+    if not due:
+        return []
+
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("查看日程看板", callback_data="p:targets")]])
+    sent_items: list[dict] = []
+    for item in due:
+        if item["is_timed"]:
+            hint_line = (
+                f"主人，这项日程距离开始还有{item['countdown_phrase']}，"
+                "提前备忘一下，记得提前做好准备。"
+            )
+        else:
+            hint_line = "主人，这项日程就在明天，提前向主人备忘一声，祝明日一切顺心。"
+
+        msg_html = (
+            "<b>日程提前提醒</b>\n\n"
+            "<blockquote>"
+            f"<code>{html.escape(item['dt_label'])}</code>  <b>{html.escape(item['title'])}</b>"
+            "</blockquote>\n\n"
+            f"{hint_line}"
+        )
+        try:
+            await bot.send_message(
+                chat_id=chat_id,
+                text=msg_html,
+                parse_mode=ParseMode.HTML,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+                reply_markup=kb,
+            )
+            reminded.append(item["reminder_key"])
+            reminded_set.add(item["reminder_key"])
+            sent_items.append(item)
+            logger.info("已发送日程 24h 提醒: %s (%s)", item["reminder_key"], item["title"])
+        except Exception as exc:
+            logger.warning("发送日程提醒失败 (%s): %s", item["reminder_key"], exc)
+
+    if sent_items:
+        set_setting("reminded_targets", json.dumps(reminded[-120:], ensure_ascii=False))
+    return sent_items
+
+
+async def job_target_reminders(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """每 10 分钟静默巡检：在日程开始前 24 小时自动发送 1 次温和提醒（绝不重复刷屏）"""
+    await run_target_reminders_check(context.bot, ADMIN_USER_ID)
+
+
 async def _run_morning_preview(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await auth_check(update):
         return
@@ -10115,6 +10358,12 @@ def main() -> None:
         job_contest_reminders,
         interval=timedelta(minutes=10),
         first=120,
+        job_kwargs={"misfire_grace_time": 120, "coalesce": True, "max_instances": 1},
+    )
+    job_queue.run_repeating(
+        job_target_reminders,
+        interval=timedelta(minutes=10),
+        first=90,
         job_kwargs={"misfire_grace_time": 120, "coalesce": True, "max_instances": 1},
     )
 
