@@ -1842,11 +1842,57 @@ def _format_target_title_with_remark(title: str, remark: str = "", bold_title: b
     return f"{t_html} · {html.escape(rm)}" if rm else t_html
 
 
+def format_target_elapsed(
+    target_date: str,
+    time_range: str = "",
+    now: datetime | None = None,
+    compact: bool = True,
+) -> str:
+    """将已过期日程距结束已经过的时间格式化为等宽「 3d 5h前」/「13h前」/「25m前」"""
+    cur_now = (now or datetime.now(TIMEZONE)).astimezone(TIMEZONE)
+    try:
+        y, m, d = (int(p) for p in target_date.split("-"))
+        t_date = date(y, m, d)
+    except Exception:
+        return ""
+
+    start_hm, end_hm = _extract_target_time_bounds(time_range)
+    ref_dt: datetime | None = None
+    anchor_hm = end_hm or start_hm
+    if anchor_hm:
+        try:
+            ah, am = (int(p) for p in anchor_hm.split(":"))
+            ref_dt = datetime(y, m, d, ah, am, tzinfo=TIMEZONE)
+        except Exception:
+            ref_dt = None
+    if ref_dt is None:
+        next_day = t_date + timedelta(days=1)
+        ref_dt = datetime(next_day.year, next_day.month, next_day.day, 0, 0, tzinfo=TIMEZONE)
+
+    if cur_now <= ref_dt:
+        return "刚刚"
+
+    secs = int((cur_now - ref_dt).total_seconds())
+    if secs < 3600:
+        mins = max(1, secs // 60)
+        return f"{mins}m前" if compact else f"{mins}分钟前"
+    cur_min = cur_now.replace(second=0, microsecond=0)
+    total_hours = max(1, int((cur_min - ref_dt).total_seconds()) // 3600)
+    days_ago, hours_ago = divmod(total_hours, 24)
+    if compact:
+        if days_ago > 0:
+            return f"{days_ago:2d}d{hours_ago:2d}h前"
+        return f"{hours_ago}h前"
+    if days_ago > 0:
+        return f"{days_ago}天{hours_ago}小时前" if hours_ago > 0 else f"{days_ago}天前"
+    return f"{hours_ago}小时前"
+
+
 def get_upcoming_targets(
     today: date | None = None,
     now: datetime | None = None,
 ) -> list[dict]:
-    """单事务清理已过期日程（当天保留，次日清理）并返回按日期与开始时间排序的未来日程列表"""
+    """返回按日期与开始时间排序的今天及未来日程列表（过期日程永久归档保留，不自动删除）"""
     if now is not None:
         ref_now = now.astimezone(TIMEZONE)
         ref_today = today or ref_now.date()
@@ -1862,15 +1908,12 @@ def get_upcoming_targets(
 
     today_str = ref_today.strftime("%Y-%m-%d")
     with get_db() as conn:
-        res = conn.execute("DELETE FROM countdown_targets WHERE target_date < ?", (today_str,))
-        deleted = res.rowcount or 0
         rows = conn.execute(
             "SELECT id, title, target_date, COALESCE(time_range, '') AS time_range, "
             "COALESCE(remark, '') AS remark "
-            "FROM countdown_targets ORDER BY target_date ASC, id ASC"
+            "FROM countdown_targets WHERE target_date >= ? ORDER BY target_date ASC, id ASC",
+            (today_str,),
         ).fetchall()
-    if deleted > 0:
-        logger.info("已自动清理 %d 条已过期的日程记录", deleted)
 
     upcoming: list[dict] = []
     for r in rows:
@@ -1903,6 +1946,76 @@ def get_upcoming_targets(
         )
     )
     return upcoming
+
+
+def get_past_targets(
+    today: date | None = None,
+    now: datetime | None = None,
+) -> list[dict]:
+    """返回全部已过期历史日程（按日期与时间倒序，最近结束排最前，附带已过时长）"""
+    if now is not None:
+        ref_now = now.astimezone(TIMEZONE)
+        ref_today = today or ref_now.date()
+    elif today is not None:
+        cur_dt = datetime.now(TIMEZONE)
+        ref_today = today
+        ref_now = cur_dt if today == cur_dt.date() else datetime(
+            today.year, today.month, today.day, 0, 0, tzinfo=TIMEZONE
+        )
+    else:
+        ref_now = datetime.now(TIMEZONE)
+        ref_today = ref_now.date()
+
+    today_str = ref_today.strftime("%Y-%m-%d")
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT id, title, target_date, COALESCE(time_range, '') AS time_range, "
+            "COALESCE(remark, '') AS remark "
+            "FROM countdown_targets WHERE target_date < ? ORDER BY target_date DESC, id DESC",
+            (today_str,),
+        ).fetchall()
+
+    past: list[dict] = []
+    for r in rows:
+        try:
+            t_date = datetime.strptime(r["target_date"], "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        diff = (ref_today - t_date).days
+        if diff > 0:
+            tr = (r["time_range"] or "").strip()
+            rm = (r["remark"] or "").strip()
+            past.append(
+                {
+                    "id": r["id"],
+                    "title": r["title"],
+                    "target_date": r["target_date"],
+                    "time_range": tr,
+                    "start_time": _extract_target_start_time(tr),
+                    "remark": rm,
+                    "days_ago": diff,
+                    "elapsed": format_target_elapsed(r["target_date"], tr, now=ref_now, compact=True),
+                }
+            )
+    past.sort(
+        key=lambda item: (
+            item["target_date"],
+            item["start_time"] or "99:99",
+            item["id"],
+        ),
+        reverse=True,
+    )
+    return past
+
+
+def count_past_targets(today: date | None = None) -> int:
+    ref_today = today or datetime.now(TIMEZONE).date()
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS c FROM countdown_targets WHERE target_date < ?",
+            (ref_today.strftime("%Y-%m-%d"),),
+        ).fetchone()
+    return int(row["c"]) if row else 0
 
 
 def parse_target_date(date_str: str, today: date | None = None) -> tuple[str | None, str | None]:
@@ -4472,10 +4585,11 @@ HELP_TEXT = (
     "• <code>/delnote [yesterday] &lt;序号/区间/all&gt;</code> - 删除指定日常记录\n"
     "• <code>/mail [邮箱地址|off|morning|today|yesterday|status]</code> - 绑定收件邮箱、手动发信或查看状态\n\n"
     "<b>六、 日程倒数看板</b>\n"
-    "• <code>/targets</code> - 查看进行中的日程倒数（精确到几天几小时，提前 24h 自动提醒）\n"
+    "• <code>/targets</code> - 查看进行中的日程倒数（精确到天与小时，提前 24h 自动提醒）\n"
+    "• <code>/alltargets</code> - 一键查看全部已过期历史日程（倒序归档并显示已过时长）\n"
     "• <code>/target &lt;日期&gt; [时间段] &lt;事项&gt; [备注]</code> - 新增或更新日程（支持年份、24h 制、多行批量与 <code>|</code> 复杂备注）\n"
     "  <i>例：<code>/target 2026-12-23 15:05-16:40 线性代数 教学2B305</code> 或 <code>/target 2027-01-04 思想道德与法治 | 教学3B401 闭卷</code></i>\n"
-    "• <code>/deltarget &lt;事项或序号...&gt;</code> - 手动移除一条或多条日程\n\n"
+    "• <code>/deltarget &lt;事项或序号...&gt;</code> - 手动移除一条或多条进行中日程\n\n"
     "<b>七、 关键词屏蔽（规则自动连续编号 #1..#N）</b>\n"
     "• <code>/blocklist</code> - 查看当前屏蔽规则列表\n"
     "• <code>/block &lt;源序号/名称/*&gt; &lt;词...&gt;</code> - 添加屏蔽词并追溯清理历史缓存\n"
@@ -4507,7 +4621,8 @@ def get_bot_commands() -> list[BotCommand]:
         BotCommand("add", "订阅 · 单个或批量添加 (/add URL)"),
         BotCommand("del", "订阅 · 单个或批量移除 (/del 序号/区间/名称)"),
         BotCommand("export", "订阅 · 导出 OPML 备份文件"),
-        BotCommand("targets", "日程 · 查看日程倒数看板"),
+        BotCommand("targets", "日程 · 查看进行中日程倒数"),
+        BotCommand("alltargets", "日程 · 查看全部历史日程"),
         BotCommand("target", "日程 · 添加日程 (/target 日期 事项)"),
         BotCommand("deltarget", "日程 · 单个或批量删除日程"),
         BotCommand("blocklist", "屏蔽 · 查看关键词屏蔽列表"),
@@ -5100,22 +5215,93 @@ def build_targets_panel(now: datetime | None = None) -> tuple[str, InlineKeyboar
     )
 
     count_suffix = f"（共 {len(upcoming)} 项）" if upcoming else ""
+    past_count = count_past_targets(now_date)
     text = (
         f"<b>日程倒数看板{count_suffix}</b>\n\n"
         f"<blockquote>{chr(10).join(quote_lines)}</blockquote>\n\n"
-        "<i>每项日程将提前 24 小时自动提醒，当日保留并在次日自动清理。</i>"
+        "<i>每项日程将提前 24 小时自动提醒；过期后自动归档保留，发送 /alltargets 可随时查看历史。</i>"
     )
 
     action_row = [InlineKeyboardButton("添加日程", callback_data="i:add_target")]
     if upcoming:
         action_row.append(InlineKeyboardButton("删除日程", callback_data="p:tdel"))
+    hist_lbl = f"历史日程 ({past_count})" if past_count > 0 else "历史日程"
     kb = InlineKeyboardMarkup(
         [
             action_row,
-            [InlineKeyboardButton("返回控制中心", callback_data="p:home")],
+            [
+                InlineKeyboardButton(hist_lbl, callback_data="p:thist:0"),
+                InlineKeyboardButton("返回控制中心", callback_data="p:home"),
+            ],
         ]
     )
     return text, kb
+
+
+PANEL_TARGET_HISTORY_PAGE_SIZE = 15
+
+
+def build_target_history_panel(
+    page: int = 0,
+    now: datetime | None = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    now_dt = (now or datetime.now(TIMEZONE)).astimezone(TIMEZONE)
+    now_date = now_dt.date()
+    past = get_past_targets(now=now_dt)
+    total = len(past)
+    if total == 0:
+        text = (
+            "<b>历史日程归档</b>\n\n"
+            "<blockquote><b>已过日程</b>\n"
+            "• 暂无已过期的历史日程记录</blockquote>\n\n"
+            "<i>日程过期后将自动归档于此，不再自动删除。</i>"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("查看进行中日程", callback_data="p:targets"),
+                    InlineKeyboardButton("返回控制中心", callback_data="p:home"),
+                ]
+            ]
+        )
+        return text, kb
+
+    total_pages = max(1, (total + PANEL_TARGET_HISTORY_PAGE_SIZE - 1) // PANEL_TARGET_HISTORY_PAGE_SIZE)
+    page = max(0, min(page, total_pages - 1))
+    start = page * PANEL_TARGET_HISTORY_PAGE_SIZE
+    slice_items = past[start : start + PANEL_TARGET_HISTORY_PAGE_SIZE]
+
+    page_suffix = f" · 第 {page + 1}/{total_pages} 页" if total_pages > 1 else ""
+    quote_lines: list[str] = ["<b>已过日程</b>"]
+    for t in slice_items:
+        elapsed_lbl = t.get("elapsed") or format_target_elapsed(
+            t["target_date"], t.get("time_range", ""), now=now_dt, compact=True
+        )
+        dt_lbl = _format_compact_target_dt(
+            t["target_date"], t.get("time_range", ""), today=now_date
+        )
+        title_part = _format_target_title_with_remark(
+            t["title"], t.get("remark", ""), bold_title=False
+        )
+        quote_lines.append(
+            f"• <code>{html.escape(elapsed_lbl)}</code> · {title_part} (<code>{html.escape(dt_lbl)}</code>)"
+        )
+
+    text = (
+        f"<b>历史日程归档（共 {total} 项{page_suffix}）</b>\n\n"
+        f"<blockquote>{chr(10).join(quote_lines)}</blockquote>\n\n"
+        "<i>按日期倒序展示全部已过期日程（不自动删除）。</i>"
+    )
+    rows: list[list[InlineKeyboardButton]] = []
+    if total_pages > 1:
+        rows.append(_build_pagination_row("p:thist", page, total_pages))
+    rows.append(
+        [
+            InlineKeyboardButton("查看进行中日程", callback_data="p:targets"),
+            InlineKeyboardButton("返回控制中心", callback_data="p:home"),
+        ]
+    )
+    return text, InlineKeyboardMarkup(rows)
 
 
 def build_targets_del_panel() -> tuple[str, InlineKeyboardMarkup]:
@@ -5837,13 +6023,14 @@ async def _execute_add_target(
             return False, errors[0].split("：", 1)[1]
         return False, "\n".join(errors)
 
+    today_str = now.strftime("%Y-%m-%d")
     saved_items: list[dict] = []
     with get_db() as conn:
         cur = conn.cursor()
         for target_date, time_range, title, remark, diff_days in parsed_entries:
             existing = cur.execute(
-                "SELECT id FROM countdown_targets WHERE title = ?",
-                (title,),
+                "SELECT id FROM countdown_targets WHERE title = ? AND target_date >= ? ORDER BY id DESC LIMIT 1",
+                (title, today_str),
             ).fetchone()
             if existing:
                 cur.execute(
@@ -5951,6 +6138,18 @@ async def cmd_targets(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     _clear_pending(context)
     text, kb = build_targets_panel()
+    await update.effective_message.reply_text(
+        text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
+    )
+
+
+async def cmd_alltargets(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
+    _clear_pending(context)
+    text, kb = build_target_history_panel(page=0)
     await update.effective_message.reply_text(
         text,
         parse_mode=ParseMode.HTML,
@@ -6845,6 +7044,12 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     if data == "p:targets":
         _clear_pending(context)
         text, kb = build_targets_panel()
+        await _edit_panel(query, text, kb)
+        return
+
+    if len(parts) == 3 and parts[0] == "p" and parts[1] == "thist" and parts[2].isdigit():
+        _clear_pending(context)
+        text, kb = build_target_history_panel(page=int(parts[2]))
         await _edit_panel(query, text, kb)
         return
 
@@ -10635,6 +10840,7 @@ def main() -> None:
     # 日程倒数指令
     app.add_handler(CommandHandler("target", cmd_target))
     app.add_handler(CommandHandler("targets", cmd_targets))
+    app.add_handler(CommandHandler("alltargets", cmd_alltargets))
     app.add_handler(CommandHandler("deltarget", cmd_deltarget))
 
     # 日常记录与每日邮件指令
