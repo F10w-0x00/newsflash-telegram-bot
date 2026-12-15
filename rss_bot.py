@@ -1835,11 +1835,11 @@ def _format_target_datetime_label(
 
 
 def _format_target_title_with_remark(title: str, remark: str = "", bold_title: bool = True) -> str:
-    """统一格式化日程标题与可选备注（HTML 转义安全）"""
+    """统一格式化日程标题与可选备注（空格分隔，HTML 转义安全）"""
     t_esc = html.escape(title)
     t_html = f"<b>{t_esc}</b>" if bold_title else t_esc
     rm = (remark or "").strip()
-    return f"{t_html} · {html.escape(rm)}" if rm else t_html
+    return f"{t_html} {html.escape(rm)}" if rm else t_html
 
 
 def format_target_elapsed(
@@ -3170,11 +3170,11 @@ def build_morning_digest_card_html(
     preview_badge = " <i>[预览]</i>" if is_preview else ""
     header_line = f"<code>{now.strftime('%m.%d')} {wd_en}</code>{preview_badge}"
 
-    # 卡片 1：日程与节假（方案 B 极简真单行：左列等宽 7d16h + 事项 + 备注 + 紧凑开始时间）
+    # 卡片 1：日程与节假（方案 B 极简真单行：左列等宽 7d16h + 空格分隔事项、备注与紧凑开始时间）
     h_name, _, h_date = holiday_info
     h_compact_dt = _format_compact_target_dt(h_date, "", today=now.date())
     h_cd = format_target_countdown(h_date, "", now=now, compact=True)
-    h_line = f"<code>{html.escape(h_cd)}</code>  <b>{html.escape(h_name)}</b> · <i>{html.escape(h_compact_dt)}</i>"
+    h_line = f"<code>{html.escape(h_cd)}</code>  <b>{html.escape(h_name)}</b>  <i>{html.escape(h_compact_dt)}</i>"
 
     if upcoming_targets:
         cal_lines = ["<b>日程</b>"]
@@ -3189,7 +3189,7 @@ def build_morning_digest_card_html(
                 t["title"], t.get("remark", ""), bold_title=False
             )
             cal_lines.append(
-                f"<code>{html.escape(cd_lbl)}</code>  {title_part} · <i>{html.escape(dt_lbl)}</i>"
+                f"<code>{html.escape(cd_lbl)}</code>  {title_part}  <i>{html.escape(dt_lbl)}</i>"
             )
         cal_lines.append("──────────")
         cal_lines.append(h_line)
@@ -4122,14 +4122,14 @@ def build_daily_email_content(
             today=now.date(),
         )
         rm = (t.get("remark") or "").strip()
-        title_part = f"{t['title']} · {rm}" if rm else t["title"]
+        title_part = f"{t['title']} {rm}" if rm else t["title"]
         txt_lines.append(f"{badge}  {title_part}  {dt_lbl}")
     if upcoming_targets:
         txt_lines.append("──────────")
     h_name, h_days, h_date = holiday_info
     h_badge = format_target_countdown(h_date, "", now=now)
     h_short = _format_short_date(h_date, h_days, today=now.date())
-    txt_lines.append(f"{h_badge}  {h_name} · {h_short}")
+    txt_lines.append(f"{h_badge}  {h_name}  {h_short}")
     text_body = "\n".join(txt_lines)
 
     # ---- 极简刊物风 HTML 正文（纯内联样式，无外链资源、无空区块、无页脚元信息） ----
@@ -4797,7 +4797,7 @@ def build_home_panel(
     else:
         h_name, _, h_date = snap["holiday"]
         h_cd = format_target_countdown(h_date, "", now=snap["now"], compact=True)
-        sched_line = f"• 近期日程：暂无（下个节假：{html.escape(h_name)} · <code>{html.escape(h_cd)}</code>）"
+        sched_line = f"• 近期日程：暂无（下个节假：{html.escape(h_name)} <code>{html.escape(h_cd)}</code>）"
 
     acm_parts: list[str] = []
     if snap["cf_handle"]:
@@ -5203,7 +5203,7 @@ def build_targets_panel(now: datetime | None = None) -> tuple[str, InlineKeyboar
                 t["title"], t.get("remark", ""), bold_title=False
             )
             quote_lines.append(
-                f"• <code>{html.escape(cd_lbl)}</code> · {title_part} (<code>{html.escape(dt_lbl)}</code>)"
+                f"• <code>{html.escape(cd_lbl)}</code>  {title_part} (<code>{html.escape(dt_lbl)}</code>)"
             )
     else:
         quote_lines.append("• 暂无进行中的个人日程")
@@ -5211,7 +5211,7 @@ def build_targets_panel(now: datetime | None = None) -> tuple[str, InlineKeyboar
     quote_lines.append("")
     quote_lines.append("<b>下个节假</b>")
     quote_lines.append(
-        f"• <code>{html.escape(h_cd)}</code> · {html.escape(h_name)} (<code>{html.escape(h_dt)}</code>)"
+        f"• <code>{html.escape(h_cd)}</code>  {html.escape(h_name)} (<code>{html.escape(h_dt)}</code>)"
     )
 
     count_suffix = f"（共 {len(upcoming)} 项）" if upcoming else ""
@@ -5284,7 +5284,7 @@ def build_target_history_panel(
             t["title"], t.get("remark", ""), bold_title=False
         )
         quote_lines.append(
-            f"• <code>{html.escape(elapsed_lbl)}</code> · {title_part} (<code>{html.escape(dt_lbl)}</code>)"
+            f"• <code>{html.escape(elapsed_lbl)}</code>  {title_part} (<code>{html.escape(dt_lbl)}</code>)"
         )
 
     text = (
@@ -5321,8 +5321,8 @@ def build_targets_del_panel() -> tuple[str, InlineKeyboardMarkup]:
             today=now_dt.date(),
         )
         rm = (t.get("remark") or "").strip()
-        base_name = f"{t['title']}·{rm}" if rm else t["title"]
-        lbl = f"[{idx}] {_short_label(base_name, 15)} · {dt_lbl}"
+        base_name = f"{t['title']} {rm}" if rm else t["title"]
+        lbl = f"[{idx}] {_short_label(base_name, 15)} ({dt_lbl})"
         rows.append([InlineKeyboardButton(lbl, callback_data=f"p:tdel_cf:{t['id']}")])
     rows.append([InlineKeyboardButton("返回日程看板", callback_data="p:targets")])
     return text, InlineKeyboardMarkup(rows)
@@ -6073,7 +6073,7 @@ async def _execute_add_target(
         )
         await message.reply_text(
             f"{action_desc}：\n"
-            f"• <code>{html.escape(item['countdown'])}</code> · {title_line} (<code>{html.escape(dt_lbl)}</code>)"
+            f"• <code>{html.escape(item['countdown'])}</code>  {title_line} (<code>{html.escape(dt_lbl)}</code>)"
             f"{remind_hint}",
             parse_mode=ParseMode.HTML,
             reply_markup=post_kb,
@@ -6090,7 +6090,7 @@ async def _execute_add_target(
         )
         tag = "更新" if item["is_update"] else "新增"
         block_lines.append(
-            f"• <code>{html.escape(item['countdown'])}</code> · {title_line} (<code>{html.escape(dt_lbl)}</code>) <i>[{tag}]</i>"
+            f"• <code>{html.escape(item['countdown'])}</code>  {title_line} (<code>{html.escape(dt_lbl)}</code>) <i>[{tag}]</i>"
         )
 
     msg_parts = [
