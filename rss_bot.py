@@ -605,7 +605,9 @@ def delete_targets_by_db_ids(target_ids: list[int]) -> list[dict]:
     with get_db() as conn:
         placeholders = ",".join("?" for _ in clean_ids)
         rows = conn.execute(
-            "SELECT id, title, target_date, COALESCE(time_range, '') AS time_range FROM countdown_targets WHERE id IN ({placeholders}) ORDER BY target_date ASC, id ASC".format(
+            "SELECT id, title, target_date, COALESCE(time_range, '') AS time_range, "
+            "COALESCE(remark, '') AS remark "
+            "FROM countdown_targets WHERE id IN ({placeholders}) ORDER BY target_date ASC, id ASC".format(
                 placeholders=placeholders
             ),
             clean_ids,
@@ -619,6 +621,7 @@ def delete_targets_by_db_ids(target_ids: list[int]) -> list[dict]:
                 "title": r["title"],
                 "target_date": r["target_date"],
                 "time_range": (r["time_range"] or "").strip(),
+                "remark": (r["remark"] or "").strip(),
             }
             for r in rows
         ]
@@ -1720,11 +1723,81 @@ def get_next_holiday(today: date | None = None) -> tuple[str, int, str]:
     return "元旦", (next_new_year - now).days, next_new_year.strftime("%Y-%m-%d")
 
 
-def _extract_target_start_time(time_range: str) -> str:
+def _extract_target_time_bounds(time_range: str) -> tuple[str, str]:
     tr = (time_range or "").strip()
     if not tr:
+        return "", ""
+    if "-" in tr:
+        s_part, e_part = tr.split("-", 1)
+        return s_part.strip(), e_part.strip()
+    return tr, ""
+
+
+def _extract_target_start_time(time_range: str) -> str:
+    return _extract_target_time_bounds(time_range)[0]
+
+
+def format_target_countdown(
+    target_date: str,
+    time_range: str = "",
+    now: datetime | None = None,
+) -> str:
+    """将日程距离开始的剩余间隔格式化为精确「几天几小时」（不足 1 天显示小时/分钟，支持进行中与今日已结束）"""
+    cur_now = (now or datetime.now(TIMEZONE)).astimezone(TIMEZONE)
+    try:
+        y, m, d = (int(p) for p in target_date.split("-"))
+        t_date = date(y, m, d)
+    except Exception:
         return ""
-    return tr.split("-", 1)[0].strip()
+
+    start_hm, end_hm = _extract_target_time_bounds(time_range)
+    if start_hm:
+        try:
+            sh, sm = (int(p) for p in start_hm.split(":"))
+            start_dt = datetime(y, m, d, sh, sm, tzinfo=TIMEZONE)
+        except Exception:
+            start_dt = None
+        end_dt = None
+        if end_hm:
+            try:
+                eh, em = (int(p) for p in end_hm.split(":"))
+                end_dt = datetime(y, m, d, eh, em, tzinfo=TIMEZONE)
+            except Exception:
+                end_dt = None
+
+        if start_dt is not None:
+            if cur_now < start_dt:
+                secs = int((start_dt - cur_now).total_seconds())
+                if secs < 3600:
+                    mins_left = max(1, (secs + 59) // 60)
+                    return f"{mins_left}分钟"
+                cur_min = cur_now.replace(second=0, microsecond=0)
+                total_hours = int((start_dt - cur_min).total_seconds()) // 3600
+                days_left, hours_left = divmod(total_hours, 24)
+                if days_left > 0:
+                    return f"{days_left}天{hours_left}小时" if hours_left > 0 else f"{days_left}天"
+                return f"{hours_left}小时"
+            if end_dt is not None and cur_now < end_dt:
+                return "进行中"
+            if cur_now.date() == t_date:
+                return "今日已结束" if end_dt is not None else "已开始"
+            return "已过期"
+
+    if cur_now.date() == t_date:
+        return "今天"
+    target_midnight = datetime(y, m, d, 0, 0, tzinfo=TIMEZONE)
+    if cur_now < target_midnight:
+        secs = int((target_midnight - cur_now).total_seconds())
+        if secs < 3600:
+            mins_left = max(1, (secs + 59) // 60)
+            return f"{mins_left}分钟"
+        cur_min = cur_now.replace(second=0, microsecond=0)
+        total_hours = int((target_midnight - cur_min).total_seconds()) // 3600
+        days_left, hours_left = divmod(total_hours, 24)
+        if days_left > 0:
+            return f"{days_left}天{hours_left}小时" if hours_left > 0 else f"{days_left}天"
+        return f"{hours_left}小时"
+    return "已过期"
 
 
 def _format_target_datetime_label(
@@ -1732,25 +1805,50 @@ def _format_target_datetime_label(
     days: int | None = None,
     time_range: str = "",
     short: bool = True,
+    today: date | None = None,
 ) -> str:
-    """组合日程日期与可选 24 小时制时间段（如 12-23 15:05-16:40）"""
+    """组合日程日期与可选 24 小时制时间段（同年 12-23 15:05-16:40，跨年保留 2027-01-04 15:10-16:45）"""
     if short and days is not None:
-        base = _format_short_date(target_date, days)
+        base = _format_short_date(target_date, days, today=today)
     else:
         base = target_date
     tr = (time_range or "").strip()
     return f"{base} {tr}" if tr else base
 
 
-def get_upcoming_targets(today: date | None = None) -> list[dict]:
+def _format_target_title_with_remark(title: str, remark: str = "", bold_title: bool = True) -> str:
+    """统一格式化日程标题与可选备注（HTML 转义安全）"""
+    t_esc = html.escape(title)
+    t_html = f"<b>{t_esc}</b>" if bold_title else t_esc
+    rm = (remark or "").strip()
+    return f"{t_html} · {html.escape(rm)}" if rm else t_html
+
+
+def get_upcoming_targets(
+    today: date | None = None,
+    now: datetime | None = None,
+) -> list[dict]:
     """单事务清理已过期日程（当天保留，次日清理）并返回按日期与开始时间排序的未来日程列表"""
-    now = today or datetime.now(TIMEZONE).date()
-    today_str = now.strftime("%Y-%m-%d")
+    if now is not None:
+        ref_now = now.astimezone(TIMEZONE)
+        ref_today = today or ref_now.date()
+    elif today is not None:
+        cur_dt = datetime.now(TIMEZONE)
+        ref_today = today
+        ref_now = cur_dt if today == cur_dt.date() else datetime(
+            today.year, today.month, today.day, 0, 0, tzinfo=TIMEZONE
+        )
+    else:
+        ref_now = datetime.now(TIMEZONE)
+        ref_today = ref_now.date()
+
+    today_str = ref_today.strftime("%Y-%m-%d")
     with get_db() as conn:
         res = conn.execute("DELETE FROM countdown_targets WHERE target_date < ?", (today_str,))
         deleted = res.rowcount or 0
         rows = conn.execute(
-            "SELECT id, title, target_date, COALESCE(time_range, '') AS time_range "
+            "SELECT id, title, target_date, COALESCE(time_range, '') AS time_range, "
+            "COALESCE(remark, '') AS remark "
             "FROM countdown_targets ORDER BY target_date ASC, id ASC"
         ).fetchall()
     if deleted > 0:
@@ -1762,9 +1860,10 @@ def get_upcoming_targets(today: date | None = None) -> list[dict]:
             t_date = datetime.strptime(r["target_date"], "%Y-%m-%d").date()
         except ValueError:
             continue
-        diff = (t_date - now).days
+        diff = (t_date - ref_today).days
         if diff >= 0:
             tr = (r["time_range"] or "").strip()
+            rm = (r["remark"] or "").strip()
             upcoming.append(
                 {
                     "id": r["id"],
@@ -1772,7 +1871,9 @@ def get_upcoming_targets(today: date | None = None) -> list[dict]:
                     "target_date": r["target_date"],
                     "time_range": tr,
                     "start_time": _extract_target_start_time(tr),
+                    "remark": rm,
                     "days": diff,
+                    "countdown": format_target_countdown(r["target_date"], tr, now=ref_now),
                 }
             )
     upcoming.sort(
@@ -1788,10 +1889,19 @@ def get_upcoming_targets(today: date | None = None) -> list[dict]:
 
 def parse_target_date(date_str: str, today: date | None = None) -> tuple[str | None, str | None]:
     now = today or datetime.now(TIMEZONE).date()
+    raw = (date_str or "").strip()
+    if re.fullmatch(r"\d{8}", raw):
+        try:
+            y, m, d = int(raw[:4]), int(raw[4:6]), int(raw[6:8])
+            return date(y, m, d).strftime("%Y-%m-%d"), None
+        except ValueError as exc:
+            return None, f"日期解析失败：{exc}"
+
     s = (
-        date_str.replace("年", "-")
+        raw.replace("年", "-")
         .replace("月", "-")
         .replace("日", "")
+        .replace("号", "")
         .replace(".", "-")
         .replace("/", "-")
         .strip()
@@ -1799,13 +1909,19 @@ def parse_target_date(date_str: str, today: date | None = None) -> tuple[str | N
     parts = [p for p in s.split("-") if p]
     try:
         if len(parts) == 3:
-            y, m, d = int(parts[0]), int(parts[1]), int(parts[2])
+            if len(parts[0]) == 2 and parts[0].isdigit():
+                y = 2000 + int(parts[0])
+            elif len(parts[0]) == 4 and parts[0].isdigit():
+                y = int(parts[0])
+            else:
+                return None, "年份格式不支持，请使用如 2027-01-04、20270104 或 27-01-04"
+            m, d = int(parts[1]), int(parts[2])
         elif len(parts) == 2:
             m, d = int(parts[0]), int(parts[1])
             target_this_year = date(now.year, m, d)
             y = now.year + 1 if target_this_year < now else now.year
         else:
-            return None, "日期格式不支持，请使用如 2026-11-14 或 11-14"
+            return None, "日期格式不支持，请使用如 2027-01-04、20270104、27-01-04 或 12-23"
         target_date = date(y, m, d)
         return target_date.strftime("%Y-%m-%d"), None
     except ValueError as exc:
@@ -1840,30 +1956,68 @@ def parse_target_time_range(token: str) -> tuple[str | None, str | None]:
 
 def parse_target_submission(
     raw_body: str, today: date | None = None
-) -> tuple[str | None, str, str, str | None]:
-    """统一解析日程输入：<日期> [HH:MM | HH:MM-HH:MM] <事项名称>"""
-    parts = (raw_body or "").strip().split(None, 1)
+) -> tuple[str | None, str, str, str, str | None]:
+    """统一解析日程输入：<日期> [HH:MM | HH:MM-HH:MM] <事项名称> [备注]（支持 | 显式分隔备注）"""
+    cleaned = (raw_body or "").strip()
+    if cleaned.lower().startswith("/target"):
+        cmd_parts = cleaned.split(None, 1)
+        cleaned = cmd_parts[1].strip() if len(cmd_parts) > 1 else ""
+
+    parts = cleaned.split(None, 1)
     if len(parts) < 2 or not parts[1].strip():
-        return None, "", "", "请按「日期 [时间] 事项名称」格式输入，例如：12-23 15:05-16:40 期末考试"
+        return (
+            None,
+            "",
+            "",
+            "",
+            "请按「日期 [时间] 事项名称 [备注]」格式输入，例如：2026-12-23 15:05-16:40 线性代数 教学2B305",
+        )
     date_token, rest = parts[0].strip(), parts[1].strip()
     target_date, err = parse_target_date(date_token, today=today)
     if err or not target_date:
-        return None, "", "", err or "日期格式无效"
+        return None, "", "", "", err or "日期格式无效"
 
     rest_parts = rest.split(None, 1)
     maybe_time = rest_parts[0].strip().replace("：", ":")
     time_range = ""
-    title = rest
+    body = rest
     if _TARGET_TIME_LOOKALIKE_RE.fullmatch(maybe_time):
         parsed_tr, t_err = parse_target_time_range(maybe_time)
         if t_err or not parsed_tr:
-            return None, "", "", t_err or "时间格式无效"
+            return None, "", "", "", t_err or "时间格式无效"
         time_range = parsed_tr
-        title = rest_parts[1].strip() if len(rest_parts) > 1 else ""
+        body = rest_parts[1].strip() if len(rest_parts) > 1 else ""
+
+    if not body:
+        return (
+            None,
+            "",
+            "",
+            "",
+            "事项名称不能为空，请补充后重试（例如：2026-12-23 15:05-16:40 线性代数 教学2B305）。",
+        )
+
+    # 1A 规则：优先按显式 | / ｜ 切分备注；无分隔符且存在多个词时取最后一个空白段为备注
+    pipe_match = re.search(r"[|｜]", body)
+    if pipe_match:
+        title = body[: pipe_match.start()].strip()
+        remark = body[pipe_match.end() :].strip()
+    else:
+        split_body = body.rsplit(None, 1)
+        if len(split_body) == 2:
+            title, remark = split_body[0].strip(), split_body[1].strip()
+        else:
+            title, remark = body.strip(), ""
 
     if not title:
-        return None, "", "", "事项名称不能为空，请补充后重试（例如：12-23 15:05-16:40 期末考试）。"
-    return target_date, time_range, title, None
+        return (
+            None,
+            "",
+            "",
+            "",
+            "事项名称不能为空，请补充后重试（例如：2026-12-23 15:05-16:40 线性代数 教学2B305）。",
+        )
+    return target_date, time_range, title, remark, None
 
 
 # ==================== 竞赛引擎（Codeforces + AtCoder + LeetCode）与 06:00 早报排版 ====================
@@ -1884,10 +2038,20 @@ def _format_padded_day_badge(days: int) -> str:
     return f"<code>{days}天</code>"
 
 
-def _format_short_date(target_date: str, days: int) -> str:
-    """一年内省略冗余年份（MM-DD），保证手机端单行不折行；跨年以上保留完整 YYYY-MM-DD"""
-    if days < 365 and len(target_date) == 10 and target_date[4] == "-":
-        return target_date[5:]
+def _format_short_date(
+    target_date: str,
+    days: int,
+    today: date | None = None,
+) -> str:
+    """同自然年省略冗余年份（MM-DD），跨自然年或超一年保留完整 YYYY-MM-DD"""
+    if len(target_date) == 10 and target_date[4] == "-":
+        ref_today = today or datetime.now(TIMEZONE).date()
+        try:
+            t_year = int(target_date[:4])
+        except ValueError:
+            t_year = ref_today.year
+        if t_year == ref_today.year and days < 365:
+            return target_date[5:]
     return target_date
 
 
@@ -2875,20 +3039,32 @@ def build_morning_digest_card_html(
     preview_badge = " <i>[预览]</i>" if is_preview else ""
     header_line = f"<code>{now.strftime('%m.%d')} {wd_en}</code>{preview_badge}"
 
-    # 卡片 1：日程与节假（等宽天数胶囊 + 弱化斜体短日期，细线隔开节假）
+    # 卡片 1：日程与节假（清晰两行层级：标题+备注 / 精确几天几小时+日期时间段，手机端零乱折行）
     h_name, h_days, h_date = holiday_info
-    h_short = _format_short_date(h_date, h_days)
-    h_line = f"{_format_padded_day_badge(h_days)}  <b>{html.escape(h_name)}</b> · <i>{h_short}</i>"
+    h_short = _format_short_date(h_date, h_days, today=now.date())
+    h_cd = format_target_countdown(h_date, "", now=now)
+    h_line = f"<code>{html.escape(h_cd)}</code>  <b>{html.escape(h_name)}</b> · <i>{html.escape(h_short)}</i>"
 
     if upcoming_targets:
         cal_lines = ["<b>日程</b>"]
-        for t in upcoming_targets:
+        for idx_t, t in enumerate(upcoming_targets):
             dt_lbl = _format_target_datetime_label(
-                t["target_date"], t["days"], t.get("time_range", ""), short=True
+                t["target_date"],
+                t["days"],
+                t.get("time_range", ""),
+                short=True,
+                today=now.date(),
             )
-            cal_lines.append(
-                f"{_format_padded_day_badge(t['days'])}  {html.escape(t['title'])} · <i>{html.escape(dt_lbl)}</i>"
+            cd_lbl = t.get("countdown") or format_target_countdown(
+                t["target_date"], t.get("time_range", ""), now=now
             )
+            title_line = _format_target_title_with_remark(
+                t["title"], t.get("remark", ""), bold_title=True
+            )
+            if idx_t > 0:
+                cal_lines.append("")
+            cal_lines.append(title_line)
+            cal_lines.append(f"<code>{html.escape(cd_lbl)}</code>  <i>{html.escape(dt_lbl)}</i>")
         cal_lines.append("──────────")
         cal_lines.append(h_line)
     else:
@@ -3060,7 +3236,7 @@ async def build_morning_digest_payload(
     card_html = build_morning_digest_card_html(
         now=now_fresh,
         holiday_info=get_next_holiday(now_fresh.date()),
-        upcoming_targets=get_upcoming_targets(now_fresh.date()),
+        upcoming_targets=get_upcoming_targets(now=now_fresh),
         cf_handle=cf_handle,
         cf_summary=cf_summary,
         ac_handle=ac_handle,
@@ -3809,17 +3985,25 @@ def build_daily_email_content(
     txt_lines.extend(["", "日程"])
     for t in upcoming_targets:
         d_cnt = int(t["days"])
-        badge = "今天" if d_cnt <= 0 else f"{d_cnt}天"
-        dt_lbl = _format_target_datetime_label(
-            t["target_date"], d_cnt, t.get("time_range", ""), short=True
+        badge = t.get("countdown") or format_target_countdown(
+            t["target_date"], t.get("time_range", ""), now=now
         )
-        txt_lines.append(f"{badge:>4}  {t['title']} · {dt_lbl}")
+        dt_lbl = _format_target_datetime_label(
+            t["target_date"],
+            d_cnt,
+            t.get("time_range", ""),
+            short=True,
+            today=now.date(),
+        )
+        rm = (t.get("remark") or "").strip()
+        title_part = f"{t['title']} · {rm}" if rm else t["title"]
+        txt_lines.append(f"{badge}  {title_part}  {dt_lbl}")
     if upcoming_targets:
         txt_lines.append("──────────")
     h_name, h_days, h_date = holiday_info
-    h_badge = "今天" if h_days <= 0 else f"{h_days}天"
-    h_short = _format_short_date(h_date, h_days)
-    txt_lines.append(f"{h_badge:>4}  {h_name} · {h_short}")
+    h_badge = format_target_countdown(h_date, "", now=now)
+    h_short = _format_short_date(h_date, h_days, today=now.date())
+    txt_lines.append(f"{h_badge}  {h_name} · {h_short}")
     text_body = "\n".join(txt_lines)
 
     # ---- 极简刊物风 HTML 正文（纯内联样式，无外链资源、无空区块、无页脚元信息） ----
@@ -3850,28 +4034,46 @@ def build_daily_email_content(
         )
 
     sched_rows: list[str] = []
-    for t in upcoming_targets:
+    for idx_t, t in enumerate(upcoming_targets):
         d_cnt = int(t["days"])
-        badge_txt = "今天" if d_cnt <= 0 else f"{d_cnt}天"
-        badge_bg = "#1e293b" if d_cnt <= 0 else "#f1f5f9"
-        badge_fg = "#ffffff" if d_cnt <= 0 else "#334155"
+        badge_txt = t.get("countdown") or format_target_countdown(
+            t["target_date"], t.get("time_range", ""), now=now
+        )
+        is_urgent = d_cnt <= 0 or badge_txt in ("今天", "进行中", "已开始") or (
+            "天" not in badge_txt and badge_txt != "今日已结束"
+        )
+        badge_bg = "#1e293b" if is_urgent else "#f1f5f9"
+        badge_fg = "#ffffff" if is_urgent else "#334155"
         dt_lbl = html.escape(
             _format_target_datetime_label(
-                t["target_date"], d_cnt, t.get("time_range", ""), short=True
+                t["target_date"],
+                d_cnt,
+                t.get("time_range", ""),
+                short=True,
+                today=now.date(),
             )
         )
+        rm = (t.get("remark") or "").strip()
+        rm_html = (
+            f'<div style="margin-top:2px;font-size:12px;color:#64748b;line-height:1.4;">'
+            f'{html.escape(rm)}</div>'
+            if rm
+            else ""
+        )
+        row_border = "border-top:1px solid #eceef2;" if idx_t > 0 else ""
         sched_rows.append(
             '<tr>'
-            '<td style="padding:6px 10px 6px 0;width:54px;vertical-align:middle;white-space:nowrap;">'
-            f'<span style="display:inline-block;min-width:42px;text-align:center;padding:2px 6px;'
+            f'<td style="padding:9px 10px 9px 0;{row_border}vertical-align:top;white-space:nowrap;">'
+            f'<span style="display:inline-block;min-width:68px;text-align:center;padding:2px 7px;'
             f'border-radius:4px;background:{badge_bg};color:{badge_fg};'
             f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;">'
-            f'{badge_txt}</span></td>'
-            f'<td style="padding:6px 8px 6px 0;font-size:14px;color:#0f172a;vertical-align:middle;">'
-            f'{html.escape(t["title"])}</td>'
-            '<td style="padding:6px 0;text-align:right;white-space:nowrap;vertical-align:middle;'
-            f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:#64748b;">'
-            f'{dt_lbl}</td>'
+            f'{html.escape(badge_txt)}</span></td>'
+            f'<td style="padding:9px 10px 9px 0;{row_border}vertical-align:top;">'
+            f'<div style="font-size:14px;font-weight:600;color:#0f172a;line-height:1.45;">'
+            f'{html.escape(t["title"])}</div>{rm_html}</td>'
+            f'<td style="padding:9px 0;{row_border}text-align:right;white-space:nowrap;vertical-align:top;'
+            f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:#64748b;'
+            f'line-height:1.6;">{dt_lbl}</td>'
             '</tr>'
         )
     if upcoming_targets:
@@ -3884,12 +4086,12 @@ def build_daily_email_content(
     h_badge_fg = "#ffffff" if h_days <= 0 else "#3730a3"
     sched_rows.append(
         '<tr>'
-        '<td style="padding:6px 10px 6px 0;width:54px;vertical-align:middle;white-space:nowrap;">'
-        f'<span style="display:inline-block;min-width:42px;text-align:center;padding:2px 6px;'
+        '<td style="padding:6px 10px 6px 0;vertical-align:middle;white-space:nowrap;">'
+        f'<span style="display:inline-block;min-width:68px;text-align:center;padding:2px 7px;'
         f'border-radius:4px;background:{h_badge_bg};color:{h_badge_fg};'
         f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;">'
-        f'{h_badge}</span></td>'
-        f'<td style="padding:6px 8px 6px 0;font-size:14px;font-weight:600;color:#0f172a;vertical-align:middle;">'
+        f'{html.escape(h_badge)}</span></td>'
+        f'<td style="padding:6px 10px 6px 0;font-size:14px;font-weight:600;color:#0f172a;vertical-align:middle;">'
         f'{html.escape(h_name)}</td>'
         '<td style="padding:6px 0;text-align:right;white-space:nowrap;vertical-align:middle;'
         f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:#64748b;">'
@@ -4040,7 +4242,7 @@ async def send_daily_email_briefing(
         notes = list_daily_notes_in_window(win_start, win_end)
     else:
         notes = list_daily_notes(target_note_date)
-    upcoming_targets = get_upcoming_targets(cur_now.date())
+    upcoming_targets = get_upcoming_targets(now=cur_now)
     holiday_info = get_next_holiday(cur_now.date())
 
     subject, text_body, html_body = build_daily_email_content(
@@ -4257,9 +4459,9 @@ HELP_TEXT = (
     "• <code>/delnote [yesterday] &lt;序号/区间/all&gt;</code> - 删除指定日常记录\n"
     "• <code>/mail [邮箱地址|off|morning|today|yesterday|status]</code> - 绑定收件邮箱、手动发信或查看状态\n\n"
     "<b>六、 日程倒数看板</b>\n"
-    "• <code>/targets</code> - 查看进行中的日程倒数（提前 24h 自动提醒，次日清理过期项）\n"
-    "• <code>/target &lt;日期&gt; [时间段] &lt;事项&gt;</code> - 新增或更新日程目标（支持 24h 制）\n"
-    "  <i>例：<code>/target 12-23 15:05-16:40 期末考试</code> 或 <code>/target 12-23 期末考试</code></i>\n"
+    "• <code>/targets</code> - 查看进行中的日程倒数（精确到几天几小时，提前 24h 自动提醒）\n"
+    "• <code>/target &lt;日期&gt; [时间段] &lt;事项&gt; [备注]</code> - 新增或更新日程（支持年份、24h 制、多行批量与 <code>|</code> 复杂备注）\n"
+    "  <i>例：<code>/target 2026-12-23 15:05-16:40 线性代数 教学2B305</code> 或 <code>/target 2027-01-04 思想道德与法治 | 教学3B401 闭卷</code></i>\n"
     "• <code>/deltarget &lt;事项或序号...&gt;</code> - 手动移除一条或多条日程\n\n"
     "<b>七、 关键词屏蔽（规则自动连续编号 #1..#N）</b>\n"
     "• <code>/blocklist</code> - 查看当前屏蔽规则列表\n"
@@ -4367,7 +4569,7 @@ def _collect_system_snapshot(context: ContextTypes.DEFAULT_TYPE | None = None) -
         filter_count = sum(len(kws) for kws in filters_map.values())
         last_poll_at = get_setting("last_poll_at", "尚未记录", conn)
 
-    upcoming = get_upcoming_targets(now.date())
+    upcoming = get_upcoming_targets(now=now)
     holiday = get_next_holiday(now.date())
     reader_engine = "自托管单页 WebApp" if is_web_digest_enabled() else "Telegra.ph 多卷"
 
@@ -4456,13 +4658,18 @@ def build_home_panel(
 
     if upcoming:
         nearest = upcoming[0]
-        day_txt = "<b>就在今天</b>" if nearest["days"] == 0 else f"<code>{nearest['days']}</code> 天后"
+        cd_txt = nearest.get("countdown") or format_target_countdown(
+            nearest["target_date"], nearest.get("time_range", ""), now=snap["now"]
+        )
+        title_rm = _format_target_title_with_remark(
+            nearest["title"], nearest.get("remark", ""), bold_title=False
+        )
         extra = f"（共 {len(upcoming)} 项）" if len(upcoming) > 1 else ""
-        sched_line = f"• 近期日程：{day_txt} {html.escape(nearest['title'])}{extra}"
+        sched_line = f"• 近期日程：<code>{html.escape(cd_txt)}</code>  {title_rm}{extra}"
     else:
-        h_name, h_days, _ = snap["holiday"]
-        h_txt = "就在今天" if h_days == 0 else f"{h_days} 天后"
-        sched_line = f"• 近期日程：暂无（下个节假：{html.escape(h_name)} · {h_txt}）"
+        h_name, _, h_date = snap["holiday"]
+        h_cd = format_target_countdown(h_date, "", now=snap["now"])
+        sched_line = f"• 近期日程：暂无（下个节假：{html.escape(h_name)} · <code>{html.escape(h_cd)}</code>）"
 
     acm_parts: list[str] = []
     if snap["cf_handle"]:
@@ -4847,31 +5054,38 @@ def build_feeds_del_confirm_panel(
     return "\n".join(lines), kb
 
 
-def build_targets_panel() -> tuple[str, InlineKeyboardMarkup]:
-    now_date = datetime.now(TIMEZONE).date()
-    upcoming = get_upcoming_targets(now_date)
-    h_name, h_days, h_date = get_next_holiday(now_date)
-    h_days_txt = "<b>就在今天</b>" if h_days == 0 else f"<code>{h_days}</code> 天后"
+def build_targets_panel(now: datetime | None = None) -> tuple[str, InlineKeyboardMarkup]:
+    now_dt = (now or datetime.now(TIMEZONE)).astimezone(TIMEZONE)
+    now_date = now_dt.date()
+    upcoming = get_upcoming_targets(now=now_dt)
+    h_name, _, h_date = get_next_holiday(now_date)
+    h_cd = format_target_countdown(h_date, "", now=now_dt)
 
     quote_lines: list[str] = ["<b>近期日程</b>"]
     if upcoming:
-        for t in upcoming:
-            day_label = "<b>就在今天</b>" if t["days"] == 0 else f"<code>{t['days']}</code> 天后"
+        for idx, t in enumerate(upcoming, start=1):
+            cd_lbl = t.get("countdown") or format_target_countdown(
+                t["target_date"], t.get("time_range", ""), now=now_dt
+            )
             dt_lbl = _format_target_datetime_label(
                 t["target_date"], t["days"], t.get("time_range", ""), short=False
             )
-            quote_lines.append(
-                f"• {day_label} · {html.escape(t['title'])}（<code>{html.escape(dt_lbl)}</code>）"
+            title_line = _format_target_title_with_remark(
+                t["title"], t.get("remark", ""), bold_title=True
             )
+            quote_lines.append("")
+            quote_lines.append(f"<code>[{idx}]</code> {title_line}")
+            quote_lines.append(f"<code>{html.escape(cd_lbl)}</code>  <i>{html.escape(dt_lbl)}</i>")
     else:
         quote_lines.append("• 暂无进行中的个人日程")
 
-    quote_lines.append("")
+    quote_lines.append("──────────")
     quote_lines.append("<b>下个节假</b>")
-    quote_lines.append(f"• {h_days_txt} · {html.escape(h_name)}（<code>{h_date}</code>）")
+    quote_lines.append(f"<code>{html.escape(h_cd)}</code>  <b>{html.escape(h_name)}</b> · <i>{h_date}</i>")
 
+    count_suffix = f"（共 {len(upcoming)} 项）" if upcoming else ""
     text = (
-        "<b>日程倒数看板</b>\n\n"
+        f"<b>日程倒数看板{count_suffix}</b>\n\n"
         f"<blockquote>{chr(10).join(quote_lines)}</blockquote>\n\n"
         "<i>每项日程将提前 24 小时自动提醒，当日保留并在次日自动清理。</i>"
     )
@@ -4889,17 +5103,24 @@ def build_targets_panel() -> tuple[str, InlineKeyboardMarkup]:
 
 
 def build_targets_del_panel() -> tuple[str, InlineKeyboardMarkup]:
-    upcoming = get_upcoming_targets()
+    now_dt = datetime.now(TIMEZONE)
+    upcoming = get_upcoming_targets(now=now_dt)
     if not upcoming:
-        return build_targets_panel()
+        return build_targets_panel(now=now_dt)
 
     text = "<b>删除日程</b>\n\n请点击要移除的日程："
     rows: list[list[InlineKeyboardButton]] = []
-    for t in upcoming:
+    for idx, t in enumerate(upcoming, start=1):
         dt_lbl = _format_target_datetime_label(
-            t["target_date"], t["days"], t.get("time_range", ""), short=True
+            t["target_date"],
+            t["days"],
+            t.get("time_range", ""),
+            short=True,
+            today=now_dt.date(),
         )
-        lbl = f"{_short_label(t['title'], 16)} · {dt_lbl}"
+        rm = (t.get("remark") or "").strip()
+        base_name = f"{t['title']}·{rm}" if rm else t["title"]
+        lbl = f"[{idx}] {_short_label(base_name, 15)} · {dt_lbl}"
         rows.append([InlineKeyboardButton(lbl, callback_data=f"p:tdel_cf:{t['id']}")])
     rows.append([InlineKeyboardButton("返回日程看板", callback_data="p:targets")])
     return text, InlineKeyboardMarkup(rows)
@@ -4908,7 +5129,8 @@ def build_targets_del_panel() -> tuple[str, InlineKeyboardMarkup]:
 def build_target_del_confirm_panel(target_id: int) -> tuple[str, InlineKeyboardMarkup]:
     with get_db() as conn:
         row = conn.execute(
-            "SELECT id, title, target_date, COALESCE(time_range, '') AS time_range "
+            "SELECT id, title, target_date, COALESCE(time_range, '') AS time_range, "
+            "COALESCE(remark, '') AS remark "
             "FROM countdown_targets WHERE id = ?",
             (target_id,),
         ).fetchone()
@@ -4918,9 +5140,12 @@ def build_target_del_confirm_panel(target_id: int) -> tuple[str, InlineKeyboardM
     dt_lbl = _format_target_datetime_label(
         row["target_date"], None, row["time_range"] or "", short=False
     )
+    title_line = _format_target_title_with_remark(
+        row["title"], row["remark"] or "", bold_title=True
+    )
     text = (
         "<b>确认删除日程</b>\n\n"
-        f"<b>{html.escape(row['title'])}</b>（<code>{html.escape(dt_lbl)}</code>）"
+        f"<blockquote>{title_line}\n<code>{html.escape(dt_lbl)}</code></blockquote>"
     )
     kb = InlineKeyboardMarkup(
         [
@@ -5568,43 +5793,115 @@ async def _execute_add_target(
 ) -> tuple[bool, str | None]:
     now_dt = datetime.now(TIMEZONE)
     now = now_dt.date()
-    target_date, time_range, title, err = parse_target_submission(raw_input, today=now)
-    if err or not target_date:
-        return False, err or "输入格式无效"
+    raw_lines = [ln.strip() for ln in (raw_input or "").splitlines() if ln.strip()]
+    if not raw_lines:
+        return (
+            False,
+            "请按「日期 [时间] 事项名称 [备注]」格式输入，例如：2026-12-23 15:05-16:40 线性代数 教学2B305",
+        )
 
-    t_date = datetime.strptime(target_date, "%Y-%m-%d").date()
-    diff_days = (t_date - now).days
-    if diff_days < 0:
-        return False, f"日期 {target_date} 已经过去，日程倒数仅支持今天及以后的日期。"
+    parsed_entries: list[tuple[str, str, str, str, int]] = []
+    errors: list[str] = []
+    for idx_line, ln in enumerate(raw_lines, start=1):
+        target_date, time_range, title, remark, err = parse_target_submission(ln, today=now)
+        if err or not target_date:
+            errors.append(f"第 {idx_line} 行：{err or '输入格式无效'}")
+            continue
+        t_date = datetime.strptime(target_date, "%Y-%m-%d").date()
+        diff_days = (t_date - now).days
+        if diff_days < 0:
+            errors.append(
+                f"第 {idx_line} 行：日期 {target_date} 已经过去，日程倒数仅支持今天及以后的日期。"
+            )
+            continue
+        parsed_entries.append((target_date, time_range, title, remark, diff_days))
 
+    if not parsed_entries:
+        if len(raw_lines) == 1 and errors:
+            return False, errors[0].split("：", 1)[1]
+        return False, "\n".join(errors)
+
+    saved_items: list[dict] = []
     with get_db() as conn:
         cur = conn.cursor()
-        existing = cur.execute(
-            "SELECT id FROM countdown_targets WHERE title = ?",
-            (title,),
-        ).fetchone()
-        if existing:
-            new_id = existing["id"]
-            cur.execute(
-                "UPDATE countdown_targets SET target_date = ?, time_range = ?, remark = '' WHERE id = ?",
-                (target_date, time_range, new_id),
+        for target_date, time_range, title, remark, diff_days in parsed_entries:
+            existing = cur.execute(
+                "SELECT id FROM countdown_targets WHERE title = ?",
+                (title,),
+            ).fetchone()
+            if existing:
+                cur.execute(
+                    "UPDATE countdown_targets SET target_date = ?, time_range = ?, remark = ? WHERE id = ?",
+                    (target_date, time_range, remark, existing["id"]),
+                )
+                is_update = True
+            else:
+                cur.execute(
+                    "INSERT INTO countdown_targets (title, target_date, time_range, remark) VALUES (?, ?, ?, ?)",
+                    (title, target_date, time_range, remark),
+                )
+                is_update = False
+            saved_items.append(
+                {
+                    "title": title,
+                    "target_date": target_date,
+                    "time_range": time_range,
+                    "remark": remark,
+                    "days": diff_days,
+                    "countdown": format_target_countdown(target_date, time_range, now=now_dt),
+                    "is_update": is_update,
+                }
             )
-            conn.commit()
-            action_desc = "已为主人更新日程倒数"
-        else:
-            cur.execute(
-                "INSERT INTO countdown_targets (title, target_date, time_range, remark) VALUES (?, ?, ?, '')",
-                (title, target_date, time_range),
-            )
-            conn.commit()
-            new_id = cur.lastrowid
-            action_desc = "已为主人记入日程倒数"
+        conn.commit()
 
-    desc = "<b>就在今天</b>" if diff_days == 0 else f"<b>{diff_days}</b> 天后"
-    dt_lbl = _format_target_datetime_label(target_date, diff_days, time_range, short=False)
-    remind_hint = "\n<i>将提前 24 小时自动提醒。</i>" if diff_days > 0 or time_range else ""
+    if len(saved_items) == 1 and not errors:
+        item = saved_items[0]
+        action_desc = "已为主人更新日程倒数" if item["is_update"] else "已为主人记入日程倒数"
+        dt_lbl = _format_target_datetime_label(
+            item["target_date"], item["days"], item["time_range"], short=False
+        )
+        title_line = _format_target_title_with_remark(
+            item["title"], item["remark"], bold_title=True
+        )
+        remind_hint = (
+            "\n\n<i>将提前 24 小时自动提醒。</i>"
+            if item["days"] > 0 or item["time_range"]
+            else ""
+        )
+        await message.reply_text(
+            f"{action_desc}：\n"
+            f"<blockquote>{title_line}\n"
+            f"<code>{html.escape(item['countdown'])}</code>  <i>{html.escape(dt_lbl)}</i></blockquote>"
+            f"{remind_hint}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=post_kb,
+        )
+        return True, None
+
+    block_lines: list[str] = []
+    for idx_s, item in enumerate(saved_items):
+        dt_lbl = _format_target_datetime_label(
+            item["target_date"], item["days"], item["time_range"], short=False
+        )
+        title_line = _format_target_title_with_remark(
+            item["title"], item["remark"], bold_title=True
+        )
+        tag = "更新" if item["is_update"] else "新增"
+        if idx_s > 0:
+            block_lines.append("")
+        block_lines.append(f"{title_line} <i>({tag})</i>")
+        block_lines.append(f"<code>{html.escape(item['countdown'])}</code>  <i>{html.escape(dt_lbl)}</i>")
+
+    msg_parts = [
+        f"<b>已批量处理 {len(saved_items)} 项日程：</b>",
+        f"<blockquote>{chr(10).join(block_lines)}</blockquote>",
+        "<i>每项日程均将提前 24 小时自动提醒。</i>",
+    ]
+    if errors:
+        err_html = "\n".join(f"• {html.escape(e)}" for e in errors)
+        msg_parts.append(f"<i>以下行未能识别已跳过：\n{err_html}</i>")
     await message.reply_text(
-        f"{action_desc}：\n<b>{html.escape(title)}</b> · {desc}（<code>{html.escape(dt_lbl)}</code>）{remind_hint}",
+        "\n\n".join(msg_parts),
         parse_mode=ParseMode.HTML,
         reply_markup=post_kb,
     )
@@ -5615,18 +5912,21 @@ async def cmd_target(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not await auth_check(update):
         return
     _clear_pending(context)
-    if not context.args or len(context.args) < 2:
+    raw_msg = (update.effective_message.text or "").strip()
+    parts = raw_msg.split(None, 1)
+    raw_body = parts[1].strip() if len(parts) > 1 else ""
+    if not raw_body:
         await update.effective_message.reply_text(
-            "格式错误，请使用：<code>/target &lt;日期&gt; [时间段] &lt;事项名称&gt;</code>\n"
+            "格式：<code>/target &lt;日期&gt; [时间段] &lt;事项&gt; [备注]</code>（支持多行批量录入）\n"
             "<i>示例：\n"
-            "• <code>/target 12-23 15:05-16:40 期末考试</code>\n"
-            "• <code>/target 12-23 15:05 面试</code>\n"
-            "• <code>/target 2026-12-23 期末考试</code></i>",
+            "• <code>/target 2026-12-23 15:05-16:40 线性代数 教学2B305</code>\n"
+            "• <code>/target 2027-01-04 15:10-16:45 思想道德与法治 | 教学3B401 闭卷</code>\n"
+            "• <code>/target 20270105 10:45-12:20 高等数学A（一） 教学2B101</code>\n"
+            "• <code>/target 12-23 期末考试</code></i>",
             parse_mode=ParseMode.HTML,
         )
         return
 
-    raw_body = " ".join(context.args).strip()
     ok, err_msg = await _execute_add_target(update.effective_message, raw_body)
     if not ok and err_msg:
         await update.effective_message.reply_text(html.escape(err_msg), parse_mode=ParseMode.HTML)
@@ -5679,14 +5979,20 @@ async def cmd_deltarget(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         dt_lbl = _format_target_datetime_label(
             r0["target_date"], None, r0.get("time_range", ""), short=False
         )
-        lines = [f"已从看板中移除 <b>{html.escape(r0['title'])}</b>（<code>{html.escape(dt_lbl)}</code>）。"]
+        title_line = _format_target_title_with_remark(
+            r0["title"], r0.get("remark", ""), bold_title=True
+        )
+        lines = [f"已从看板中移除 {title_line}（<code>{html.escape(dt_lbl)}</code>）。"]
     else:
         lines = [f"<b>已批量移除 {len(removed)} 项日程：</b>"]
         for r in removed:
             dt_lbl = _format_target_datetime_label(
                 r["target_date"], None, r.get("time_range", ""), short=False
             )
-            lines.append(f"• {html.escape(r['title'])}（<code>{html.escape(dt_lbl)}</code>）")
+            title_line = _format_target_title_with_remark(
+                r["title"], r.get("remark", ""), bold_title=False
+            )
+            lines.append(f"• {title_line}（<code>{html.escape(dt_lbl)}</code>）")
     if unmatched:
         lines.append(f"\n<i>未匹配跳过：<code>{html.escape(', '.join(unmatched))}</code></i>")
     await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
@@ -6678,11 +6984,12 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         _set_pending(context, "add_target")
         text = (
             "<b>添加日程倒数</b>\n\n"
-            "请直接发送「<code>日期 [24h时间/时间段] 事项名称</code>」：\n"
-            "• <code>12-23 15:05-16:40 期末考试</code>\n"
-            "• <code>12-23 15:05 面试</code>\n"
-            "• <code>01-15 寒假开始</code>\n\n"
-            "<i>每项日程会提前 24 小时提醒；同名事项将自动更新时间（5 分钟内有效）。</i>"
+            "请直接发送「<code>日期 [24h时间/时间段] 事项 [备注]</code>」（支持一次粘贴多行）：\n"
+            "• <code>2026-12-23 15:05-16:40 线性代数 教学2B305</code>\n"
+            "• <code>2027-01-04 15:10-16:45 思想道德与法治 | 教学3B401 闭卷</code>\n"
+            "• <code>20270105 10:45-12:20 高等数学A（一） 教学2B101</code>\n"
+            "• <code>12-23 期末考试</code>\n\n"
+            "<i>支持 4 位/2 位年份与 8 位紧凑日期；每项日程会提前 24 小时提醒，同名事项将自动更新（5 分钟内有效）。</i>"
         )
         kb = InlineKeyboardMarkup(
             [[InlineKeyboardButton("取消并返回日程看板", callback_data="i:cancel:targets")]]
@@ -9790,7 +10097,7 @@ def evaluate_due_target_reminders(
 ) -> list[dict]:
     """筛选当前达到提前 24h 提醒条件（纯日期按前一天 09:00，不足 24h 补发 1 次）的日程"""
     cur_now = (now or datetime.now(TIMEZONE)).astimezone(TIMEZONE)
-    upcoming = get_upcoming_targets(cur_now.date())
+    upcoming = get_upcoming_targets(now=cur_now)
     seen_keys = reminded_keys or set()
     due: list[dict] = []
 
@@ -9814,7 +10121,11 @@ def evaluate_due_target_reminders(
             if remind_at <= cur_now < event_dt:
                 mins_left = max(1, int((event_dt - cur_now).total_seconds() // 60))
                 dt_lbl = _format_target_datetime_label(
-                    t["target_date"], t["days"], t.get("time_range", ""), short=True
+                    t["target_date"],
+                    t["days"],
+                    t.get("time_range", ""),
+                    short=True,
+                    today=cur_now.date(),
                 )
                 due.append(
                     {
@@ -9830,7 +10141,9 @@ def evaluate_due_target_reminders(
             remind_at = datetime(prev_day.year, prev_day.month, prev_day.day, 9, 0, tzinfo=TIMEZONE)
             cutoff_dt = datetime(y, m, d, 0, 0, tzinfo=TIMEZONE)
             if remind_at <= cur_now < cutoff_dt:
-                dt_lbl = _format_target_datetime_label(t["target_date"], t["days"], "", short=True)
+                dt_lbl = _format_target_datetime_label(
+                    t["target_date"], t["days"], "", short=True, today=cur_now.date()
+                )
                 due.append(
                     {
                         **t,
@@ -9872,10 +10185,14 @@ async def run_target_reminders_check(
         else:
             hint_line = "主人，这项日程就在明天，提前向主人备忘一声，祝明日一切顺心。"
 
+        title_line = _format_target_title_with_remark(
+            item["title"], item.get("remark", ""), bold_title=True
+        )
         msg_html = (
             "<b>日程提前提醒</b>\n\n"
             "<blockquote>"
-            f"<code>{html.escape(item['dt_label'])}</code>  <b>{html.escape(item['title'])}</b>"
+            f"{title_line}\n"
+            f"<code>{html.escape(item['dt_label'])}</code>"
             "</blockquote>\n\n"
             f"{hint_line}"
         )
