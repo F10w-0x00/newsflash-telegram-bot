@@ -24,6 +24,7 @@ import html
 import io
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -36,7 +37,8 @@ import time
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
+from functools import lru_cache
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid, parseaddr
 from logging.handlers import RotatingFileHandler
@@ -1641,83 +1643,183 @@ async def get_master_blog_stats(
     return stats
 
 
-# ==================== 内置中国法定节假日表与倒数/历程系统 ====================
-CN_HOLIDAYS_BY_YEAR: dict[int, list[tuple[str, str]]] = {
-    2025: [
-        ("元旦", "2025-01-01"),
-        ("春节", "2025-01-29"),
-        ("清明节", "2025-04-04"),
-        ("劳动节", "2025-05-01"),
-        ("端午节", "2025-05-31"),
-        ("国庆节", "2025-10-01"),
-        ("中秋节", "2025-10-06"),
-    ],
-    2026: [
-        ("元旦", "2026-01-01"),
-        ("春节", "2026-02-17"),
-        ("清明节", "2026-04-05"),
-        ("劳动节", "2026-05-01"),
-        ("端午节", "2026-06-19"),
-        ("中秋节", "2026-09-25"),
-        ("国庆节", "2026-10-01"),
-    ],
-    2027: [
-        ("元旦", "2027-01-01"),
-        ("春节", "2027-02-06"),
-        ("清明节", "2027-04-05"),
-        ("劳动节", "2027-05-01"),
-        ("端午节", "2027-06-09"),
-        ("中秋节", "2027-09-15"),
-        ("国庆节", "2027-10-01"),
-    ],
-    2028: [
-        ("元旦", "2028-01-01"),
-        ("春节", "2028-01-26"),
-        ("清明节", "2028-04-04"),
-        ("劳动节", "2028-05-01"),
-        ("端午节", "2028-05-28"),
-        ("国庆节", "2028-10-01"),
-        ("中秋节", "2028-10-03"),
-    ],
-    2029: [
-        ("元旦", "2029-01-01"),
-        ("春节", "2029-02-13"),
-        ("清明节", "2029-04-04"),
-        ("劳动节", "2029-05-01"),
-        ("端午节", "2029-06-16"),
-        ("中秋节", "2029-09-22"),
-        ("国庆节", "2029-10-01"),
-    ],
-    2030: [
-        ("元旦", "2030-01-01"),
-        ("春节", "2030-02-03"),
-        ("清明节", "2030-04-05"),
-        ("劳动节", "2030-05-01"),
-        ("端午节", "2030-06-05"),
-        ("中秋节", "2030-09-12"),
-        ("国庆节", "2030-10-01"),
-    ],
-}
+# ==================== 1900–2100 零依赖规则化历法引擎（公历 + 农历 + 星期 + 天文节气） ====================
+_LUNAR_INFO_1900_2100: tuple[int, ...] = (
+    0x04BD8, 0x04AE0, 0x0A570, 0x054D5, 0x0D260, 0x0D950, 0x16554, 0x056A0, 0x09AD0, 0x055D2,
+    0x04AE0, 0x0A5B6, 0x0A4D0, 0x0D250, 0x1D255, 0x0B540, 0x0D6A0, 0x0ADA2, 0x095B0, 0x14977,
+    0x04970, 0x0A4B0, 0x0B4B5, 0x06A50, 0x06D40, 0x1AB54, 0x02B60, 0x09570, 0x052F2, 0x04970,
+    0x06566, 0x0D4A0, 0x0EA50, 0x06E95, 0x05AD0, 0x02B60, 0x186E3, 0x092E0, 0x1C8D7, 0x0C950,
+    0x0D4A0, 0x1D8A6, 0x0B550, 0x056A0, 0x1A5B4, 0x025D0, 0x092D0, 0x0D2B2, 0x0A950, 0x0B557,
+    0x06CA0, 0x0B550, 0x15355, 0x04DA0, 0x0A5B0, 0x14573, 0x052B0, 0x0A9A8, 0x0E950, 0x06AA0,
+    0x0AEA6, 0x0AB50, 0x04B60, 0x0AAE4, 0x0A570, 0x05260, 0x0F263, 0x0D950, 0x05B57, 0x056A0,
+    0x096D0, 0x04DD5, 0x04AD0, 0x0A4D0, 0x0D4D4, 0x0D250, 0x0D558, 0x0B540, 0x0B6A0, 0x195A6,
+    0x095B0, 0x049B0, 0x0A974, 0x0A4B0, 0x0B27A, 0x06A50, 0x06D40, 0x0AF46, 0x0AB60, 0x09570,
+    0x04AF5, 0x04970, 0x064B0, 0x074A3, 0x0EA50, 0x06B58, 0x055C0, 0x0AB60, 0x096D5, 0x092E0,
+    0x0C960, 0x0D954, 0x0D4A0, 0x0DA50, 0x07552, 0x056A0, 0x0ABB7, 0x025D0, 0x092D0, 0x0CAB5,
+    0x0A950, 0x0B4A0, 0x0BAA4, 0x0AD50, 0x055D9, 0x04BA0, 0x0A5B0, 0x15176, 0x052B0, 0x0A930,
+    0x07954, 0x06AA0, 0x0AD50, 0x05B52, 0x04B60, 0x0A6E6, 0x0A4E0, 0x0D260, 0x0EA65, 0x0D530,
+    0x05AA0, 0x076A3, 0x096D0, 0x04AFB, 0x04AD0, 0x0A4D0, 0x1D0B6, 0x0D250, 0x0D520, 0x0DD45,
+    0x0B5A0, 0x056D0, 0x055B2, 0x049B0, 0x0A577, 0x0A4B0, 0x0AA50, 0x1B255, 0x06D20, 0x0ADA0,
+    0x14B63, 0x09370, 0x049F8, 0x04970, 0x064B0, 0x168A6, 0x0EA50, 0x06B20, 0x1A6C4, 0x0AAE0,
+    0x0A2E0, 0x0D2E3, 0x0C960, 0x0D557, 0x0D4A0, 0x0DA50, 0x05D55, 0x056A0, 0x0A6D0, 0x055D4,
+    0x052D0, 0x0A9B8, 0x0A950, 0x0B4A0, 0x0B6A6, 0x0AD50, 0x055A0, 0x0ABA4, 0x0A5B0, 0x052B0,
+    0x0B273, 0x06930, 0x07337, 0x06AA0, 0x0AD50, 0x14B55, 0x04B60, 0x0A570, 0x054E4, 0x0D160,
+    0x0E968, 0x0D520, 0x0DAA0, 0x16AA6, 0x056D0, 0x04AE0, 0x0A9D4, 0x0A2D0, 0x0D150, 0x0F252,
+    0x0D520,
+)
+_LUNAR_BASE_DATE = date(1900, 1, 31)
+
+# 统一声明式节日规则表（按优先级排序，同日重合节日自动以 " / " 合并展示）
+FESTIVAL_RULES: tuple[tuple[str, str, object], ...] = (
+    ("元旦", "solar", (1, 1)),
+    ("除夕", "lunar_eve", None),
+    ("春节", "lunar", (1, 1)),
+    ("元宵节", "lunar", (1, 15)),
+    ("情人节", "solar", (2, 14)),
+    ("清明节", "solar_term", (15.0, 4, 5)),
+    ("劳动节", "solar", (5, 1)),
+    ("母亲节", "nth_weekday", (5, 6, 2)),
+    ("儿童节", "solar", (6, 1)),
+    ("端午节", "lunar", (5, 5)),
+    ("父亲节", "nth_weekday", (6, 6, 3)),
+    ("七夕", "lunar", (7, 7)),
+    ("中秋节", "lunar", (8, 15)),
+    ("国庆节", "solar", (10, 1)),
+    ("重阳节", "lunar", (9, 9)),
+    ("万圣夜", "solar", (10, 31)),
+    ("感恩节", "nth_weekday", (11, 3, 4)),
+    ("冬至", "solar_term", (270.0, 12, 22)),
+    ("平安夜", "solar", (12, 24)),
+    ("圣诞节", "solar", (12, 25)),
+    ("腊八节", "lunar", (12, 8)),
+)
+
+
+def _lunar_leap_month(lunar_year: int) -> int:
+    return _LUNAR_INFO_1900_2100[lunar_year - 1900] & 0xF
+
+
+def _lunar_leap_days(lunar_year: int) -> int:
+    if not _lunar_leap_month(lunar_year):
+        return 0
+    return 30 if (_LUNAR_INFO_1900_2100[lunar_year - 1900] & 0x10000) else 29
+
+
+def _lunar_month_days(lunar_year: int, lunar_month: int) -> int:
+    return 30 if (_LUNAR_INFO_1900_2100[lunar_year - 1900] & (0x10000 >> lunar_month)) else 29
+
+
+@lru_cache(maxsize=256)
+def _lunar_year_days(lunar_year: int) -> int:
+    info = _LUNAR_INFO_1900_2100[lunar_year - 1900]
+    days = 348
+    for m in range(1, 13):
+        if info & (0x10000 >> m):
+            days += 1
+    return days + _lunar_leap_days(lunar_year)
+
+
+def lunar_to_solar(lunar_year: int, lunar_month: int, lunar_day: int) -> date | None:
+    """将 1900–2100 年间农历日期精准换算为公历日期（零外部依赖）"""
+    if not (1900 <= lunar_year <= 2100 and 1 <= lunar_month <= 12 and 1 <= lunar_day <= 30):
+        return None
+    max_day = _lunar_month_days(lunar_year, lunar_month)
+    day_clamped = min(lunar_day, max_day)
+    offset = sum(_lunar_year_days(y) for y in range(1900, lunar_year))
+    leap_m = _lunar_leap_month(lunar_year)
+    for m in range(1, lunar_month):
+        offset += _lunar_month_days(lunar_year, m)
+        if leap_m == m:
+            offset += _lunar_leap_days(lunar_year)
+    offset += day_clamped - 1
+    return _LUNAR_BASE_DATE + timedelta(days=offset)
+
+
+def _sun_apparent_longitude_deg(jd: float) -> float:
+    """Meeus 天文算法计算太阳视黄经（1900–2100 精度约 0.005 度）"""
+    t = (jd - 2451545.0) / 36525.0
+    l0 = (280.46646 + t * (36000.76983 + 0.0003032 * t)) % 360.0
+    m = (357.52911 + t * (35999.05029 - 0.0001537 * t)) % 360.0
+    mr = math.radians(m)
+    c = (
+        (1.914602 - t * (0.004817 + 0.000014 * t)) * math.sin(mr)
+        + (0.019993 - 0.000101 * t) * math.sin(2 * mr)
+        + 0.000289 * math.sin(3 * mr)
+    )
+    omega = 125.04 - 1934.136 * t
+    return (l0 + c - 0.00569 - 0.00478 * math.sin(math.radians(omega))) % 360.0
+
+
+@lru_cache(maxsize=512)
+def solar_term_date_beijing(
+    year: int,
+    target_deg: float,
+    approx_month: int,
+    approx_day: int,
+) -> date:
+    """牛顿迭代求解指定黄经节气的精确北京时间公历日期"""
+    epoch = datetime(2000, 1, 1, 12, 0, tzinfo=timezone.utc)
+    approx_dt = datetime(year, approx_month, approx_day, 12, 0, tzinfo=timezone.utc)
+    jd = 2451545.0 + (approx_dt - epoch).total_seconds() / 86400.0
+    for _ in range(8):
+        lon = _sun_apparent_longitude_deg(jd)
+        diff = (target_deg - lon + 180.0) % 360.0 - 180.0
+        jd += diff / 0.98564736
+        if abs(diff) < 1e-6:
+            break
+    utc_dt = epoch + timedelta(days=(jd - 2451545.0))
+    return (utc_dt + timedelta(hours=8)).date()
+
+
+def _nth_weekday_of_month(year: int, month: int, weekday: int, nth: int) -> date:
+    """计算某年某月第 nth 个 weekday（0=周一 .. 6=周日）的公历日期"""
+    first = date(year, month, 1)
+    delta = (weekday - first.weekday()) % 7
+    return first + timedelta(days=delta + (nth - 1) * 7)
+
+
+@lru_cache(maxsize=64)
+def get_holidays_for_year(year: int) -> tuple[tuple[date, str], ...]:
+    """根据声明式规则动态推算任意年份的全部节日（同日双节自动合并，按日期升序返回）"""
+    by_date: dict[date, list[str]] = {}
+
+    def _add(d: date | None, name: str) -> None:
+        if d is None or d.year != year:
+            return
+        names = by_date.setdefault(d, [])
+        if name not in names:
+            names.append(name)
+
+    for name, kind, spec in FESTIVAL_RULES:
+        if kind == "solar":
+            m, d_num = spec  # type: ignore[misc]
+            _add(date(year, m, d_num), name)
+        elif kind == "nth_weekday":
+            m, wd, nth = spec  # type: ignore[misc]
+            _add(_nth_weekday_of_month(year, m, wd, nth), name)
+        elif kind == "solar_term":
+            deg, approx_m, approx_d = spec  # type: ignore[misc]
+            _add(solar_term_date_beijing(year, deg, approx_m, approx_d), name)
+        elif kind == "lunar_eve":
+            for ly in (year, year + 1):
+                cny = lunar_to_solar(ly, 1, 1)
+                if cny is not None:
+                    _add(cny - timedelta(days=1), name)
+        elif kind == "lunar":
+            lm, ld = spec  # type: ignore[misc]
+            for ly in (year - 1, year):
+                _add(lunar_to_solar(ly, lm, ld), name)
+
+    return tuple((d, " / ".join(names)) for d, names in sorted(by_date.items()))
 
 
 def get_next_holiday(today: date | None = None) -> tuple[str, int, str]:
-    """零网络延迟的精确中国法定节假日计算，返回 (节日名, 剩余天数, YYYY-MM-DD)"""
+    """零网络延迟的 1900–2100 规则化全节日推算，返回 (节日名, 剩余天数, YYYY-MM-DD)"""
     now = today or datetime.now(TIMEZONE).date()
-    candidates: list[tuple[date, str]] = []
-
     for yr in (now.year, now.year + 1):
-        entries = CN_HOLIDAYS_BY_YEAR.get(yr)
-        if entries:
-            for name, d_str in entries:
-                candidates.append((datetime.strptime(d_str, "%Y-%m-%d").date(), name))
-        else:
-            for name, md in (("元旦", "01-01"), ("清明节", "04-05"), ("劳动节", "05-01"), ("国庆节", "10-01")):
-                candidates.append((datetime.strptime(f"{yr}-{md}", "%Y-%m-%d").date(), name))
-
-    candidates.sort(key=lambda item: item[0])
-    for h_date, name in candidates:
-        if h_date >= now:
-            return name, (h_date - now).days, h_date.strftime("%Y-%m-%d")
+        for h_date, name in get_holidays_for_year(yr):
+            if h_date >= now:
+                return name, (h_date - now).days, h_date.strftime("%Y-%m-%d")
 
     next_new_year = date(now.year + 1, 1, 1)
     return "元旦", (next_new_year - now).days, next_new_year.strftime("%Y-%m-%d")
