@@ -1676,6 +1676,8 @@ FESTIVAL_RULES: tuple[tuple[str, str, object], ...] = (
     ("春节", "lunar", (1, 1)),
     ("元宵节", "lunar", (1, 15)),
     ("情人节", "solar", (2, 14)),
+    ("白色情人节", "solar", (3, 14)),
+    ("愚人节", "solar", (4, 1)),
     ("清明节", "solar_term", (15.0, 4, 5)),
     ("劳动节", "solar", (5, 1)),
     ("母亲节", "nth_weekday", (5, 6, 2)),
@@ -1691,6 +1693,7 @@ FESTIVAL_RULES: tuple[tuple[str, str, object], ...] = (
     ("冬至", "solar_term", (270.0, 12, 22)),
     ("平安夜", "solar", (12, 24)),
     ("圣诞节", "solar", (12, 25)),
+    ("跨年夜", "solar", (12, 31)),
     ("腊八节", "lunar", (12, 8)),
 )
 
@@ -1813,16 +1816,29 @@ def get_holidays_for_year(year: int) -> tuple[tuple[date, str], ...]:
     return tuple((d, " / ".join(names)) for d, names in sorted(by_date.items()))
 
 
-def get_next_holiday(today: date | None = None) -> tuple[str, int, str]:
-    """零网络延迟的 1900–2100 规则化全节日推算，返回 (节日名, 剩余天数, YYYY-MM-DD)"""
+def get_upcoming_holidays(
+    today: date | None = None,
+    limit: int = 3,
+) -> list[tuple[str, int, str]]:
+    """零网络延迟的 1900–2100 规则化全节日推算，返回接下来最多 limit 个 (节日名, 剩余天数, YYYY-MM-DD)"""
     now = today or datetime.now(TIMEZONE).date()
-    for yr in (now.year, now.year + 1):
+    want = max(1, int(limit))
+    results: list[tuple[str, int, str]] = []
+    for yr in (now.year, now.year + 1, now.year + 2):
         for h_date, name in get_holidays_for_year(yr):
             if h_date >= now:
-                return name, (h_date - now).days, h_date.strftime("%Y-%m-%d")
+                results.append((name, (h_date - now).days, h_date.strftime("%Y-%m-%d")))
+                if len(results) >= want:
+                    return results
+    if not results:
+        next_new_year = date(now.year + 1, 1, 1)
+        results.append(("元旦", (next_new_year - now).days, next_new_year.strftime("%Y-%m-%d")))
+    return results
 
-    next_new_year = date(now.year + 1, 1, 1)
-    return "元旦", (next_new_year - now).days, next_new_year.strftime("%Y-%m-%d")
+
+def get_next_holiday(today: date | None = None) -> tuple[str, int, str]:
+    """返回最近 1 个节假 (节日名, 剩余天数, YYYY-MM-DD)"""
+    return get_upcoming_holidays(today=today, limit=1)[0]
 
 
 def _extract_target_time_bounds(time_range: str) -> tuple[str, str]:
@@ -3260,11 +3276,12 @@ def build_morning_digest_card_html(
     daily_quote: dict | None = None,
     is_preview: bool = False,
     lc_explicitly_off: bool = False,
+    upcoming_holidays: list[tuple[str, int, str]] | None = None,
 ) -> str:
     """
     06:00 晨报刊物正反节奏版（方案 C · 框 / 白 / 框，零冗余前缀，手机端严格单行）：
     - 顶栏：12.04 FRI
-    - 卡片 1（框）：等宽对齐日程 + 细线分隔节假
+    - 卡片 1（框）：等宽对齐日程 + 细线分隔近期节假
     - 中段（白）：战绩（CF / AC / LC）与精确到秒赛程
     - 底部（框）：ZenQuotes 纯英文今日格言
     """
@@ -3273,10 +3290,14 @@ def build_morning_digest_card_html(
     header_line = f"<code>{now.strftime('%m.%d')} {wd_en}</code>{preview_badge}"
 
     # 卡片 1：日程与节假（方案 B 极简真单行：左列等宽 7d16h + 空格分隔事项、备注与紧凑开始时间）
-    h_name, _, h_date = holiday_info
-    h_compact_dt = _format_compact_target_dt(h_date, "", today=now.date())
-    h_cd = format_target_countdown(h_date, "", now=now, compact=True)
-    h_line = f"<code>{html.escape(h_cd)}</code>  <b>{html.escape(h_name)}</b>  <i>{html.escape(h_compact_dt)}</i>"
+    holidays_list = upcoming_holidays if upcoming_holidays else [holiday_info]
+    h_lines: list[str] = []
+    for h_name, _, h_date in holidays_list:
+        h_compact_dt = _format_compact_target_dt(h_date, "", today=now.date())
+        h_cd = format_target_countdown(h_date, "", now=now, compact=True)
+        h_lines.append(
+            f"<code>{html.escape(h_cd)}</code>  <b>{html.escape(h_name)}</b>  <i>{html.escape(h_compact_dt)}</i>"
+        )
 
     if upcoming_targets:
         cal_lines = ["<b>日程</b>"]
@@ -3294,9 +3315,9 @@ def build_morning_digest_card_html(
                 f"<code>{html.escape(cd_lbl)}</code>  {title_part}  <i>{html.escape(dt_lbl)}</i>"
             )
         cal_lines.append("──────────")
-        cal_lines.append(h_line)
+        cal_lines.extend(h_lines)
     else:
-        cal_lines = ["<b>节假</b>", h_line]
+        cal_lines = ["<b>节假</b>", *h_lines]
     card_calendar = "<blockquote>" + "\n".join(cal_lines) + "</blockquote>"
 
     # 中段留白：战绩（2 字符等宽平台标齐平）
@@ -3461,9 +3482,10 @@ async def build_morning_digest_payload(
 
     featured = select_morning_featured_contests(cf_contests, ac_fresh, lc_fresh)
 
+    upcoming_holidays = get_upcoming_holidays(now_fresh.date(), limit=3)
     card_html = build_morning_digest_card_html(
         now=now_fresh,
-        holiday_info=get_next_holiday(now_fresh.date()),
+        holiday_info=upcoming_holidays[0],
         upcoming_targets=get_upcoming_targets(now=now_fresh),
         cf_handle=cf_handle,
         cf_summary=cf_summary,
@@ -3475,6 +3497,7 @@ async def build_morning_digest_payload(
         daily_quote=daily_quote,
         is_preview=is_preview,
         lc_explicitly_off=is_leetcode_explicitly_unbound(),
+        upcoming_holidays=upcoming_holidays,
     )
 
     pv_flag = 1 if is_preview else 0
@@ -4193,6 +4216,7 @@ def build_daily_email_content(
     upcoming_targets: list[dict],
     holiday_info: tuple[str, int, str],
     is_manual: bool = False,
+    upcoming_holidays: list[tuple[str, int, str]] | None = None,
 ) -> tuple[str, str, str]:
     """生成极致精简的每日邮件（支持 Markdown 渲染、仅主题日期/非空记录/日程节假、剔除一切元信息与空占位，零 Emoji）"""
     wd_en = WEEKDAY_EN[now.weekday()]
@@ -4228,10 +4252,11 @@ def build_daily_email_content(
         txt_lines.append(f"{badge}  {title_part}  {dt_lbl}")
     if upcoming_targets:
         txt_lines.append("──────────")
-    h_name, h_days, h_date = holiday_info
-    h_badge = format_target_countdown(h_date, "", now=now)
-    h_short = _format_short_date(h_date, h_days, today=now.date())
-    txt_lines.append(f"{h_badge}  {h_name}  {h_short}")
+    holidays_list = upcoming_holidays if upcoming_holidays else [holiday_info]
+    for h_name, h_days, h_date in holidays_list:
+        h_badge = format_target_countdown(h_date, "", now=now)
+        h_short = _format_short_date(h_date, h_days, today=now.date())
+        txt_lines.append(f"{h_badge}  {h_name}  {h_short}")
     text_body = "\n".join(txt_lines)
 
     # ---- 极简刊物风 HTML 正文（纯内联样式，无外链资源、无空区块、无页脚元信息） ----
@@ -4310,22 +4335,26 @@ def build_daily_email_content(
             '<div style="height:1px;background:#e2e8f0;"></div>'
             '</td></tr>'
         )
-    h_badge_bg = "#1e293b" if h_days <= 0 else "#eef2ff"
-    h_badge_fg = "#ffffff" if h_days <= 0 else "#3730a3"
-    sched_rows.append(
-        '<tr>'
-        '<td style="padding:6px 10px 6px 0;vertical-align:middle;white-space:nowrap;">'
-        f'<span style="display:inline-block;min-width:68px;text-align:center;padding:2px 7px;'
-        f'border-radius:4px;background:{h_badge_bg};color:{h_badge_fg};'
-        f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;">'
-        f'{html.escape(h_badge)}</span></td>'
-        f'<td style="padding:6px 10px 6px 0;font-size:14px;font-weight:600;color:#0f172a;vertical-align:middle;">'
-        f'{html.escape(h_name)}</td>'
-        '<td style="padding:6px 0;text-align:right;white-space:nowrap;vertical-align:middle;'
-        f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:#64748b;">'
-        f'{html.escape(h_short)}</td>'
-        '</tr>'
-    )
+    for idx_h, (h_name, h_days, h_date) in enumerate(holidays_list):
+        h_badge = format_target_countdown(h_date, "", now=now)
+        h_short = _format_short_date(h_date, h_days, today=now.date())
+        h_badge_bg = "#1e293b" if h_days <= 0 else "#eef2ff"
+        h_badge_fg = "#ffffff" if h_days <= 0 else "#3730a3"
+        h_border = "border-top:1px solid #eceef2;" if idx_h > 0 else ""
+        sched_rows.append(
+            '<tr>'
+            f'<td style="padding:7px 10px 7px 0;{h_border}vertical-align:middle;white-space:nowrap;">'
+            f'<span style="display:inline-block;min-width:68px;text-align:center;padding:2px 7px;'
+            f'border-radius:4px;background:{h_badge_bg};color:{h_badge_fg};'
+            f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;">'
+            f'{html.escape(h_badge)}</span></td>'
+            f'<td style="padding:7px 10px 7px 0;{h_border}font-size:14px;font-weight:600;color:#0f172a;vertical-align:middle;">'
+            f'{html.escape(h_name)}</td>'
+            f'<td style="padding:7px 0;{h_border}text-align:right;white-space:nowrap;vertical-align:middle;'
+            f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:#64748b;">'
+            f'{html.escape(h_short)}</td>'
+            '</tr>'
+        )
     sched_bg = "background:#f8fafc;" if notes else "background:#ffffff;"
     sched_section_html = (
         f'<tr><td style="padding:20px 24px;{sched_bg}">'
@@ -4471,15 +4500,16 @@ async def send_daily_email_briefing(
     else:
         notes = list_daily_notes(target_note_date)
     upcoming_targets = get_upcoming_targets(now=cur_now)
-    holiday_info = get_next_holiday(cur_now.date())
+    upcoming_holidays = get_upcoming_holidays(cur_now.date(), limit=3)
 
     subject, text_body, html_body = build_daily_email_content(
         now=cur_now,
         note_date=target_note_date,
         notes=notes,
         upcoming_targets=upcoming_targets,
-        holiday_info=holiday_info,
+        holiday_info=upcoming_holidays[0],
         is_manual=is_manual,
+        upcoming_holidays=upcoming_holidays,
     )
 
     try:
@@ -5288,9 +5318,7 @@ def build_targets_panel(now: datetime | None = None) -> tuple[str, InlineKeyboar
     now_dt = (now or datetime.now(TIMEZONE)).astimezone(TIMEZONE)
     now_date = now_dt.date()
     upcoming = get_upcoming_targets(now=now_dt)
-    h_name, _, h_date = get_next_holiday(now_date)
-    h_cd = format_target_countdown(h_date, "", now=now_dt, compact=True)
-    h_dt = _format_compact_target_dt(h_date, "", today=now_date)
+    upcoming_holidays = get_upcoming_holidays(now_date, limit=3)
 
     quote_lines: list[str] = ["<b>近期日程</b>"]
     if upcoming:
@@ -5311,10 +5339,13 @@ def build_targets_panel(now: datetime | None = None) -> tuple[str, InlineKeyboar
         quote_lines.append("• 暂无进行中的个人日程")
 
     quote_lines.append("")
-    quote_lines.append("<b>下个节假</b>")
-    quote_lines.append(
-        f"• <code>{html.escape(h_cd)}</code>  {html.escape(h_name)} (<code>{html.escape(h_dt)}</code>)"
-    )
+    quote_lines.append("<b>近期节假</b>")
+    for h_name, _, h_date in upcoming_holidays:
+        h_cd = format_target_countdown(h_date, "", now=now_dt, compact=True)
+        h_dt = _format_compact_target_dt(h_date, "", today=now_date)
+        quote_lines.append(
+            f"• <code>{html.escape(h_cd)}</code>  {html.escape(h_name)} (<code>{html.escape(h_dt)}</code>)"
+        )
 
     count_suffix = f"（共 {len(upcoming)} 项）" if upcoming else ""
     past_count = count_past_targets(now_date)
