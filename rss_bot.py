@@ -18,6 +18,7 @@ NewsFlash Telegram Bot
 """
 
 import asyncio
+import base64
 import datetime as dt_module
 import gc
 import html
@@ -1841,6 +1842,13 @@ def get_next_holiday(today: date | None = None) -> tuple[str, int, str]:
     return get_upcoming_holidays(today=today, limit=1)[0]
 
 
+def format_holiday_countdown(days: int) -> str:
+    """以轻松自然的天数形式格式化节假倒数（今天 / 还有 X 天），避免小时级倒计时的紧迫感"""
+    if days <= 0:
+        return "今天"
+    return f"还有 {days} 天"
+
+
 def _extract_target_time_bounds(time_range: str) -> tuple[str, str]:
     tr = (time_range or "").strip()
     if not tr:
@@ -3292,9 +3300,9 @@ def build_morning_digest_card_html(
     # 卡片 1：日程与节假（方案 B 极简真单行：左列等宽 7d16h + 空格分隔事项、备注与紧凑开始时间）
     holidays_list = upcoming_holidays if upcoming_holidays else [holiday_info]
     h_lines: list[str] = []
-    for h_name, _, h_date in holidays_list:
+    for h_name, h_days, h_date in holidays_list:
         h_compact_dt = _format_compact_target_dt(h_date, "", today=now.date())
-        h_cd = format_target_countdown(h_date, "", now=now, compact=True)
+        h_cd = format_holiday_countdown(h_days)
         h_lines.append(
             f"<code>{html.escape(h_cd)}</code>  <b>{html.escape(h_name)}</b>  <i>{html.escape(h_compact_dt)}</i>"
         )
@@ -3844,11 +3852,11 @@ _MD_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\
 def _apply_markdown_emphasis(escaped_text: str) -> str:
     """在已 HTML 转义且占位保护后的文本上渲染加粗、斜体与删除线"""
     s = _MD_BOLD_ITALIC_RE.sub(
-        r'<strong style="font-weight:600;color:#0f172a;"><em>\1</em></strong>', escaped_text
+        r'<strong style="font-weight:600;color:#1f1b17;"><em>\1</em></strong>', escaped_text
     )
-    s = _MD_BOLD_STAR_RE.sub(r'<strong style="font-weight:600;color:#0f172a;">\1</strong>', s)
-    s = _MD_BOLD_UNDER_RE.sub(r'<strong style="font-weight:600;color:#0f172a;">\1</strong>', s)
-    s = _MD_STRIKE_RE.sub(r'<del style="color:#94a3b8;">\1</del>', s)
+    s = _MD_BOLD_STAR_RE.sub(r'<strong style="font-weight:600;color:#1f1b17;">\1</strong>', s)
+    s = _MD_BOLD_UNDER_RE.sub(r'<strong style="font-weight:600;color:#1f1b17;">\1</strong>', s)
+    s = _MD_STRIKE_RE.sub(r'<del style="color:#9a9085;">\1</del>', s)
     s = _MD_ITALIC_STAR_RE.sub(r"<em>\1</em>", s)
     s = _MD_ITALIC_UNDER_RE.sub(r"<em>\1</em>", s)
     return s
@@ -3872,8 +3880,8 @@ def _render_markdown_inline(text: str) -> str:
         else:
             code_txt = m.group(3) or ""
         return _hold(
-            '<code style="padding:1px 5px;border-radius:4px;background:#f1f5f9;'
-            'color:#0f172a;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
+            '<code style="padding:1px 6px;border-radius:4px;background:#f4efe6;'
+            'color:#8f3d24;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
             f'font-size:12.5px;">{html.escape(code_txt, quote=False)}</code>'
         )
 
@@ -3884,7 +3892,7 @@ def _render_markdown_inline(text: str) -> str:
         label_html = _apply_markdown_emphasis(m.group(1))
         url_escaped = m.group(2)
         return _hold(
-            f'<a href="{url_escaped}" style="color:#2563eb;text-decoration:underline;">'
+            f'<a href="{url_escaped}" style="color:#a84a2d;text-decoration:underline;">'
             f"{label_html}</a>"
         )
 
@@ -3902,7 +3910,7 @@ def _render_markdown_inline(text: str) -> str:
             return m.group(0)
         return (
             _hold(
-                f'<a href="{raw_url}" style="color:#2563eb;text-decoration:underline;'
+                f'<a href="{raw_url}" style="color:#a84a2d;text-decoration:underline;'
                 f'word-break:break-all;">{raw_url}</a>'
             )
             + trailing
@@ -3979,10 +3987,10 @@ def render_note_markdown_html(raw: str, _depth: int = 0) -> str:
             mt = "0" if is_first else "8px"
             code_escaped = html.escape("\n".join(code_lines), quote=False)
             blocks.append(
-                f'<pre style="margin:{mt} 0 0;padding:10px 12px;background:#f8fafc;'
-                'border:1px solid #e2e8f0;border-radius:6px;overflow-x:auto;'
+                f'<pre style="margin:{mt} 0 0;padding:12px 14px;background:#faf8f4;'
+                'border:1px solid #eae2d5;border-radius:8px;overflow-x:auto;'
                 'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
-                'font-size:12px;line-height:1.55;color:#1e293b;white-space:pre-wrap;'
+                'font-size:12.5px;line-height:1.6;color:#2a241e;white-space:pre-wrap;'
                 f'word-break:break-word;"><code>{code_escaped}</code></pre>'
             )
             continue
@@ -3992,21 +4000,21 @@ def render_note_markdown_html(raw: str, _depth: int = 0) -> str:
         if m_head:
             level = len(m_head.group(1))
             inner = _render_markdown_inline(m_head.group(2))
-            mt = "0" if is_first else ("12px" if level <= 2 else "10px")
+            mt = "0" if is_first else ("14px" if level <= 2 else "10px")
             if level == 1:
                 style = (
-                    f"margin:{mt} 0 4px;font-size:16px;font-weight:700;"
-                    "color:#0f172a;line-height:1.4;"
+                    f"margin:{mt} 0 6px;font-size:16.5px;font-weight:700;"
+                    "color:#1f1b17;line-height:1.4;"
                 )
             elif level == 2:
                 style = (
-                    f"margin:{mt} 0 4px;padding-bottom:3px;border-bottom:1px solid #f1f5f9;"
-                    "font-size:14.5px;font-weight:700;color:#0f172a;line-height:1.4;"
+                    f"margin:{mt} 0 6px;padding-bottom:4px;border-bottom:1px solid #efeae0;"
+                    "font-size:15px;font-weight:700;color:#1f1b17;line-height:1.4;"
                 )
             else:
                 style = (
-                    f"margin:{mt} 0 3px;font-size:13.5px;font-weight:600;"
-                    "color:#334155;line-height:1.4;"
+                    f"margin:{mt} 0 4px;font-size:14px;font-weight:600;"
+                    "color:#463e36;line-height:1.45;"
                 )
             blocks.append(f'<div style="{style}">{inner}</div>')
             i += 1
@@ -4014,9 +4022,9 @@ def render_note_markdown_html(raw: str, _depth: int = 0) -> str:
 
         # 3. 分割线 --- / *** / ___
         if _MD_HR_RE.match(line):
-            mt = "0" if is_first else "10px"
+            mt = "0" if is_first else "12px"
             blocks.append(
-                f'<div style="height:1px;background:#e2e8f0;margin:{mt} 0 4px;"></div>'
+                f'<div style="height:1px;background:#eae2d5;margin:{mt} 0 6px;"></div>'
             )
             i += 1
             continue
@@ -4030,15 +4038,15 @@ def render_note_markdown_html(raw: str, _depth: int = 0) -> str:
                     break
                 q_lines.append(mq.group(1))
                 i += 1
-            mt = "0" if is_first else "8px"
+            mt = "0" if is_first else "10px"
             if _depth < 2:
                 inner_q = render_note_markdown_html("\n".join(q_lines), _depth=_depth + 1)
             else:
                 inner_q = "<br>".join(_render_markdown_inline(ql) for ql in q_lines)
             blocks.append(
-                f'<div style="margin:{mt} 0 0;padding:6px 12px;border-left:3px solid #cbd5e1;'
-                'background:#f8fafc;color:#475569;font-size:13.5px;line-height:1.6;">'
-                f"{inner_q}</div>"
+                f'<div style="margin:{mt} 0 0;padding:8px 14px;border-left:3px solid #d5c8b6;'
+                'background:#faf8f4;border-radius:0 6px 6px 0;color:#5c544b;font-size:13.5px;'
+                f'line-height:1.68;">{inner_q}</div>'
             )
             continue
 
@@ -4059,15 +4067,15 @@ def render_note_markdown_html(raw: str, _depth: int = 0) -> str:
             while i < n and lines[i].strip() and "|" in lines[i]:
                 body_rows.append(_split_md_table_row(lines[i]))
                 i += 1
-            mt = "0" if is_first else "8px"
+            mt = "0" if is_first else "10px"
             col_count = max(len(headers), max((len(r) for r in body_rows), default=0))
             th_html = []
             for c_idx in range(col_count):
                 al = aligns[c_idx] if c_idx < len(aligns) else "left"
                 h_txt = _render_markdown_inline(headers[c_idx]) if c_idx < len(headers) else ""
                 th_html.append(
-                    f'<th style="padding:6px 8px;text-align:{al};background:#f8fafc;'
-                    'border-bottom:1px solid #e2e8f0;font-weight:600;color:#334155;'
+                    f'<th style="padding:7px 10px;text-align:{al};background:#faf8f4;'
+                    'border-bottom:1px solid #e8e1d5;font-weight:600;color:#5c544b;'
                     f'font-size:12.5px;">{h_txt}</th>'
                 )
             tr_html = [f"<tr>{''.join(th_html)}</tr>"]
@@ -4079,14 +4087,14 @@ def render_note_markdown_html(raw: str, _depth: int = 0) -> str:
                         _render_markdown_inline(r_cells[c_idx]) if c_idx < len(r_cells) else ""
                     )
                     td_html.append(
-                        f'<td style="padding:6px 8px;text-align:{al};'
-                        'border-top:1px solid #f1f5f9;color:#1e293b;font-size:13px;'
+                        f'<td style="padding:7px 10px;text-align:{al};'
+                        'border-top:1px solid #f0ebe2;color:#2a241e;font-size:13.5px;'
                         f'vertical-align:top;">{c_txt}</td>'
                     )
                 tr_html.append(f"<tr>{''.join(td_html)}</tr>")
             blocks.append(
                 f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
-                f'style="border-collapse:collapse;margin:{mt} 0 0;border:1px solid #e2e8f0;">'
+                f'style="border-collapse:collapse;margin:{mt} 0 0;border:1px solid #e8e1d5;">'
                 + "".join(tr_html)
                 + "</table>"
             )
@@ -4137,27 +4145,27 @@ def render_note_markdown_html(raw: str, _depth: int = 0) -> str:
                     if checked:
                         box_html = (
                             '<span style="display:inline-block;width:11px;height:11px;'
-                            'border:1.5px solid #334155;border-radius:3px;background:#334155;'
+                            'border:1.5px solid #6b6156;border-radius:3px;background:#6b6156;'
                             'line-height:11px;font-size:10px;">&nbsp;</span>'
                         )
                         txt_style = (
-                            "vertical-align:top;padding:2px 0;font-size:14px;line-height:1.6;"
-                            "color:#94a3b8;text-decoration:line-through;word-break:break-word;"
+                            "vertical-align:top;padding:3px 0;font-size:14.5px;line-height:1.68;"
+                            "color:#9a9085;text-decoration:line-through;word-break:break-word;"
                         )
                     else:
                         box_html = (
                             '<span style="display:inline-block;width:11px;height:11px;'
-                            'border:1.5px solid #94a3b8;border-radius:3px;background:#ffffff;'
+                            'border:1.5px solid #b5aa9d;border-radius:3px;background:#ffffff;'
                             'line-height:11px;font-size:10px;">&nbsp;</span>'
                         )
                         txt_style = (
-                            "vertical-align:top;padding:2px 0;font-size:14px;line-height:1.6;"
-                            "color:#1e293b;word-break:break-word;"
+                            "vertical-align:top;padding:3px 0;font-size:14.5px;line-height:1.68;"
+                            "color:#2a241e;word-break:break-word;"
                         )
                     list_rows.append(
                         "<tr>"
                         f'<td style="width:{20 + pad_left}px;vertical-align:top;'
-                        f'padding:4px 6px 2px {pad_left}px;white-space:nowrap;">{box_html}</td>'
+                        f'padding:6px 6px 2px {pad_left}px;white-space:nowrap;">{box_html}</td>'
                         f'<td style="{txt_style}">{rendered_body}</td>'
                         "</tr>"
                     )
@@ -4165,26 +4173,26 @@ def render_note_markdown_html(raw: str, _depth: int = 0) -> str:
                     list_rows.append(
                         "<tr>"
                         f'<td style="width:{14 + pad_left}px;vertical-align:top;'
-                        f'padding:2px 4px 2px {pad_left}px;color:#94a3b8;font-size:14px;'
-                        'line-height:1.6;white-space:nowrap;">&bull;</td>'
-                        '<td style="vertical-align:top;padding:2px 0;font-size:14px;'
-                        f'line-height:1.6;color:#1e293b;word-break:break-word;">{rendered_body}</td>'
+                        f'padding:3px 5px 3px {pad_left}px;color:#a89e92;font-size:14.5px;'
+                        'line-height:1.68;white-space:nowrap;">&bull;</td>'
+                        '<td style="vertical-align:top;padding:3px 0;font-size:14.5px;'
+                        f'line-height:1.68;color:#2a241e;word-break:break-word;">{rendered_body}</td>'
                         "</tr>"
                     )
                 else:
                     list_rows.append(
                         "<tr>"
                         f'<td style="width:{22 + pad_left}px;vertical-align:top;'
-                        f'padding:2px 6px 2px {pad_left}px;'
+                        f'padding:3px 6px 3px {pad_left}px;'
                         'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
-                        f'font-size:12.5px;line-height:1.8;color:#64748b;white-space:nowrap;">'
+                        f'font-size:12.5px;line-height:1.9;color:#8b8176;white-space:nowrap;">'
                         f"{html.escape(marker_num)}.</td>"
-                        '<td style="vertical-align:top;padding:2px 0;font-size:14px;'
-                        f'line-height:1.6;color:#1e293b;word-break:break-word;">{rendered_body}</td>'
+                        '<td style="vertical-align:top;padding:3px 0;font-size:14.5px;'
+                        f'line-height:1.68;color:#2a241e;word-break:break-word;">{rendered_body}</td>'
                         "</tr>"
                     )
 
-            mt = "0" if is_first else "4px"
+            mt = "0" if is_first else "6px"
             blocks.append(
                 f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
                 f'style="border-collapse:collapse;margin:{mt} 0 0;">'
@@ -4199,14 +4207,36 @@ def render_note_markdown_html(raw: str, _depth: int = 0) -> str:
         while i < n and not _is_md_block_starter(lines, i):
             p_lines.append(lines[i])
             i += 1
-        mt = "0" if is_first else "6px"
+        mt = "0" if is_first else "8px"
         p_inner = "<br>".join(_render_markdown_inline(pl) for pl in p_lines)
         blocks.append(
-            f'<div style="margin:{mt} 0 0;font-size:14px;line-height:1.65;'
-            f'color:#1e293b;word-break:break-word;">{p_inner}</div>'
+            f'<div style="margin:{mt} 0 0;font-size:14.5px;line-height:1.72;'
+            f'color:#2a241e;word-break:break-word;">{p_inner}</div>'
         )
 
     return "".join(blocks)
+
+
+DAILY_EMAIL_HEADER_CID = "daily-header"
+DAILY_EMAIL_HEADER_PATH = os.path.join(BASE_DIR, "assets", "email_header.jpg")
+
+
+def _load_daily_email_header_image() -> tuple[bytes, str, str] | None:
+    """读取本地每日邮件头图（用于 CID 内联嵌入，文件不存在时返回 None 并自动优雅降级）"""
+    if not os.path.isfile(DAILY_EMAIL_HEADER_PATH):
+        return None
+    try:
+        with open(DAILY_EMAIL_HEADER_PATH, "rb") as f:
+            data = f.read()
+        if not data:
+            return None
+        ext = os.path.splitext(DAILY_EMAIL_HEADER_PATH)[1].lower()
+        subtype = "png" if ext == ".png" else "jpeg"
+        filename = os.path.basename(DAILY_EMAIL_HEADER_PATH)
+        return data, subtype, filename
+    except Exception as exc:
+        logger.warning("读取邮件头图失败，将降级为纯文字抬头: %s", exc)
+        return None
 
 
 def build_daily_email_content(
@@ -4217,11 +4247,13 @@ def build_daily_email_content(
     holiday_info: tuple[str, int, str],
     is_manual: bool = False,
     upcoming_holidays: list[tuple[str, int, str]] | None = None,
+    header_cid: str = "",
 ) -> tuple[str, str, str]:
-    """生成极致精简的每日邮件（支持 Markdown 渲染、仅主题日期/非空记录/日程节假、剔除一切元信息与空占位，零 Emoji）"""
+    """生成暖纸刊物风每日邮件（支持 CID 头图、Markdown 渲染、分层记录/日程/节假、剔除一切元信息与空占位，零 Emoji）"""
     wd_en = WEEKDAY_EN[now.weekday()]
     date_pill = f"{now.strftime('%m.%d')} {wd_en}"
     subject = date_pill
+    holidays_list = upcoming_holidays if upcoming_holidays else [holiday_info]
 
     # ---- 纯文本正文 ----
     txt_lines: list[str] = [date_pill]
@@ -4234,135 +4266,171 @@ def build_daily_email_content(
             for extra_ln in body_lines[1:]:
                 txt_lines.append(f"       {extra_ln}")
 
-    txt_lines.extend(["", "日程"])
-    for t in upcoming_targets:
-        d_cnt = int(t["days"])
-        badge = t.get("countdown") or format_target_countdown(
-            t["target_date"], t.get("time_range", ""), now=now
-        )
-        dt_lbl = _format_target_datetime_label(
-            t["target_date"],
-            d_cnt,
-            t.get("time_range", ""),
-            short=True,
-            today=now.date(),
-        )
-        rm = (t.get("remark") or "").strip()
-        title_part = f"{t['title']} {rm}" if rm else t["title"]
-        txt_lines.append(f"{badge}  {title_part}  {dt_lbl}")
     if upcoming_targets:
-        txt_lines.append("──────────")
-    holidays_list = upcoming_holidays if upcoming_holidays else [holiday_info]
-    for h_name, h_days, h_date in holidays_list:
-        h_badge = format_target_countdown(h_date, "", now=now)
-        h_short = _format_short_date(h_date, h_days, today=now.date())
-        txt_lines.append(f"{h_badge}  {h_name}  {h_short}")
-    text_body = "\n".join(txt_lines)
-
-    # ---- 极简刊物风 HTML 正文（纯内联样式，无外链资源、无空区块、无页脚元信息） ----
-    notes_section_html = ""
-    if notes:
-        note_rows: list[str] = []
-        for idx_i, item in enumerate(notes):
-            hm = html.escape(item.get("time_hm") or "--:--")
-            content_html = render_note_markdown_html(item.get("content") or "")
-            border_css = "border-top:1px solid #eceef2;" if idx_i > 0 else ""
-            note_rows.append(
-                '<tr>'
-                f'<td style="padding:10px 12px 10px 0;{border_css}vertical-align:top;width:50px;'
-                f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;'
-                f'line-height:1.65;color:#64748b;white-space:nowrap;">{hm}</td>'
-                f'<td style="padding:10px 0;{border_css}vertical-align:top;font-size:14px;'
-                f'line-height:1.65;color:#1e293b;word-break:break-word;">{content_html}</td>'
-                '</tr>'
+        txt_lines.extend(["", "日程"])
+        for t in upcoming_targets:
+            d_cnt = int(t["days"])
+            badge = t.get("countdown") or format_target_countdown(
+                t["target_date"], t.get("time_range", ""), now=now
             )
-        notes_section_html = (
-            '<tr><td style="padding:20px 24px;border-bottom:1px solid #e2e8f0;">'
-            '<div style="font-size:12px;font-weight:600;letter-spacing:0.06em;color:#475569;'
-            'margin-bottom:8px;">记录</div>'
-            '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
-            'style="border-collapse:collapse;">'
-            + "".join(note_rows)
-            + '</table></td></tr>'
-        )
-
-    sched_rows: list[str] = []
-    for idx_t, t in enumerate(upcoming_targets):
-        d_cnt = int(t["days"])
-        badge_txt = t.get("countdown") or format_target_countdown(
-            t["target_date"], t.get("time_range", ""), now=now
-        )
-        is_urgent = d_cnt <= 0 or badge_txt in ("今天", "进行中", "已开始") or (
-            "天" not in badge_txt and badge_txt != "今日已结束"
-        )
-        badge_bg = "#1e293b" if is_urgent else "#f1f5f9"
-        badge_fg = "#ffffff" if is_urgent else "#334155"
-        dt_lbl = html.escape(
-            _format_target_datetime_label(
+            dt_lbl = _format_target_datetime_label(
                 t["target_date"],
                 d_cnt,
                 t.get("time_range", ""),
                 short=True,
                 today=now.date(),
             )
-        )
-        rm = (t.get("remark") or "").strip()
-        rm_html = (
-            f'<div style="margin-top:2px;font-size:12px;color:#64748b;line-height:1.4;">'
-            f'{html.escape(rm)}</div>'
-            if rm
-            else ""
-        )
-        row_border = "border-top:1px solid #eceef2;" if idx_t > 0 else ""
-        sched_rows.append(
-            '<tr>'
-            f'<td style="padding:9px 10px 9px 0;{row_border}vertical-align:top;white-space:nowrap;">'
-            f'<span style="display:inline-block;min-width:68px;text-align:center;padding:2px 7px;'
-            f'border-radius:4px;background:{badge_bg};color:{badge_fg};'
-            f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;">'
-            f'{html.escape(badge_txt)}</span></td>'
-            f'<td style="padding:9px 10px 9px 0;{row_border}vertical-align:top;">'
-            f'<div style="font-size:14px;font-weight:600;color:#0f172a;line-height:1.45;">'
-            f'{html.escape(t["title"])}</div>{rm_html}</td>'
-            f'<td style="padding:9px 0;{row_border}text-align:right;white-space:nowrap;vertical-align:top;'
-            f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:#64748b;'
-            f'line-height:1.6;">{dt_lbl}</td>'
-            '</tr>'
-        )
-    if upcoming_targets:
-        sched_rows.append(
-            '<tr><td colspan="3" style="padding:8px 0;">'
-            '<div style="height:1px;background:#e2e8f0;"></div>'
+            rm = (t.get("remark") or "").strip()
+            title_part = f"{t['title']} {rm}" if rm else t["title"]
+            txt_lines.append(f"{badge}  {title_part}  {dt_lbl}")
+
+    txt_lines.extend(["", "节假"])
+    for h_name, h_days, h_date in holidays_list:
+        h_badge = format_holiday_countdown(h_days)
+        h_short = _format_short_date(h_date, h_days, today=now.date())
+        txt_lines.append(f"{h_badge}  {h_name}  {h_short}")
+    text_body = "\n".join(txt_lines)
+
+    # ---- Anthropic / 莫兰迪暖纸刊物风 HTML 正文（纯内联样式、移动优先、零 Emoji） ----
+    header_banner_html = ""
+    if header_cid:
+        header_banner_html = (
+            '<tr><td style="padding:0;background:#f6f2e9;border-bottom:1px solid #efeae0;">'
+            f'<img src="cid:{html.escape(header_cid)}" '
+            'alt="Attention is not free, you have to pay" '
+            'style="display:block;width:100%;max-width:100%;height:auto;border:0;'
+            'outline:none;text-decoration:none;">'
             '</td></tr>'
         )
+
+    notes_section_html = ""
+    if notes:
+        note_blocks: list[str] = []
+        for idx_i, item in enumerate(notes):
+            hm = html.escape(item.get("time_hm") or "--:--")
+            content_html = render_note_markdown_html(item.get("content") or "")
+            sep_css = "border-top:1px solid #f0ebe2;padding-top:16px;margin-top:16px;" if idx_i > 0 else ""
+            note_blocks.append(
+                f'<div style="{sep_css}">'
+                '<div style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
+                f'font-size:11.5px;letter-spacing:0.06em;color:#9a9085;margin-bottom:6px;">{hm}</div>'
+                f'<div>{content_html}</div>'
+                '</div>'
+            )
+        notes_section_html = (
+            '<tr><td style="padding:24px 28px 26px;background:#ffffff;border-bottom:1px solid #efeae0;">'
+            '<div style="font-size:11px;font-weight:600;letter-spacing:0.14em;color:#8b8176;'
+            'margin-bottom:14px;">记录</div>'
+            + "".join(note_blocks)
+            + '</td></tr>'
+        )
+
+    sched_section_html = ""
+    if upcoming_targets:
+        sched_rows: list[str] = []
+        for idx_t, t in enumerate(upcoming_targets):
+            d_cnt = int(t["days"])
+            badge_txt = t.get("countdown") or format_target_countdown(
+                t["target_date"], t.get("time_range", ""), now=now
+            )
+            is_urgent = d_cnt <= 0 or badge_txt in ("今天", "进行中", "已开始") or (
+                "天" not in badge_txt and badge_txt != "今日已结束"
+            )
+            badge_bg = "#c45d3e" if is_urgent else "#f4efe6"
+            badge_fg = "#ffffff" if is_urgent else "#5c544b"
+            dt_lbl = html.escape(
+                _format_target_datetime_label(
+                    t["target_date"],
+                    d_cnt,
+                    t.get("time_range", ""),
+                    short=True,
+                    today=now.date(),
+                )
+            )
+            rm = (t.get("remark") or "").strip()
+            meta_parts = (
+                f'<span style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;">'
+                f'{dt_lbl}</span>'
+            )
+            if rm:
+                meta_parts += (
+                    f'&nbsp;&nbsp;<span style="color:#6d6359;">{html.escape(rm)}</span>'
+                )
+            row_border = "border-top:1px solid #f0ebe2;" if idx_t > 0 else ""
+            row_pad = "padding:13px 0 0;" if idx_t == len(upcoming_targets) - 1 and idx_t > 0 else (
+                "padding:0 0 13px;" if idx_t == 0 and len(upcoming_targets) > 1 else (
+                    "padding:0;" if len(upcoming_targets) == 1 else "padding:13px 0;"
+                )
+            )
+            sched_rows.append(
+                '<tr>'
+                f'<td style="{row_pad}{row_border}">'
+                '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+                'style="border-collapse:collapse;"><tr>'
+                '<td style="vertical-align:baseline;padding-right:12px;">'
+                f'<span style="font-size:15px;font-weight:600;color:#1f1b17;line-height:1.45;">'
+                f'{html.escape(t["title"])}</span></td>'
+                '<td style="vertical-align:baseline;text-align:right;white-space:nowrap;">'
+                f'<span style="display:inline-block;padding:2px 10px;border-radius:999px;'
+                f'background:{badge_bg};color:{badge_fg};'
+                'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
+                f'font-size:12px;font-weight:500;line-height:1.5;">'
+                f'{html.escape(badge_txt)}</span></td>'
+                '</tr></table>'
+                f'<div style="margin-top:4px;font-size:12.5px;color:#8b8176;line-height:1.5;">'
+                f'{meta_parts}</div>'
+                '</td></tr>'
+            )
+        sched_section_html = (
+            '<tr><td style="padding:24px 28px 26px;background:#ffffff;border-bottom:1px solid #efeae0;">'
+            '<div style="font-size:11px;font-weight:600;letter-spacing:0.14em;color:#8b8176;'
+            'margin-bottom:14px;">日程</div>'
+            '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+            'style="border-collapse:collapse;">'
+            + "".join(sched_rows)
+            + '</table></td></tr>'
+        )
+
+    holiday_rows: list[str] = []
     for idx_h, (h_name, h_days, h_date) in enumerate(holidays_list):
-        h_badge = format_target_countdown(h_date, "", now=now)
+        h_badge = format_holiday_countdown(h_days)
         h_short = _format_short_date(h_date, h_days, today=now.date())
-        h_badge_bg = "#1e293b" if h_days <= 0 else "#eef2ff"
-        h_badge_fg = "#ffffff" if h_days <= 0 else "#3730a3"
-        h_border = "border-top:1px solid #eceef2;" if idx_h > 0 else ""
-        sched_rows.append(
+        h_border = "border-top:1px solid #ebe4d8;" if idx_h > 0 else ""
+        h_pad = "padding:10px 0 0;" if idx_h == len(holidays_list) - 1 and idx_h > 0 else (
+            "padding:0 0 10px;" if idx_h == 0 and len(holidays_list) > 1 else (
+                "padding:0;" if len(holidays_list) == 1 else "padding:10px 0;"
+            )
+        )
+        if h_days <= 0:
+            h_right_html = (
+                '<span style="display:inline-block;padding:2px 10px;border-radius:999px;'
+                'background:#f9ebe6;color:#a84a2d;font-size:12px;font-weight:600;line-height:1.5;">'
+                f'{html.escape(h_badge)}</span>'
+            )
+        else:
+            h_right_html = (
+                f'<span style="font-size:13px;color:#8a5a44;font-weight:500;">'
+                f'{html.escape(h_badge)}</span>'
+            )
+        holiday_rows.append(
             '<tr>'
-            f'<td style="padding:7px 10px 7px 0;{h_border}vertical-align:middle;white-space:nowrap;">'
-            f'<span style="display:inline-block;min-width:68px;text-align:center;padding:2px 7px;'
-            f'border-radius:4px;background:{h_badge_bg};color:{h_badge_fg};'
-            f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;">'
-            f'{html.escape(h_badge)}</span></td>'
-            f'<td style="padding:7px 10px 7px 0;{h_border}font-size:14px;font-weight:600;color:#0f172a;vertical-align:middle;">'
-            f'{html.escape(h_name)}</td>'
-            f'<td style="padding:7px 0;{h_border}text-align:right;white-space:nowrap;vertical-align:middle;'
-            f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:#64748b;">'
-            f'{html.escape(h_short)}</td>'
+            f'<td style="{h_pad}{h_border}vertical-align:middle;padding-right:12px;">'
+            f'<span style="font-size:14px;font-weight:500;color:#2a241e;">{html.escape(h_name)}</span>'
+            '&nbsp;&nbsp;'
+            '<span style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
+            f'font-size:12px;color:#91877c;">{html.escape(h_short)}</span>'
+            '</td>'
+            f'<td style="{h_pad}{h_border}text-align:right;white-space:nowrap;vertical-align:middle;">'
+            f'{h_right_html}</td>'
             '</tr>'
         )
-    sched_bg = "background:#f8fafc;" if notes else "background:#ffffff;"
-    sched_section_html = (
-        f'<tr><td style="padding:20px 24px;{sched_bg}">'
-        '<div style="font-size:12px;font-weight:600;letter-spacing:0.06em;color:#475569;'
-        'margin-bottom:10px;">日程</div>'
+    holiday_section_html = (
+        '<tr><td style="padding:20px 28px 24px;background:#faf8f4;">'
+        '<div style="font-size:11px;font-weight:600;letter-spacing:0.14em;color:#8b8176;'
+        'margin-bottom:12px;">节假</div>'
         '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
         'style="border-collapse:collapse;">'
-        + "".join(sched_rows)
+        + "".join(holiday_rows)
         + '</table></td></tr>'
     )
 
@@ -4370,18 +4438,21 @@ def build_daily_email_content(
         '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         f"<title>{html.escape(subject)}</title></head>"
-        '<body style="margin:0;padding:24px 12px;background:#f8fafc;'
+        '<body style="margin:0;padding:28px 14px;background:#f6f3ed;'
         'font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',\'PingFang SC\','
-        '\'Microsoft YaHei\',sans-serif;color:#0f172a;">'
+        '\'Hiragino Sans GB\',\'Microsoft YaHei\',sans-serif;color:#1f1b17;'
+        '-webkit-font-smoothing:antialiased;">'
         '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
-        'style="max-width:560px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;'
-        'border-radius:10px;overflow:hidden;">'
-        '<tr><td style="padding:18px 24px;border-bottom:1px solid #f1f5f9;">'
+        'style="width:100%;max-width:560px;table-layout:fixed;margin:0 auto;background:#ffffff;'
+        'border:1px solid #e8e1d5;border-radius:14px;overflow:hidden;">'
+        f"{header_banner_html}"
+        '<tr><td style="padding:16px 28px;background:#ffffff;border-bottom:1px solid #efeae0;">'
         '<div style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
-        f'font-size:13px;font-weight:600;letter-spacing:0.08em;color:#334155;">{date_pill}</div>'
+        f'font-size:12.5px;font-weight:600;letter-spacing:0.14em;color:#5c544b;">{date_pill}</div>'
         '</td></tr>'
         f"{notes_section_html}"
         f"{sched_section_html}"
+        f"{holiday_section_html}"
         '</table></body></html>'
     )
     return subject, text_body, html_body
@@ -4397,6 +4468,7 @@ def _send_email_smtp_sync(
     port: int,
     user: str,
     password: str,
+    inline_image: tuple[str, bytes, str, str] | None = None,
 ) -> None:
     msg = EmailMessage()
     msg["Subject"] = subject
@@ -4408,6 +4480,16 @@ def _send_email_smtp_sync(
     msg["Message-ID"] = make_msgid(domain=from_domain)
     msg.set_content(text_body, subtype="plain", charset="utf-8")
     msg.add_alternative(html_body, subtype="html", charset="utf-8")
+    if inline_image is not None:
+        cid, img_bytes, img_subtype, img_filename = inline_image
+        html_part = msg.get_payload()[-1]
+        html_part.add_related(
+            img_bytes,
+            maintype="image",
+            subtype=img_subtype,
+            cid=f"<{cid}>",
+            filename=img_filename,
+        )
 
     ssl_ctx = ssl.create_default_context()
     if port == 465:
@@ -4431,14 +4513,25 @@ async def _send_email_resend(
     recipients: list[str],
     api_key: str,
     client: httpx.AsyncClient | None = None,
+    inline_image: tuple[str, bytes, str, str] | None = None,
 ) -> str:
-    payload = {
+    payload: dict = {
         "from": mail_from,
         "to": recipients,
         "subject": subject,
         "html": html_body,
         "text": text_body,
     }
+    if inline_image is not None:
+        cid, img_bytes, img_subtype, img_filename = inline_image
+        payload["attachments"] = [
+            {
+                "filename": img_filename,
+                "content": base64.b64encode(img_bytes).decode("ascii"),
+                "content_type": f"image/{img_subtype}",
+                "content_id": cid,
+            }
+        ]
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -4502,6 +4595,10 @@ async def send_daily_email_briefing(
     upcoming_targets = get_upcoming_targets(now=cur_now)
     upcoming_holidays = get_upcoming_holidays(cur_now.date(), limit=3)
 
+    header_img = _load_daily_email_header_image()
+    header_cid = DAILY_EMAIL_HEADER_CID if header_img else ""
+    inline_image = (DAILY_EMAIL_HEADER_CID, *header_img) if header_img else None
+
     subject, text_body, html_body = build_daily_email_content(
         now=cur_now,
         note_date=target_note_date,
@@ -4510,6 +4607,7 @@ async def send_daily_email_briefing(
         holiday_info=upcoming_holidays[0],
         is_manual=is_manual,
         upcoming_holidays=upcoming_holidays,
+        header_cid=header_cid,
     )
 
     try:
@@ -4525,6 +4623,7 @@ async def send_daily_email_briefing(
                 SMTP_PORT,
                 SMTP_USER,
                 SMTP_PASS,
+                inline_image,
             )
         elif provider == "resend":
             await _send_email_resend(
@@ -4535,6 +4634,7 @@ async def send_daily_email_briefing(
                 recipients,
                 RESEND_API_KEY,
                 client=client,
+                inline_image=inline_image,
             )
         else:
             raise RuntimeError(f"未知发信通道: {provider}")
@@ -4927,8 +5027,8 @@ def build_home_panel(
         extra = f"（共 {len(upcoming)} 项）" if len(upcoming) > 1 else ""
         sched_line = f"• 近期日程：<code>{html.escape(cd_txt)}</code>  {title_rm}{extra}"
     else:
-        h_name, _, h_date = snap["holiday"]
-        h_cd = format_target_countdown(h_date, "", now=snap["now"], compact=True)
+        h_name, h_days, _ = snap["holiday"]
+        h_cd = format_holiday_countdown(h_days)
         sched_line = f"• 近期日程：暂无（下个节假：{html.escape(h_name)} <code>{html.escape(h_cd)}</code>）"
 
     acm_parts: list[str] = []
@@ -5340,8 +5440,8 @@ def build_targets_panel(now: datetime | None = None) -> tuple[str, InlineKeyboar
 
     quote_lines.append("")
     quote_lines.append("<b>近期节假</b>")
-    for h_name, _, h_date in upcoming_holidays:
-        h_cd = format_target_countdown(h_date, "", now=now_dt, compact=True)
+    for h_name, h_days, h_date in upcoming_holidays:
+        h_cd = format_holiday_countdown(h_days)
         h_dt = _format_compact_target_dt(h_date, "", today=now_date)
         quote_lines.append(
             f"• <code>{html.escape(h_cd)}</code>  {html.escape(h_name)} (<code>{html.escape(h_dt)}</code>)"
