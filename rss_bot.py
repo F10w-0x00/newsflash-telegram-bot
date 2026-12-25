@@ -8,7 +8,7 @@ NewsFlash Telegram Bot
 - 全局 100% 纯文本极简排版，严格零 Emoji，唯一称谓「主人」
 - 主人个人博客专享 ID = 1（列表置顶、专栏置顶、全周期写作活跃度陪伴）
 - 每日 06:00 极简早报：日程倒数（支持 24 小时制时间段与提前 24h 提醒）+ 节假 + Codeforces / AtCoder / LeetCode 战绩与上海时间赛程 + 英文今日格言 + 赛前 30 分钟提醒
-- 日常记录与每日 08:00 定时邮件：随时 /note 记录日常（支持 Markdown），次日 08:00 自动汇总近 24 小时记录与今日日程/节假发至邮箱（兼容 SMTP 与 Resend 双通道）
+- 每日 08:00 定时邮件：自动汇总日程倒数、Google 日历未来 24 小时时间线与节假发至邮箱（兼容 SMTP 与 Resend 双通道）
 - 日程倒数看板：支持 YYYY-MM-DD 与可选 24 小时制时间/时间段（如 12-23 15:05-16:40），到期自动清理，与节假分区清晰展示
 - 智能时序晋级周期特刊：日报 / 周报 / 月报 / 年报，每晚 22:00 仅推最高层级 1 张精编卡片
 - 自托管 M3E 单页 WebApp 长报引擎 + Telegra.ph 多卷自动降级：零分卷、零重复、等宽精确时间戳、卡片内直达阅读
@@ -419,23 +419,6 @@ def init_db() -> None:
         )
         _ensure_column(conn, "countdown_targets", "remark", "TEXT DEFAULT ''")
         _ensure_column(conn, "countdown_targets", "time_range", "TEXT DEFAULT ''")
-
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS daily_notes (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                note_date TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                content TEXT NOT NULL
-            );
-            """
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_daily_notes_date ON daily_notes(note_date, id);"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_daily_notes_created_at ON daily_notes(created_at, id);"
-        )
 
         conn.execute(
             """
@@ -3537,48 +3520,7 @@ async def build_morning_digest_payload(
     return card_html, kb
 
 
-# ==================== 日常记录与每日定时邮件引擎 ====================
-def extract_note_command_body(raw_text: str) -> str:
-    """提取 /note 命令后的完整正文（保留用户多行换行、缩进与 Markdown 格式）"""
-    text = raw_text or ""
-    match = re.match(r"^/note(?:@[A-Za-z0-9_]+)?(?:[ \t]*\r?\n|[ \t]+|$)", text, flags=re.IGNORECASE)
-    if not match:
-        return text.strip("\r\n").rstrip()
-    return text[match.end() :].strip("\r\n").rstrip()
-
-
-def resolve_note_date_token(token: str, today: date | None = None) -> date | None:
-    """解析日常记录日期参数：today/今日、yesterday/昨日、YYYY-MM-DD 或 MM-DD"""
-    now_d = today or datetime.now(TIMEZONE).date()
-    t = (token or "").strip().lower()
-    if not t or t in ("today", "今日", "今天", "t"):
-        return now_d
-    if t in ("yesterday", "昨日", "昨天", "昨", "y"):
-        return now_d - timedelta(days=1)
-
-    norm = (
-        t.replace("年", "-")
-        .replace("月", "-")
-        .replace("日", "")
-        .replace(".", "-")
-        .replace("/", "-")
-        .strip("-")
-    )
-    parts = [p for p in norm.split("-") if p]
-    try:
-        if len(parts) == 3:
-            return date(int(parts[0]), int(parts[1]), int(parts[2]))
-        if len(parts) == 2:
-            m, d = int(parts[0]), int(parts[1])
-            cand = date(now_d.year, m, d)
-            if cand > now_d:
-                cand = date(now_d.year - 1, m, d)
-            return cand
-    except ValueError:
-        return None
-    return None
-
-
+# ==================== 每日定时邮件配置引擎 ====================
 def mask_email_address(addr: str) -> str:
     """脱敏展示邮箱地址，避免在状态页完整暴露个人邮箱"""
     clean = (addr or "").strip()
@@ -3592,167 +3534,6 @@ def mask_email_address(addr: str) -> str:
     else:
         masked_local = f"{local[0]}***{local[-1]}"
     return f"{masked_local}@{domain}"
-
-
-def _note_date_str(target_date: date | str | None = None) -> str:
-    if target_date is None:
-        return datetime.now(TIMEZONE).strftime("%Y-%m-%d")
-    if isinstance(target_date, date):
-        return target_date.strftime("%Y-%m-%d")
-    return str(target_date).strip()
-
-
-def add_daily_note(content: str, now: datetime | None = None) -> dict:
-    """保存一条带北京时间时间戳的日常记录"""
-    clean = (content or "").strip()
-    if not clean:
-        raise ValueError("日常记录内容不能为空")
-    ts = now or datetime.now(TIMEZONE)
-    d_str = ts.strftime("%Y-%m-%d")
-    created_str = ts.strftime("%Y-%m-%d %H:%M:%S")
-    with get_db() as conn:
-        cur = conn.execute(
-            "INSERT INTO daily_notes (note_date, created_at, content) VALUES (?, ?, ?)",
-            (d_str, created_str, clean),
-        )
-        note_id = cur.lastrowid
-        day_count = conn.execute(
-            "SELECT COUNT(*) FROM daily_notes WHERE note_date = ?", (d_str,)
-        ).fetchone()[0]
-    return {
-        "id": note_id,
-        "note_date": d_str,
-        "created_at": created_str,
-        "time_hm": created_str[11:16],
-        "content": clean,
-        "day_count": day_count,
-    }
-
-
-def list_daily_notes(target_date: date | str | None = None) -> list[dict]:
-    """按时间升序返回指定日期的日常记录，并附加连续展示序号 1..N"""
-    d_str = _note_date_str(target_date)
-    with get_db() as conn:
-        rows = conn.execute(
-            "SELECT id, note_date, created_at, content FROM daily_notes WHERE note_date = ? ORDER BY id ASC",
-            (d_str,),
-        ).fetchall()
-    result: list[dict] = []
-    for idx, r in enumerate(rows, 1):
-        created = r["created_at"] or ""
-        result.append(
-            {
-                "idx": idx,
-                "id": r["id"],
-                "note_date": r["note_date"],
-                "created_at": created,
-                "time_hm": created[11:16] if len(created) >= 16 else "",
-                "content": r["content"],
-            }
-        )
-    return result
-
-
-def count_daily_notes(target_date: date | str | None = None) -> int:
-    d_str = _note_date_str(target_date)
-    with get_db() as conn:
-        return conn.execute(
-            "SELECT COUNT(*) FROM daily_notes WHERE note_date = ?", (d_str,)
-        ).fetchone()[0]
-
-
-def get_daily_mail_window(now: datetime | None = None) -> tuple[datetime, datetime]:
-    """计算当日定时邮件对应的 24 小时统计窗口 [start, end)
-    以当日 DAILY_MAIL_HOUR:DAILY_MAIL_MINUTE 为截止线（默认 [昨日 08:00:00, 今日 08:00:00)），
-    完整覆盖昨日白天、昨晚以及今日凌晨（如 00:04）写下的所有记录，不漏发也不跨日重复。
-    """
-    cur = now or datetime.now(TIMEZONE)
-    cutoff_end = cur.replace(
-        hour=DAILY_MAIL_HOUR,
-        minute=DAILY_MAIL_MINUTE,
-        second=0,
-        microsecond=0,
-    )
-    cutoff_start = cutoff_end - timedelta(days=1)
-    return cutoff_start, cutoff_end
-
-
-def get_next_daily_mail_window(now: datetime | None = None) -> tuple[datetime, datetime]:
-    """计算下一封即将发出的定时邮件所对应的 24 小时统计窗口 [start, end)"""
-    cur = now or datetime.now(TIMEZONE)
-    win_start, win_end = get_daily_mail_window(cur)
-    if cur < win_end:
-        return win_start, win_end
-    return win_end, win_end + timedelta(days=1)
-
-
-def list_daily_notes_in_window(start_dt: datetime, end_dt: datetime) -> list[dict]:
-    """按时间升序返回 [start_dt, end_dt) 时间窗口内的全部日常记录"""
-    start_str = start_dt.strftime("%Y-%m-%d %H:%M:%S")
-    end_str = end_dt.strftime("%Y-%m-%d %H:%M:%S")
-    with get_db() as conn:
-        rows = conn.execute(
-            "SELECT id, note_date, created_at, content FROM daily_notes "
-            "WHERE created_at >= ? AND created_at < ? ORDER BY created_at ASC, id ASC",
-            (start_str, end_str),
-        ).fetchall()
-    result: list[dict] = []
-    for idx, r in enumerate(rows, 1):
-        created = r["created_at"] or ""
-        result.append(
-            {
-                "idx": idx,
-                "id": r["id"],
-                "note_date": r["note_date"],
-                "created_at": created,
-                "time_hm": created[11:16] if len(created) >= 16 else "",
-                "content": r["content"],
-            }
-        )
-    return result
-
-
-def count_daily_notes_in_window(start_dt: datetime, end_dt: datetime) -> int:
-    start_str = start_dt.strftime("%Y-%m-%d %H:%M:%S")
-    end_str = end_dt.strftime("%Y-%m-%d %H:%M:%S")
-    with get_db() as conn:
-        return conn.execute(
-            "SELECT COUNT(*) FROM daily_notes WHERE created_at >= ? AND created_at < ?",
-            (start_str, end_str),
-        ).fetchone()[0]
-
-
-def delete_daily_notes_by_indices(
-    target_date: date | str, indices: list[int]
-) -> tuple[list[dict], list[int]]:
-    """按当日连续序号 1..N 删除指定日常记录"""
-    notes = list_daily_notes(target_date)
-    removed: list[dict] = []
-    invalid: list[int] = []
-    target_ids: list[int] = []
-    seen: set[int] = set()
-    for idx in indices:
-        if 1 <= idx <= len(notes):
-            item = notes[idx - 1]
-            if item["id"] not in seen:
-                seen.add(item["id"])
-                target_ids.append(item["id"])
-                removed.append(item)
-        else:
-            if idx not in invalid:
-                invalid.append(idx)
-    if target_ids:
-        with get_db() as conn:
-            placeholders = ",".join("?" for _ in target_ids)
-            conn.execute(f"DELETE FROM daily_notes WHERE id IN ({placeholders})", target_ids)
-    return removed, invalid
-
-
-def clear_daily_notes(target_date: date | str) -> int:
-    d_str = _note_date_str(target_date)
-    with get_db() as conn:
-        res = conn.execute("DELETE FROM daily_notes WHERE note_date = ?", (d_str,))
-        return res.rowcount or 0
 
 
 EMAIL_ADDR_RE = re.compile(r"^[^\s@<>\"',;]+@[^\s@<>\"',;]+\.[^\s@<>\"',;]{2,}$")
@@ -3841,396 +3622,6 @@ def is_mail_configured() -> tuple[bool, str]:
     if not get_effective_mail_from(provider):
         return False, "未配置发件地址 MAIL_FROM"
     return True, ""
-
-
-_MD_INLINE_CODE_RE = re.compile(r"(``+)(.+?)\1|`([^`\n]+)`")
-_MD_LINK_RE = re.compile(
-    r"\[([^\]]+)\]\(((?:https?://|mailto:)[^\s()<>]+(?:\([^\s()<>]*\)[^\s()<>]*)*)\)"
-)
-_MD_AUTOLINK_RE = re.compile(r"(?<![A-Za-z0-9_])(https?://[^\s<>\"']+)")
-_MD_BOLD_ITALIC_RE = re.compile(r"\*\*\*(?=\S)(.+?)(?<=\S)\*\*\*")
-_MD_BOLD_STAR_RE = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
-_MD_BOLD_UNDER_RE = re.compile(r"(?<![A-Za-z0-9_])__(?=\S)(.+?)(?<=\S)__(?![A-Za-z0-9_])")
-_MD_STRIKE_RE = re.compile(r"~~(?=\S)(.+?)(?<=\S)~~")
-_MD_ITALIC_STAR_RE = re.compile(r"(?<!\*)\*(?=\S)([^*\n]+?)(?<=\S)\*(?!\*)")
-_MD_ITALIC_UNDER_RE = re.compile(r"(?<![A-Za-z0-9_])_(?=\S)([^_\n]+?)(?<=\S)_(?![A-Za-z0-9_])")
-
-_MD_FENCE_RE = re.compile(r"^\s*(```+|~~~+)(.*)$")
-_MD_HEADING_RE = re.compile(r"^\s*(#{1,6})\s+(.+?)\s*#*\s*$")
-_MD_HR_RE = re.compile(r"^\s*(?:[-*_]\s*){3,}$")
-_MD_QUOTE_RE = re.compile(r"^\s*>\s?(.*)$")
-_MD_TASK_RE = re.compile(r"^([ \t]*)[-*+]\s+\[([ xX]?)\](?!\()\s*(.+)$")
-_MD_UL_RE = re.compile(r"^([ \t]*)[-*+]\s+(.+)$")
-_MD_OL_RE = re.compile(r"^([ \t]*)(\d+)[.)]\s+(.+)$")
-_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
-
-
-def _apply_markdown_emphasis(escaped_text: str) -> str:
-    """在已 HTML 转义且占位保护后的文本上渲染加粗、斜体与删除线"""
-    s = _MD_BOLD_ITALIC_RE.sub(
-        r'<strong style="font-weight:600;color:#1f1b17;"><em>\1</em></strong>', escaped_text
-    )
-    s = _MD_BOLD_STAR_RE.sub(r'<strong style="font-weight:600;color:#1f1b17;">\1</strong>', s)
-    s = _MD_BOLD_UNDER_RE.sub(r'<strong style="font-weight:600;color:#1f1b17;">\1</strong>', s)
-    s = _MD_STRIKE_RE.sub(r'<del style="color:#9a9085;">\1</del>', s)
-    s = _MD_ITALIC_STAR_RE.sub(r"<em>\1</em>", s)
-    s = _MD_ITALIC_UNDER_RE.sub(r"<em>\1</em>", s)
-    return s
-
-
-def _render_markdown_inline(text: str) -> str:
-    """将单行内联 Markdown 安全渲染为邮件内联样式 HTML（严格转义原始 HTML，防 XSS）"""
-    clean = (text or "").replace("\x00", "")
-    stash: list[str] = []
-
-    def _hold(snippet: str) -> str:
-        idx = len(stash)
-        stash.append(snippet)
-        return f"\x00MD{idx}\x00"
-
-    def _repl_code(m: re.Match) -> str:
-        if m.group(1):
-            code_txt = m.group(2)
-            if len(code_txt) >= 2 and code_txt.startswith(" ") and code_txt.endswith(" "):
-                code_txt = code_txt[1:-1]
-        else:
-            code_txt = m.group(3) or ""
-        return _hold(
-            '<code style="padding:1px 6px;border-radius:4px;background:#f4efe6;'
-            'color:#8f3d24;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
-            f'font-size:12.5px;">{html.escape(code_txt, quote=False)}</code>'
-        )
-
-    s = _MD_INLINE_CODE_RE.sub(_repl_code, clean)
-    s = html.escape(s, quote=True)
-
-    def _repl_link(m: re.Match) -> str:
-        label_html = _apply_markdown_emphasis(m.group(1))
-        url_escaped = m.group(2)
-        return _hold(
-            f'<a href="{url_escaped}" style="color:#a84a2d;text-decoration:underline;">'
-            f"{label_html}</a>"
-        )
-
-    s = _MD_LINK_RE.sub(_repl_link, s)
-
-    def _repl_autolink(m: re.Match) -> str:
-        raw_url = m.group(1)
-        trailing = ""
-        while raw_url and raw_url[-1] in ".,;!?)]。，；！？）】":
-            if raw_url[-1] == ")" and raw_url.count("(") >= raw_url.count(")"):
-                break
-            trailing = raw_url[-1] + trailing
-            raw_url = raw_url[:-1]
-        if not raw_url:
-            return m.group(0)
-        return (
-            _hold(
-                f'<a href="{raw_url}" style="color:#a84a2d;text-decoration:underline;'
-                f'word-break:break-all;">{raw_url}</a>'
-            )
-            + trailing
-        )
-
-    s = _MD_AUTOLINK_RE.sub(_repl_autolink, s)
-    s = _apply_markdown_emphasis(s)
-
-    for idx in range(len(stash) - 1, -1, -1):
-        s = s.replace(f"\x00MD{idx}\x00", stash[idx])
-    return s
-
-
-def _split_md_table_row(line: str) -> list[str]:
-    stripped = line.strip()
-    if stripped.startswith("|"):
-        stripped = stripped[1:]
-    if stripped.endswith("|"):
-        stripped = stripped[:-1]
-    return [cell.strip() for cell in stripped.split("|")]
-
-
-def _is_md_block_starter(lines: list[str], idx: int) -> bool:
-    line = lines[idx]
-    if not line.strip():
-        return True
-    if (
-        _MD_FENCE_RE.match(line)
-        or _MD_HEADING_RE.match(line)
-        or _MD_HR_RE.match(line)
-        or _MD_QUOTE_RE.match(line)
-        or _MD_TASK_RE.match(line)
-        or _MD_UL_RE.match(line)
-        or _MD_OL_RE.match(line)
-    ):
-        return True
-    if idx + 1 < len(lines) and "|" in line and _MD_TABLE_SEP_RE.match(lines[idx + 1]):
-        return True
-    return False
-
-
-def render_note_markdown_html(raw: str, _depth: int = 0) -> str:
-    """将日常记录中的 Markdown 渲染为邮件客户端兼容的内联样式 HTML（零外部依赖、零 Emoji、XSS 安全）"""
-    text = (raw or "").replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n")
-    lines = text.split("\n")
-    n = len(lines)
-    i = 0
-    blocks: list[str] = []
-
-    while i < n:
-        line = lines[i]
-        if not line.strip():
-            i += 1
-            continue
-
-        is_first = len(blocks) == 0
-
-        # 1. 围栏代码块 ``` / ~~~
-        m_fence = _MD_FENCE_RE.match(line)
-        if m_fence:
-            fence_char = m_fence.group(1)[0]
-            fence_len = len(m_fence.group(1))
-            code_lines: list[str] = []
-            i += 1
-            while i < n:
-                close_m = re.match(
-                    rf"^\s*{re.escape(fence_char)}{{{fence_len},}}\s*$", lines[i]
-                )
-                if close_m:
-                    i += 1
-                    break
-                code_lines.append(lines[i])
-                i += 1
-            mt = "0" if is_first else "8px"
-            code_escaped = html.escape("\n".join(code_lines), quote=False)
-            blocks.append(
-                f'<pre style="margin:{mt} 0 0;padding:12px 14px;background:#faf8f4;'
-                'border:1px solid #eae2d5;border-radius:8px;overflow-x:auto;'
-                'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
-                'font-size:12.5px;line-height:1.6;color:#2a241e;white-space:pre-wrap;'
-                f'word-break:break-word;"><code>{code_escaped}</code></pre>'
-            )
-            continue
-
-        # 2. 标题 # .. ######
-        m_head = _MD_HEADING_RE.match(line)
-        if m_head:
-            level = len(m_head.group(1))
-            inner = _render_markdown_inline(m_head.group(2))
-            mt = "0" if is_first else ("14px" if level <= 2 else "10px")
-            if level == 1:
-                style = (
-                    f"margin:{mt} 0 6px;font-size:16.5px;font-weight:700;"
-                    "color:#1f1b17;line-height:1.4;"
-                )
-            elif level == 2:
-                style = (
-                    f"margin:{mt} 0 6px;padding-bottom:4px;border-bottom:1px solid #efeae0;"
-                    "font-size:15px;font-weight:700;color:#1f1b17;line-height:1.4;"
-                )
-            else:
-                style = (
-                    f"margin:{mt} 0 4px;font-size:14px;font-weight:600;"
-                    "color:#463e36;line-height:1.45;"
-                )
-            blocks.append(f'<div style="{style}">{inner}</div>')
-            i += 1
-            continue
-
-        # 3. 分割线 --- / *** / ___
-        if _MD_HR_RE.match(line):
-            mt = "0" if is_first else "12px"
-            blocks.append(
-                f'<div style="height:1px;background:#eae2d5;margin:{mt} 0 6px;"></div>'
-            )
-            i += 1
-            continue
-
-        # 4. 引用块 >
-        if _MD_QUOTE_RE.match(line):
-            q_lines: list[str] = []
-            while i < n:
-                mq = _MD_QUOTE_RE.match(lines[i])
-                if not mq:
-                    break
-                q_lines.append(mq.group(1))
-                i += 1
-            mt = "0" if is_first else "10px"
-            if _depth < 2:
-                inner_q = render_note_markdown_html("\n".join(q_lines), _depth=_depth + 1)
-            else:
-                inner_q = "<br>".join(_render_markdown_inline(ql) for ql in q_lines)
-            blocks.append(
-                f'<div style="margin:{mt} 0 0;padding:8px 14px;border-left:3px solid #d5c8b6;'
-                'background:#faf8f4;border-radius:0 6px 6px 0;color:#5c544b;font-size:13.5px;'
-                f'line-height:1.68;">{inner_q}</div>'
-            )
-            continue
-
-        # 5. Markdown 表格
-        if i + 1 < n and "|" in line and _MD_TABLE_SEP_RE.match(lines[i + 1]):
-            headers = _split_md_table_row(line)
-            sep_cells = _split_md_table_row(lines[i + 1])
-            aligns: list[str] = []
-            for sc in sep_cells:
-                if sc.startswith(":") and sc.endswith(":"):
-                    aligns.append("center")
-                elif sc.endswith(":"):
-                    aligns.append("right")
-                else:
-                    aligns.append("left")
-            i += 2
-            body_rows: list[list[str]] = []
-            while i < n and lines[i].strip() and "|" in lines[i]:
-                body_rows.append(_split_md_table_row(lines[i]))
-                i += 1
-            mt = "0" if is_first else "10px"
-            col_count = max(len(headers), max((len(r) for r in body_rows), default=0))
-            th_html = []
-            for c_idx in range(col_count):
-                al = aligns[c_idx] if c_idx < len(aligns) else "left"
-                h_txt = _render_markdown_inline(headers[c_idx]) if c_idx < len(headers) else ""
-                th_html.append(
-                    f'<th style="padding:7px 10px;text-align:{al};background:#faf8f4;'
-                    'border-bottom:1px solid #e8e1d5;font-weight:600;color:#5c544b;'
-                    f'font-size:12.5px;">{h_txt}</th>'
-                )
-            tr_html = [f"<tr>{''.join(th_html)}</tr>"]
-            for r_cells in body_rows:
-                td_html = []
-                for c_idx in range(col_count):
-                    al = aligns[c_idx] if c_idx < len(aligns) else "left"
-                    c_txt = (
-                        _render_markdown_inline(r_cells[c_idx]) if c_idx < len(r_cells) else ""
-                    )
-                    td_html.append(
-                        f'<td style="padding:7px 10px;text-align:{al};'
-                        'border-top:1px solid #f0ebe2;color:#2a241e;font-size:13.5px;'
-                        f'vertical-align:top;">{c_txt}</td>'
-                    )
-                tr_html.append(f"<tr>{''.join(td_html)}</tr>")
-            blocks.append(
-                f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
-                f'style="border-collapse:collapse;margin:{mt} 0 0;border:1px solid #e8e1d5;">'
-                + "".join(tr_html)
-                + "</table>"
-            )
-            continue
-
-        # 6. 列表块（任务清单 - [ ] / - [] / - [x]、无序列表、有序列表）
-        if _MD_TASK_RE.match(line) or _MD_UL_RE.match(line) or _MD_OL_RE.match(line):
-            list_rows: list[str] = []
-            while i < n:
-                cur = lines[i]
-                m_task = _MD_TASK_RE.match(cur)
-                m_ul = None if m_task else _MD_UL_RE.match(cur)
-                m_ol = None if (m_task or m_ul) else _MD_OL_RE.match(cur)
-                if not (m_task or m_ul or m_ol):
-                    break
-                i += 1
-                if m_task:
-                    indent_str, mark_ch, body_txt = m_task.group(1), m_task.group(2), m_task.group(3)
-                    item_kind = "task"
-                    checked = mark_ch.lower() == "x"
-                    marker_num = ""
-                elif m_ul:
-                    indent_str, body_txt = m_ul.group(1), m_ul.group(2)
-                    item_kind = "ul"
-                    checked = False
-                    marker_num = ""
-                else:
-                    indent_str, marker_num, body_txt = m_ol.group(1), m_ol.group(2), m_ol.group(3)
-                    item_kind = "ol"
-                    checked = False
-
-                # 吸收紧随其后的缩进续行
-                cont_lines = [body_txt]
-                while (
-                    i < n
-                    and lines[i].strip()
-                    and (lines[i].startswith("  ") or lines[i].startswith("\t"))
-                    and not _is_md_block_starter(lines, i)
-                ):
-                    cont_lines.append(lines[i].strip())
-                    i += 1
-
-                indent_lvl = min(len(indent_str.expandtabs(2)) // 2, 3)
-                pad_left = indent_lvl * 16
-                rendered_body = "<br>".join(_render_markdown_inline(cl) for cl in cont_lines)
-
-                if item_kind == "task":
-                    if checked:
-                        box_html = (
-                            '<span style="display:inline-block;width:11px;height:11px;'
-                            'border:1.5px solid #6b6156;border-radius:3px;background:#6b6156;'
-                            'line-height:11px;font-size:10px;">&nbsp;</span>'
-                        )
-                        txt_style = (
-                            "vertical-align:top;padding:3px 0;font-size:14.5px;line-height:1.68;"
-                            "color:#9a9085;text-decoration:line-through;word-break:break-word;"
-                        )
-                    else:
-                        box_html = (
-                            '<span style="display:inline-block;width:11px;height:11px;'
-                            'border:1.5px solid #b5aa9d;border-radius:3px;background:#ffffff;'
-                            'line-height:11px;font-size:10px;">&nbsp;</span>'
-                        )
-                        txt_style = (
-                            "vertical-align:top;padding:3px 0;font-size:14.5px;line-height:1.68;"
-                            "color:#2a241e;word-break:break-word;"
-                        )
-                    list_rows.append(
-                        "<tr>"
-                        f'<td style="width:{20 + pad_left}px;vertical-align:top;'
-                        f'padding:6px 6px 2px {pad_left}px;white-space:nowrap;">{box_html}</td>'
-                        f'<td style="{txt_style}">{rendered_body}</td>'
-                        "</tr>"
-                    )
-                elif item_kind == "ul":
-                    list_rows.append(
-                        "<tr>"
-                        f'<td style="width:{14 + pad_left}px;vertical-align:top;'
-                        f'padding:3px 5px 3px {pad_left}px;color:#a89e92;font-size:14.5px;'
-                        'line-height:1.68;white-space:nowrap;">&bull;</td>'
-                        '<td style="vertical-align:top;padding:3px 0;font-size:14.5px;'
-                        f'line-height:1.68;color:#2a241e;word-break:break-word;">{rendered_body}</td>'
-                        "</tr>"
-                    )
-                else:
-                    list_rows.append(
-                        "<tr>"
-                        f'<td style="width:{22 + pad_left}px;vertical-align:top;'
-                        f'padding:3px 6px 3px {pad_left}px;'
-                        'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
-                        f'font-size:12.5px;line-height:1.9;color:#8b8176;white-space:nowrap;">'
-                        f"{html.escape(marker_num)}.</td>"
-                        '<td style="vertical-align:top;padding:3px 0;font-size:14.5px;'
-                        f'line-height:1.68;color:#2a241e;word-break:break-word;">{rendered_body}</td>'
-                        "</tr>"
-                    )
-
-            mt = "0" if is_first else "6px"
-            blocks.append(
-                f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
-                f'style="border-collapse:collapse;margin:{mt} 0 0;">'
-                + "".join(list_rows)
-                + "</table>"
-            )
-            continue
-
-        # 7. 普通段落（连续非块起始行合并为软换行）
-        p_lines = [line]
-        i += 1
-        while i < n and not _is_md_block_starter(lines, i):
-            p_lines.append(lines[i])
-            i += 1
-        mt = "0" if is_first else "8px"
-        p_inner = "<br>".join(_render_markdown_inline(pl) for pl in p_lines)
-        blocks.append(
-            f'<div style="margin:{mt} 0 0;font-size:14.5px;line-height:1.72;'
-            f'color:#2a241e;word-break:break-word;">{p_inner}</div>'
-        )
-
-    return "".join(blocks)
 
 
 # ==================== Google 日历（私有 iCal / .ics）集成引擎 ====================
@@ -5151,11 +4542,11 @@ def build_calendar_panel_sync(
         kb_rows.append(
             [
                 InlineKeyboardButton("移除日历", callback_data="p:cdel"),
-                InlineKeyboardButton("返回日常与邮件", callback_data="p:notes:today"),
+                InlineKeyboardButton("返回邮件与日历", callback_data="p:mail"),
             ]
         )
     else:
-        kb_rows.append([InlineKeyboardButton("返回日常与邮件", callback_data="p:notes:today")])
+        kb_rows.append([InlineKeyboardButton("返回邮件与日历", callback_data="p:mail")])
     kb_rows.append([InlineKeyboardButton("返回控制中心", callback_data="p:home")])
     return "\n".join(lines), InlineKeyboardMarkup(kb_rows)
 
@@ -5177,6 +4568,285 @@ def build_calendar_del_panel() -> tuple[str, InlineKeyboardMarkup]:
         )
     kb_rows.append([InlineKeyboardButton("返回日历管理", callback_data="p:cal")])
     return "\n".join(lines), InlineKeyboardMarkup(kb_rows)
+
+
+def _format_calendar_duration_compact(minutes: int) -> str:
+    if minutes <= 0:
+        return ""
+    h, m = divmod(minutes, 60)
+    if h and m:
+        return f"{h}h{m}m"
+    if h:
+        return f"{h}h"
+    return f"{m}m"
+
+
+def build_calendar_daygrid_html(
+    cal_list: list[dict],
+    now: datetime,
+    show_cal_name: bool = False,
+) -> str:
+    """生成 Apple / Notion Calendar 风格小时刻度日视图时间线（纯内联表格，支持并行重叠分栏、长空闲折叠与统一双行备注，零 Emoji）"""
+    if not cal_list:
+        return ""
+    all_day_evs = [e for e in cal_list if e["is_all_day"]]
+    timed_evs = [e for e in cal_list if not e["is_all_day"]]
+    today = now.date()
+    tomorrow = today + timedelta(days=1)
+
+    parts: list[str] = []
+
+    # 1. 全天日程：置于时间网格顶部的柔和暖色条（若有地点/备注则优雅另起一行）
+    if all_day_evs:
+        ad_items: list[str] = []
+        for idx_a, ev in enumerate(all_day_evs):
+            mt = "margin-top:8px;" if idx_a > 0 else ""
+            meta_bits: list[str] = []
+            loc = (ev.get("location") or "").strip()
+            if loc:
+                meta_bits.append(loc)
+            if show_cal_name and (ev.get("calendar") or "").strip():
+                meta_bits.append(ev["calendar"].strip())
+            meta_div = (
+                '<div style="margin-top:3px;font-size:12px;color:#7a7065;line-height:1.4;">'
+                f'{html.escape("  ".join(meta_bits))}</div>'
+                if meta_bits
+                else ""
+            )
+            ad_items.append(
+                f'<div style="{mt}padding:8px 12px;background:#f3efe7;border-left:3px solid #9e9283;'
+                'border-radius:0 6px 6px 0;line-height:1.4;">'
+                '<div>'
+                '<span style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
+                'font-size:11px;font-weight:600;color:#7d7266;margin-right:8px;">全天</span>'
+                f'<span style="font-size:14px;font-weight:600;color:#1f1b17;">{html.escape(ev["title"])}</span>'
+                '</div>'
+                f'{meta_div}</div>'
+            )
+        mb = "margin-bottom:18px;" if timed_evs else ""
+        parts.append(f'<div style="{mb}">' + "".join(ad_items) + "</div>")
+
+    # 2. 定时日程：按真实分钟比例伸缩的整点刻度时间网格（空闲 >2h 或跨夜自动折叠）
+    if timed_evs:
+        clusters: list[list[dict]] = []
+        for ev in timed_evs:
+            if not clusters:
+                clusters.append([ev])
+                continue
+            prev_end = max(
+                (x["end_dt"] if x["end_dt"] > x["start_dt"] else x["start_dt"] + timedelta(minutes=30))
+                for x in clusters[-1]
+            )
+            gap_min = (ev["start_dt"] - prev_end).total_seconds() / 60.0
+            cross_day = ev["start_dt"].date() > clusters[-1][-1]["start_dt"].date()
+            if cross_day or gap_min > 120:
+                clusters.append([ev])
+            else:
+                clusters[-1].append(ev)
+
+        px_per_min = 0.85  # 1 小时约 51px，30 分钟约 26px，紧凑清晰且比例真实
+        cluster_blocks: list[str] = []
+
+        for c_idx, cluster in enumerate(clusters):
+            # 若首条日程已在明日，展示清晰跨日提示
+            if c_idx == 0 and cluster[0]["start_dt"].date() > today:
+                d0 = cluster[0]["start_dt"].date()
+                d0_lbl = f"明日 {d0.strftime('%m-%d')}" if d0 == tomorrow else d0.strftime("%m-%d")
+                cluster_blocks.append(
+                    '<div style="margin:0 0 10px 56px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
+                    f'font-size:11px;font-weight:600;color:#8b8176;letter-spacing:0.04em;">{html.escape(d0_lbl)}</div>'
+                )
+
+            # 集群间折叠带（长空闲或跨日）
+            if c_idx > 0:
+                prev_end = max(
+                    (x["end_dt"] if x["end_dt"] > x["start_dt"] else x["start_dt"] + timedelta(minutes=30))
+                    for x in clusters[c_idx - 1]
+                )
+                cur_start = cluster[0]["start_dt"]
+                cross_day = cur_start.date() > clusters[c_idx - 1][-1]["start_dt"].date()
+                gap_min = max(0, int(round((cur_start - prev_end).total_seconds() / 60.0)))
+                if cross_day:
+                    d_lbl = f"明日 {cur_start.strftime('%m-%d')}" if cur_start.date() == tomorrow else cur_start.strftime("%m-%d")
+                    fold_txt = d_lbl
+                else:
+                    fold_txt = f"{prev_end.strftime('%H:%M')} - {cur_start.strftime('%H:%M')}  空闲 {_format_calendar_duration_compact(gap_min)}"
+                cluster_blocks.append(
+                    '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+                    'style="border-collapse:collapse;margin:8px 0;"><tr>'
+                    '<td style="width:46px;padding:4px 10px 4px 0;text-align:right;vertical-align:middle;">'
+                    '<span style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
+                    'font-size:10px;color:#c2b7a8;">•••</span></td>'
+                    '<td style="padding:4px 0;vertical-align:middle;">'
+                    '<div style="border-top:1px dashed #e3dacb;padding-top:6px;'
+                    'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
+                    f'font-size:11px;color:#9a9085;letter-spacing:0.03em;">{html.escape(fold_txt)}</div>'
+                    '</td></tr></table>'
+                )
+
+            # 贪心区间着泳道：并行重叠日程自动分栏展示，绝不漏显
+            lane_ends: list[datetime] = []
+            ev_with_lane: list[tuple[dict, datetime, int]] = []
+            for ev in cluster:
+                vis_ed = ev["end_dt"] if ev["end_dt"] > ev["start_dt"] else ev["start_dt"] + timedelta(minutes=30)
+                placed_lane = -1
+                for l_idx, l_end in enumerate(lane_ends):
+                    if ev["start_dt"] >= l_end:
+                        lane_ends[l_idx] = vis_ed
+                        placed_lane = l_idx
+                        break
+                if placed_lane < 0:
+                    placed_lane = len(lane_ends)
+                    lane_ends.append(vis_ed)
+                ev_with_lane.append((ev, vis_ed, placed_lane))
+            num_lanes = max(1, len(lane_ends))
+
+            # 收集关键时间切点：整点刻度 + 每个事件起止点
+            c_start = min(e["start_dt"] for e, _, _ in ev_with_lane)
+            c_end = max(ved for _, ved, _ in ev_with_lane)
+            pts_set: set[datetime] = set()
+            h_cur = c_start.replace(minute=0, second=0, microsecond=0)
+            while h_cur <= c_end:
+                if h_cur >= c_start:
+                    pts_set.add(h_cur)
+                h_cur += timedelta(hours=1)
+            for ev, vis_ed, _ in ev_with_lane:
+                pts_set.add(ev["start_dt"])
+                pts_set.add(vis_ed)
+            pts = sorted(pts_set)
+            n_slices = len(pts) - 1
+
+            # 预计算每条时间切片高度（单切片限幅，避免超长 6h 事项拉出巨大空白框）
+            slice_heights: list[int] = []
+            for i in range(n_slices):
+                mins = max(15, int(round((pts[i + 1] - pts[i]).total_seconds() / 60.0)))
+                slice_heights.append(max(22, min(52, int(round(mins * px_per_min)))))
+
+            # 映射 (lane, slice_idx) -> (ev, rowspan) 及占用表
+            lane_start_map: dict[tuple[int, int], tuple[dict, int]] = {}
+            lane_covered: set[tuple[int, int]] = set()
+            for ev, vis_ed, l_idx in ev_with_lane:
+                s_i = pts.index(ev["start_dt"])
+                e_i = pts.index(vis_ed)
+                lane_start_map[(l_idx, s_i)] = (ev, e_i - s_i)
+                for k in range(s_i, e_i):
+                    lane_covered.add((l_idx, k))
+
+            lane_width_pct = int(100 // num_lanes)
+            grid_rows: list[str] = []
+
+            for i in range(n_slices):
+                t0 = pts[i]
+                row_h = slice_heights[i]
+                is_hour_tick = t0.minute == 0
+                is_any_ev_start = any((l_idx, i) in lane_start_map for l_idx in range(num_lanes))
+                show_tick = is_hour_tick or is_any_ev_start
+                tick_lbl = t0.strftime("%H:%M") if show_tick else ""
+                tick_color = "#8b8176" if is_hour_tick else "#a89d8f"
+                top_rule = "border-top:1px solid #f0ebe2;" if is_hour_tick else ""
+
+                lane_cells: list[str] = []
+                for l_idx in range(num_lanes):
+                    gutter_pad = "padding-left:4px;" if l_idx > 0 else ""
+                    if (l_idx, i) in lane_start_map:
+                        ev, rspan = lane_start_map[(l_idx, i)]
+                        st_dt, ed_dt = ev["start_dt"], ev["end_dt"]
+                        dur_m = max(0, int(round((ed_dt - st_dt).total_seconds() / 60.0)))
+                        is_urgent = (st_dt <= now < ed_dt) or (timedelta(0) <= (st_dt - now) <= timedelta(hours=2))
+                        bg = "#faeae4" if is_urgent else "#f3efe7"
+                        bar = "#c45d3e" if is_urgent else "#9e9283"
+                        sub_col = "#9c4d35" if is_urgent else "#7a7065"
+
+                        if ed_dt > st_dt:
+                            if ed_dt.date() == st_dt.date():
+                                span_str = f"{st_dt.strftime('%H:%M')}-{ed_dt.strftime('%H:%M')}"
+                            else:
+                                span_str = f"{st_dt.strftime('%H:%M')}-次日 {ed_dt.strftime('%H:%M')}"
+                        else:
+                            span_str = st_dt.strftime("%H:%M")
+
+                        sub_parts: list[str] = []
+                        if st_dt < now < ed_dt:
+                            sub_parts.append("进行中")
+                        sub_parts.append(span_str)
+                        loc = (ev.get("location") or "").strip()
+                        if loc:
+                            sub_parts.append(loc)
+                        if show_cal_name and (ev.get("calendar") or "").strip():
+                            sub_parts.append(ev["calendar"].strip())
+
+                        # 所有事项统一清晰双行（标题行 + 时间/地点备注另起一行，短事项同样整齐易读）
+                        pad_css = "padding:7px 11px;" if dur_m <= 35 else "padding:9px 12px;"
+                        total_px = sum(slice_heights[k] for k in range(i, i + rspan))
+                        box_min_h = max(44, min(160, total_px - 4))
+                        inner = (
+                            '<div style="font-size:14.5px;font-weight:600;color:#1f1b17;line-height:1.38;">'
+                            f'{html.escape(ev["title"])}</div>'
+                            f'<div style="margin-top:3px;font-size:12px;color:{sub_col};line-height:1.45;">'
+                            '<span style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;">'
+                            f'{html.escape(sub_parts[0])}</span>'
+                            + (
+                                f'&nbsp;&nbsp;{html.escape("  ".join(sub_parts[1:]))}'
+                                if len(sub_parts) > 1
+                                else ""
+                            )
+                            + '</div>'
+                        )
+                        lane_cells.append(
+                            f'<td rowspan="{rspan}" width="{lane_width_pct}%" '
+                            f'style="vertical-align:top;padding:2px 0;{gutter_pad}">'
+                            f'<div style="min-height:{box_min_h}px;box-sizing:border-box;'
+                            f'background:{bg};border-left:3px solid {bar};'
+                            f'border-radius:0 6px 6px 0;{pad_css}">'
+                            f'{inner}</div></td>'
+                        )
+                    elif (l_idx, i) not in lane_covered:
+                        lane_cells.append(
+                            f'<td width="{lane_width_pct}%" '
+                            f'style="height:{row_h}px;{top_rule}padding:0;{gutter_pad}'
+                            'font-size:0;line-height:0;">&nbsp;</td>'
+                        )
+
+                grid_rows.append(
+                    '<tr>'
+                    f'<td style="width:46px;height:{row_h}px;padding:2px 10px 0 0;text-align:right;vertical-align:top;">'
+                    '<span style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
+                    f'font-size:11px;color:{tick_color};line-height:1;">{html.escape(tick_lbl)}</span>'
+                    '</td>'
+                    + "".join(lane_cells)
+                    + '</tr>'
+                )
+
+            # 最后一个集群底部收尾刻度线
+            if c_idx == len(clusters) - 1:
+                end_lbl = pts[-1].strftime("%H:%M")
+                grid_rows.append(
+                    '<tr>'
+                    '<td style="width:46px;padding:2px 10px 0 0;text-align:right;vertical-align:top;">'
+                    '<span style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
+                    f'font-size:11px;color:#b2a696;line-height:1;">{html.escape(end_lbl)}</span>'
+                    '</td>'
+                    f'<td colspan="{num_lanes}" style="border-top:1px solid #f0ebe2;height:4px;padding:0;'
+                    'font-size:0;line-height:0;">&nbsp;</td>'
+                    '</tr>'
+                )
+
+            cluster_blocks.append(
+                '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+                'style="border-collapse:collapse;">'
+                + "".join(grid_rows)
+                + "</table>"
+            )
+
+        parts.append("".join(cluster_blocks))
+
+    return (
+        '<tr><td style="padding:24px 28px 26px;background:#ffffff;border-bottom:1px solid #efeae0;">'
+        '<div style="font-size:11px;font-weight:600;letter-spacing:0.14em;color:#8b8176;'
+        'margin-bottom:14px;">日历</div>'
+        + "".join(parts)
+        + "</td></tr>"
+    )
 
 
 DAILY_EMAIL_HEADER_CID = "daily-header"
@@ -5203,8 +4873,6 @@ def _load_daily_email_header_image() -> tuple[bytes, str, str] | None:
 
 def build_daily_email_content(
     now: datetime,
-    note_date: date,
-    notes: list[dict],
     upcoming_targets: list[dict],
     holiday_info: tuple[str, int, str],
     is_manual: bool = False,
@@ -5212,7 +4880,7 @@ def build_daily_email_content(
     header_cid: str = "",
     calendar_events: list[dict] | None = None,
 ) -> tuple[str, str, str]:
-    """生成暖纸刊物风每日邮件（支持 CID 头图、Markdown 渲染、分层记录/日程/日历/节假、剔除一切元信息与空占位，零 Emoji）"""
+    """生成暖纸刊物风每日邮件（支持 CID 头图、分层日程倒计时/Google 日历时间线/节假、剔除一切元信息与空占位，零 Emoji）"""
     wd_en = WEEKDAY_EN[now.weekday()]
     date_pill = f"{now.strftime('%m.%d')} {wd_en}"
     subject = date_pill
@@ -5225,15 +4893,6 @@ def build_daily_email_content(
 
     # ---- 纯文本正文 ----
     txt_lines: list[str] = [date_pill]
-    if notes:
-        txt_lines.extend(["", "记录"])
-        for item in notes:
-            hm = item.get("time_hm") or "--:--"
-            body_lines = (item.get("content") or "").splitlines() or [""]
-            txt_lines.append(f"{hm}  {body_lines[0]}")
-            for extra_ln in body_lines[1:]:
-                txt_lines.append(f"       {extra_ln}")
-
     if upcoming_targets:
         txt_lines.extend(["", "日程"])
         for t in upcoming_targets:
@@ -5277,28 +4936,6 @@ def build_daily_email_content(
             'style="display:block;width:100%;max-width:100%;height:auto;border:0;'
             'outline:none;text-decoration:none;">'
             '</td></tr>'
-        )
-
-    notes_section_html = ""
-    if notes:
-        note_blocks: list[str] = []
-        for idx_i, item in enumerate(notes):
-            hm = html.escape(item.get("time_hm") or "--:--")
-            content_html = render_note_markdown_html(item.get("content") or "")
-            sep_css = "border-top:1px solid #f0ebe2;padding-top:16px;margin-top:16px;" if idx_i > 0 else ""
-            note_blocks.append(
-                f'<div style="{sep_css}">'
-                '<div style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
-                f'font-size:11.5px;letter-spacing:0.06em;color:#9a9085;margin-bottom:6px;">{hm}</div>'
-                f'<div>{content_html}</div>'
-                '</div>'
-            )
-        notes_section_html = (
-            '<tr><td style="padding:24px 28px 26px;background:#ffffff;border-bottom:1px solid #efeae0;">'
-            '<div style="font-size:11px;font-weight:600;letter-spacing:0.14em;color:#8b8176;'
-            'margin-bottom:14px;">记录</div>'
-            + "".join(note_blocks)
-            + '</td></tr>'
         )
 
     sched_section_html = ""
@@ -5367,60 +5004,11 @@ def build_daily_email_content(
             + '</table></td></tr>'
         )
 
-    calendar_section_html = ""
-    if cal_list:
-        cal_rows: list[str] = []
-        for idx_c, ev in enumerate(cal_list):
-            c_badge, c_meta, c_urgent = _format_calendar_event_display(
-                ev, now, show_calendar_name=show_cal_name
-            )
-            c_badge_bg = "#c45d3e" if c_urgent else "#f4efe6"
-            c_badge_fg = "#ffffff" if c_urgent else "#5c544b"
-            meta_pieces = c_meta.split("  ")
-            date_part = html.escape(meta_pieces[0]) if meta_pieces else ""
-            rest_parts = [p for p in meta_pieces[1:] if p]
-            c_meta_html = (
-                f'<span style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;">'
-                f'{date_part}</span>'
-            )
-            if rest_parts:
-                c_meta_html += (
-                    f'&nbsp;&nbsp;<span style="color:#6d6359;">{html.escape("  ".join(rest_parts))}</span>'
-                )
-            c_border = "border-top:1px solid #f0ebe2;" if idx_c > 0 else ""
-            c_pad = "padding:13px 0 0;" if idx_c == len(cal_list) - 1 and idx_c > 0 else (
-                "padding:0 0 13px;" if idx_c == 0 and len(cal_list) > 1 else (
-                    "padding:0;" if len(cal_list) == 1 else "padding:13px 0;"
-                )
-            )
-            cal_rows.append(
-                '<tr>'
-                f'<td style="{c_pad}{c_border}">'
-                '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
-                'style="border-collapse:collapse;"><tr>'
-                '<td style="vertical-align:baseline;padding-right:12px;">'
-                f'<span style="font-size:15px;font-weight:600;color:#1f1b17;line-height:1.45;">'
-                f'{html.escape(ev["title"])}</span></td>'
-                '<td style="vertical-align:baseline;text-align:right;white-space:nowrap;">'
-                f'<span style="display:inline-block;padding:2px 10px;border-radius:999px;'
-                f'background:{c_badge_bg};color:{c_badge_fg};'
-                'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
-                f'font-size:12px;font-weight:500;line-height:1.5;">'
-                f'{html.escape(c_badge)}</span></td>'
-                '</tr></table>'
-                f'<div style="margin-top:4px;font-size:12.5px;color:#8b8176;line-height:1.5;">'
-                f'{c_meta_html}</div>'
-                '</td></tr>'
-            )
-        calendar_section_html = (
-            '<tr><td style="padding:24px 28px 26px;background:#ffffff;border-bottom:1px solid #efeae0;">'
-            '<div style="font-size:11px;font-weight:600;letter-spacing:0.14em;color:#8b8176;'
-            'margin-bottom:14px;">日历</div>'
-            '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
-            'style="border-collapse:collapse;">'
-            + "".join(cal_rows)
-            + '</table></td></tr>'
-        )
+    calendar_section_html = build_calendar_daygrid_html(
+        cal_list,
+        now=now,
+        show_cal_name=show_cal_name,
+    )
 
     holiday_rows: list[str] = []
     for idx_h, (h_name, h_days, h_date) in enumerate(holidays_list):
@@ -5481,7 +5069,6 @@ def build_daily_email_content(
         '<div style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
         f'font-size:12.5px;font-weight:600;letter-spacing:0.14em;color:#5c544b;">{date_pill}</div>'
         '</td></tr>'
-        f"{notes_section_html}"
         f"{sched_section_html}"
         f"{calendar_section_html}"
         f"{holiday_section_html}"
@@ -5584,26 +5171,12 @@ async def _send_email_resend(
 
 
 async def send_daily_email_briefing(
-    note_date: date | None = None,
     now: datetime | None = None,
     is_manual: bool = False,
     client: httpx.AsyncClient | None = None,
-    note_window: tuple[datetime, datetime] | None = None,
 ) -> dict:
-    """汇总指定时间窗口或指定日期的日常记录 + 今日日程与节假，并通过已配置的通道发送邮件"""
+    """汇总今日日程倒计时 + Google 日历未来 24 小时时间线 + 节假，并通过已配置通道发送每日邮件"""
     cur_now = now or datetime.now(TIMEZONE)
-    if note_window is not None:
-        win_start, win_end = note_window
-        target_note_date = win_start.date()
-        range_label = f"{win_start.strftime('%m-%d %H:%M')}~{win_end.strftime('%m-%d %H:%M')}"
-    elif note_date is not None:
-        win_start = win_end = None
-        target_note_date = note_date
-        range_label = target_note_date.strftime("%Y-%m-%d")
-    else:
-        win_start, win_end = get_daily_mail_window(cur_now)
-        target_note_date = win_start.date()
-        range_label = f"{win_start.strftime('%m-%d %H:%M')}~{win_end.strftime('%m-%d %H:%M')}"
 
     ok_cfg, cfg_err = is_mail_configured()
     if not ok_cfg:
@@ -5611,19 +5184,14 @@ async def send_daily_email_briefing(
             "ok": False,
             "provider": "",
             "subject": "",
-            "note_count": 0,
             "target_count": 0,
-            "note_date": range_label,
+            "calendar_count": 0,
             "error": cfg_err,
         }
 
     provider = get_active_mail_provider()
     mail_from = get_effective_mail_from(provider)
     recipients = get_mail_recipients()
-    if win_start is not None and win_end is not None:
-        notes = list_daily_notes_in_window(win_start, win_end)
-    else:
-        notes = list_daily_notes(target_note_date)
     upcoming_targets = get_upcoming_targets(now=cur_now)
     upcoming_holidays = get_upcoming_holidays(cur_now.date(), limit=3)
     calendar_events, cal_errors = await fetch_upcoming_calendar_events(
@@ -5640,8 +5208,6 @@ async def send_daily_email_briefing(
 
     subject, text_body, html_body = build_daily_email_content(
         now=cur_now,
-        note_date=target_note_date,
-        notes=notes,
         upcoming_targets=upcoming_targets,
         holiday_info=upcoming_holidays[0],
         is_manual=is_manual,
@@ -5688,10 +5254,8 @@ async def send_daily_email_briefing(
             "ok": False,
             "provider": provider,
             "subject": subject,
-            "note_count": len(notes),
             "target_count": len(upcoming_targets),
             "calendar_count": len(calendar_events),
-            "note_date": range_label,
             "error": err_str,
         }
 
@@ -5700,10 +5264,8 @@ async def send_daily_email_briefing(
         "ok": True,
         "provider": provider,
         "subject": subject,
-        "note_count": len(notes),
         "target_count": len(upcoming_targets),
         "calendar_count": len(calendar_events),
-        "note_date": range_label,
         "error": "",
     }
 
@@ -5717,7 +5279,7 @@ def build_mail_status_html(now: datetime | None = None) -> str:
     mail_from = get_effective_mail_from(provider) if provider else (MAIL_FROM or "未填写")
     last_sent = get_setting("last_daily_mail_at", "尚未发送") or "尚未发送"
     sched_str = (
-        f"每天 {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d}（汇总近 24 小时记录 + 今日日程）"
+        f"每天 {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d}（汇总日程倒计时 + Google 日历未来 24h 时间线 + 节假）"
         if is_daily_mail_schedule_enabled()
         else "已关闭定时发送"
     )
@@ -5727,10 +5289,7 @@ def build_mail_status_html(now: datetime | None = None) -> str:
         else ("Resend API" if provider == "resend" else "未配置")
     )
     status_line = "已就绪" if ok_cfg else f"未就绪（{cfg_err}）"
-    today_cnt = count_daily_notes(cur_now.date())
-    yest_cnt = count_daily_notes(cur_now.date() - timedelta(days=1))
-    next_win = get_next_daily_mail_window(cur_now)
-    next_cycle_cnt = count_daily_notes_in_window(*next_win)
+    upcoming_cnt = len(get_upcoming_targets(now=cur_now))
     cal_sources = list_calendar_sources_indexed()
     cal_summary = (
         f"已绑定 {len(cal_sources)} 个（" + " ".join(s["label"] for s in cal_sources[:3]) + "）"
@@ -5739,92 +5298,40 @@ def build_mail_status_html(now: datetime | None = None) -> str:
     )
 
     return (
-        "<b>每日邮件配置状态</b>\n\n"
+        "<b>每日邮件与日历状态</b>\n\n"
         "<blockquote>"
         f"• 状态：{html.escape(status_line)}\n"
         f"• 发信通道：{html.escape(prov_label)}\n"
         f"• 发件地址：<code>{html.escape(mail_from)}</code>\n"
         f"• 收件地址：<code>{html.escape(masked_to)}</code>\n"
         f"• 定时计划：{html.escape(sched_str)}\n"
+        f"• 进行中日程：{upcoming_cnt} 项\n"
         f"• Google 日历：{html.escape(cal_summary)}\n"
-        f"• 记录统计：今日 {today_cnt} 条  昨日 {yest_cnt} 条  下期定时 {next_cycle_cnt} 条\n"
         f"• 最近发送：<code>{html.escape(last_sent)}</code>"
         "</blockquote>\n\n"
         "绑定/更换收件邮箱：<code>/mail 你的邮箱地址</code>（解绑：<code>/mail off</code>）\n"
-        "管理 Google 日历：<code>/cal</code> · 立即发信：<code>/mail</code>（当前/今日）"
+        "管理 Google 日历：<code>/cal</code>  立即发信：<code>/mail</code>"
     )
 
 
-def build_notes_panel(
-    mode: str = "today",
-    now: datetime | None = None,
-) -> tuple[str, InlineKeyboardMarkup]:
-    cur_now = now or datetime.now(TIMEZONE)
-    today = cur_now.date()
-    target_d = resolve_note_date_token(mode, today=today) or today
-    notes = list_daily_notes(target_d)
-    wd_en = WEEKDAY_EN[target_d.weekday()]
-    date_label = f"{target_d.strftime('%m.%d')} {wd_en}"
-
-    if target_d == today:
-        title_txt = f"今日记录 · {date_label}"
-        switch_btn = InlineKeyboardButton("查看昨日记录", callback_data="p:notes:yesterday")
-        cur_mode = "today"
-    elif target_d == today - timedelta(days=1):
-        title_txt = f"昨日记录 · {date_label}"
-        switch_btn = InlineKeyboardButton("查看今日记录", callback_data="p:notes:today")
-        cur_mode = "yesterday"
-    else:
-        title_txt = f"日常记录 · {date_label}"
-        switch_btn = InlineKeyboardButton("查看今日记录", callback_data="p:notes:today")
-        cur_mode = target_d.strftime("%Y-%m-%d")
-
-    lines = [f"<b>{html.escape(title_txt)}</b>", ""]
-    if notes:
-        block: list[str] = []
-        for item in notes:
-            hm = html.escape(item["time_hm"] or "--:--")
-            body = html.escape(item["content"])
-            block.append(f"{item['idx']}. <code>{hm}</code>  {body}")
-        lines.append("<blockquote>" + "\n".join(block) + "</blockquote>")
-    else:
-        lines.append("<blockquote><i>该日期暂无日常记录。</i></blockquote>")
-
-    ok_cfg, _ = is_mail_configured()
-    mail_hint = (
-        f"每日 {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d} 自动汇总近 24 小时记录与今日日程发至邮箱（支持 Markdown）。"
-        if ok_cfg
-        else "尚未绑定收件邮箱：发送 <code>/mail 你的邮箱地址</code> 或点下方按钮即可绑定。"
-    )
-    lines.extend(
-        [
-            "",
-            f"{mail_hint}",
-            "快速记录：<code>/note 内容</code> · 删除：<code>/delnote 序号</code>",
-        ]
-    )
-
+def build_mail_panel(now: datetime | None = None) -> tuple[str, InlineKeyboardMarkup]:
+    """控制中心「邮件与日历」管理页"""
+    text = build_mail_status_html(now=now)
+    cal_cnt = count_calendar_sources()
     kb = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("新增日常记录", callback_data="i:add_note"),
-                switch_btn,
-            ],
-            [
-                InlineKeyboardButton("发今日邮件", callback_data="a:mail:today"),
-                InlineKeyboardButton("发今早汇总", callback_data="a:mail:morning"),
+                InlineKeyboardButton("立即发送邮件", callback_data="a:mail:now"),
+                InlineKeyboardButton(f"Google 日历 ({cal_cnt})", callback_data="p:cal"),
             ],
             [
                 InlineKeyboardButton("设置收件邮箱", callback_data="i:bind_mail_to"),
-                InlineKeyboardButton(f"Google 日历 ({count_calendar_sources()})", callback_data="p:cal"),
+                InlineKeyboardButton("刷新状态", callback_data="p:mail"),
             ],
-            [
-                InlineKeyboardButton("刷新列表", callback_data=f"p:notes:{cur_mode}"),
-                InlineKeyboardButton("返回控制中心", callback_data="p:home"),
-            ],
+            [InlineKeyboardButton("返回控制中心", callback_data="p:home")],
         ]
     )
-    return "\n".join(lines), kb
+    return text, kb
 
 
 # ==================== 鉴权校验 ====================
@@ -5863,12 +5370,9 @@ HELP_TEXT = (
     "• <code>/del &lt;序号/区间/名称...&gt;</code> - 支持批量移除（如 <code>/del 3 5</code>、<code>/del 10-12</code> 或 <code>/del 源名</code>）\n"
     "• <code>/export</code> - 导出标准 .opml 订阅文件\n"
     "• <b>直接发送 .opml 文件</b> - 并发探测连通性并批量导入\n\n"
-    f"<b>五、 日常记录、Google 日历与每日邮件（每天 {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d} 自动送达）</b>\n"
-    "• <code>/note &lt;内容&gt;</code> - 随时记录日常信息（支持多行与 Markdown，带时间戳存档）\n"
-    "• <code>/notes [yesterday|日期]</code> - 查看今日、昨日或指定日期的日常记录\n"
-    "• <code>/delnote [yesterday] &lt;序号/区间/all&gt;</code> - 删除指定日常记录\n"
-    "• <code>/cal [add|del]</code> - 绑定/管理 Google 日历（私有 iCal 链接），未来 24 小时日程自动展示在邮件倒计时下方\n"
-    "• <code>/mail [邮箱地址|off|morning|today|yesterday|status]</code> - 绑定收件邮箱、手动发信或查看状态\n\n"
+    f"<b>五、 Google 日历与每日邮件（每天 {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d} 自动送达）</b>\n"
+    "• <code>/cal [add|del]</code> - 绑定/管理 Google 日历（私有 iCal 链接），未来 24 小时日程以时间线展示在邮件倒计时下方\n"
+    "• <code>/mail [邮箱地址|off|status]</code> - 绑定收件邮箱、立即发信或查看邮件与日历状态\n\n"
     "<b>六、 日程倒数看板</b>\n"
     "• <code>/targets</code> - 查看进行中的日程倒数（精确到天与小时，提前 24h 自动提醒）\n"
     "• <code>/alltargets</code> - 一键查看全部已过期历史日程（倒序归档并显示已过时长）\n"
@@ -5879,7 +5383,7 @@ HELP_TEXT = (
     "• <code>/blocklist</code> - 查看当前屏蔽规则列表\n"
     "• <code>/block &lt;源序号/名称/*&gt; &lt;词...&gt;</code> - 添加屏蔽词并追溯清理历史缓存\n"
     "• <code>/unblock &lt;规则序号/区间...&gt;</code> 或 <code>/unblock &lt;源&gt; &lt;词&gt;</code> - 批量解除屏蔽\n\n"
-    f"<i>每日 {MORNING_DIGEST_HOUR:02d}:{MORNING_DIGEST_MINUTE:02d} 送达早报，{DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d} 邮件汇总近 24 小时记录与今日日程，全天静默采集，每晚 {EVENING_DIGEST_HOUR:02d}:{EVENING_DIGEST_MINUTE:02d} 准时送达晚报。</i>"
+    f"<i>每日 {MORNING_DIGEST_HOUR:02d}:{MORNING_DIGEST_MINUTE:02d} 送达早报，{DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d} 邮件汇总日程倒数、Google 日历未来 24h 时间线与节假，全天静默采集，每晚 {EVENING_DIGEST_HOUR:02d}:{EVENING_DIGEST_MINUTE:02d} 准时送达晚报。</i>"
 )
 
 
@@ -5889,9 +5393,6 @@ def get_bot_commands() -> list[BotCommand]:
         BotCommand("menu", "控制中心 · 一键管理全部功能"),
         BotCommand("morning", "早报 · 预览今日 06:00 早报"),
         BotCommand("digest", "晚报 · 预览今日 22:00 晚报"),
-        BotCommand("note", "日常 · 记录一条日常信息 (/note 内容)"),
-        BotCommand("notes", "日常 · 查看今日/昨日日常记录"),
-        BotCommand("delnote", "日常 · 删除指定日常记录 (/delnote 序号)"),
         BotCommand("cal", "日历 · 管理 Google 日历与未来 24h 日程"),
         BotCommand("mail", "邮件 · 手动发邮件或查看状态 (/mail)"),
         BotCommand("acm", "竞赛 · 三平台战绩与完整赛程"),
@@ -6013,8 +5514,7 @@ def _collect_system_snapshot(context: ContextTypes.DEFAULT_TYPE | None = None) -
         next_mail += timedelta(days=1)
     next_mail_delta = format_duration_cn((next_mail - now).total_seconds())
     mail_ready, _ = is_mail_configured()
-    notes_today_count = count_daily_notes(now.date())
-    notes_yesterday_count = count_daily_notes(now.date() - timedelta(days=1))
+    calendar_count = count_calendar_sources()
 
     return {
         "now": now,
@@ -6036,8 +5536,7 @@ def _collect_system_snapshot(context: ContextTypes.DEFAULT_TYPE | None = None) -
         "next_mail_delta": next_mail_delta,
         "mail_ready": mail_ready,
         "mail_provider": get_active_mail_provider(),
-        "notes_today_count": notes_today_count,
-        "notes_yesterday_count": notes_yesterday_count,
+        "calendar_count": calendar_count,
         "cf_handle": get_cf_handle(),
         "atcoder_handle": get_atcoder_handle(),
         "leetcode_handle": get_leetcode_handle(),
@@ -6126,7 +5625,7 @@ def build_home_panel(
                 InlineKeyboardButton(f"日程看板 ({len(upcoming)})", callback_data="p:targets"),
             ],
             [
-                InlineKeyboardButton(f"日常记录 ({snap['notes_today_count']})", callback_data="p:notes:today"),
+                InlineKeyboardButton(f"邮件与日历 ({snap['calendar_count']})", callback_data="p:mail"),
                 InlineKeyboardButton(f"屏蔽过滤 ({filter_cnt})", callback_data="p:filters:0"),
             ],
             [
@@ -6788,7 +6287,7 @@ def build_status_text(context: ContextTypes.DEFAULT_TYPE | None = None) -> str:
         f"• 订阅源数：<b>{feed_count}</b> 个（健康 {feed_count - len(unhealthy)} / 异常 {len(unhealthy)}）\n"
         f"• 过去 24h 待发池：<b>{snap['art_24h']}</b> 篇（库内累计 {snap['art_total']} 篇）\n"
         f"• 进行中日程：{len(snap['upcoming'])} 项\n"
-        f"• 日常记录：今日 {snap['notes_today_count']} 条 · 昨日 {snap['notes_yesterday_count']} 条\n"
+        f"• Google 日历：已绑定 {snap['calendar_count']} 个\n"
         f"• 关键词屏蔽规则：{snap['filter_count']} 条\n"
         f"• ACM 竞赛账号：{acm_status}\n"
         f"• 最近轮询：{html.escape(snap['last_poll_at'])}\n"
@@ -7498,164 +6997,12 @@ async def cmd_deltarget(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
-# ==================== 日常记录与邮件指令 ====================
-async def _execute_add_note(message, content: str) -> None:
-    saved = add_daily_note(content)
-    preview = _short_label(saved["content"].replace("\n", " / "), max_len=80)
-    kb = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton("查看今日记录", callback_data="p:notes:today"),
-                InlineKeyboardButton("发送今日邮件", callback_data="a:mail:today"),
-            ]
-        ]
-    )
-    await message.reply_text(
-        f"已记下（今日第 <b>{saved['day_count']}</b> 条 · <code>{saved['time_hm']}</code>）\n\n"
-        f"<blockquote>{html.escape(preview)}</blockquote>",
-        parse_mode=ParseMode.HTML,
-        reply_markup=kb,
-    )
-
-
-async def cmd_note(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await auth_check(update):
-        return
-    _clear_pending(context)
-    body = extract_note_command_body(update.effective_message.text or "")
-    if not body:
-        _set_pending(context, "add_note")
-        kb = InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton("查看今日记录", callback_data="p:notes:today"),
-                    InlineKeyboardButton("取消输入", callback_data="i:cancel:notes"),
-                ]
-            ]
-        )
-        await update.effective_message.reply_text(
-            "<b>新增日常记录</b>\n\n"
-            "请直接发送下一条消息作为今日记录（支持多行），或使用 <code>/note 内容</code> 直接记录。\n"
-            "5 分钟内有效。",
-            parse_mode=ParseMode.HTML,
-            reply_markup=kb,
-        )
-        return
-    await _execute_add_note(update.effective_message, body)
-
-
-async def cmd_notes(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await auth_check(update):
-        return
-    _clear_pending(context)
-    mode = context.args[0].strip() if context.args else "today"
-    if context.args and resolve_note_date_token(mode) is None:
-        await update.effective_message.reply_text(
-            "日期参数无效，支持：<code>/notes</code>、<code>/notes yesterday</code> 或 <code>/notes 2026-12-04</code>",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-    text, kb = build_notes_panel(mode)
-    await update.effective_message.reply_text(
-        text,
-        parse_mode=ParseMode.HTML,
-        reply_markup=kb,
-    )
-
-
-async def cmd_delnote(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await auth_check(update):
-        return
-    _clear_pending(context)
-    tokens = _tokenize_batch_args(update.effective_message.text or "", "delnote")
-    if not tokens:
-        await update.effective_message.reply_text(
-            "请指定要删除的序号（如 <code>/delnote 1</code>、<code>/delnote 1-3</code>、<code>/delnote all</code>，或删昨日 <code>/delnote yesterday 1</code>）。",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    today = datetime.now(TIMEZONE).date()
-    target_d = today
-    first_low = tokens[0].lower()
-    if (
-        len(tokens) >= 2
-        and first_low not in ("all", "全部")
-        and _parse_range_or_int(tokens[0]) is None
-    ):
-        parsed_d = resolve_note_date_token(tokens[0], today=today)
-        if parsed_d is not None:
-            target_d = parsed_d
-            tokens = tokens[1:]
-
-    if len(tokens) == 1 and tokens[0].lower() in ("all", "全部", "*"):
-        cnt = clear_daily_notes(target_d)
-        await update.effective_message.reply_text(
-            f"已清空 <code>{target_d.strftime('%Y-%m-%d')}</code> 的日常记录（共 {cnt} 条）。",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    indices: list[int] = []
-    bad_tokens: list[str] = []
-    for tok in tokens:
-        parsed_rng = _parse_range_or_int(tok)
-        if parsed_rng is None:
-            bad_tokens.append(tok)
-        else:
-            indices.extend(parsed_rng)
-
-    if not indices:
-        await update.effective_message.reply_text(
-            f"未识别到有效序号：<code>{html.escape(', '.join(bad_tokens))}</code>，请先发 <code>/notes</code> 核对序号。",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    removed, invalid_idxs = delete_daily_notes_by_indices(target_d, indices)
-    if not removed:
-        await update.effective_message.reply_text(
-            f"<code>{target_d.strftime('%Y-%m-%d')}</code> 没有找到对应序号的记录，请发送 <code>/notes</code> 查看。",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    lines = [f"已删除 <code>{target_d.strftime('%Y-%m-%d')}</code> 的 <b>{len(removed)}</b> 条记录："]
-    for item in removed:
-        lines.append(
-            f"• <code>{item['time_hm']}</code>  {html.escape(_short_label(item['content'], max_len=40))}"
-        )
-    if invalid_idxs:
-        lines.append(f"\n未找到跳过序号：<code>{', '.join(str(x) for x in invalid_idxs)}</code>")
-    await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
-
-
+# ==================== 每日邮件指令 ====================
 async def _run_manual_mail_send(
     message,
     context: ContextTypes.DEFAULT_TYPE,
-    mode: str = "auto",
 ) -> None:
     now = datetime.now(TIMEZONE)
-    mode_low = (mode or "auto").strip().lower()
-    note_window: tuple[datetime, datetime] | None = None
-    target_d: date | None = None
-
-    if mode_low in ("morning", "cycle", "24h", "今早", "晨间", "近24小时"):
-        note_window = get_daily_mail_window(now)
-    elif mode_low == "auto":
-        win_start, win_end = get_daily_mail_window(now)
-        if now < win_end:
-            note_window = (win_start, win_end)
-        else:
-            target_d = now.date()
-    else:
-        target_d = resolve_note_date_token(mode_low, today=now.date())
-        if target_d is None:
-            await message.reply_text(
-                "日期参数无效，请使用：<code>/mail</code>（当前/今日）、<code>/mail morning</code>（今早 24h 窗口）、<code>/mail yesterday</code>、<code>/mail 2026-12-04</code> 或 <code>/mail status</code>",
-                parse_mode=ParseMode.HTML,
-            )
-            return
 
     ok_cfg, cfg_err = is_mail_configured()
     if not ok_cfg:
@@ -7670,13 +7017,11 @@ async def _run_manual_mail_send(
         )
         return
 
-    status_msg = await message.reply_text("正在整理日常记录与日程并发送邮件...")
+    status_msg = await message.reply_text("正在整理日程倒计时、日历时间线与节假并发送邮件...")
     result = await send_daily_email_briefing(
-        note_date=target_d,
         now=now,
         is_manual=True,
         client=get_http_client(context),
-        note_window=note_window,
     )
     if result["ok"]:
         recipients = ", ".join(mask_email_address(a) for a in get_mail_recipients())
@@ -7688,7 +7033,7 @@ async def _run_manual_mail_send(
             f"• 主题：{html.escape(result['subject'])}\n"
             f"• 通道：{result['provider'].upper()}\n"
             f"• 收件：<code>{html.escape(recipients)}</code>\n"
-            f"• 内容：{result['note_date']} 日常记录 {result['note_count']} 条 + 日程 {result['target_count']} 项{cal_part}与节假"
+            f"• 内容：日程 {result['target_count']} 项{cal_part} + 节假"
             "</blockquote>",
             parse_mode=ParseMode.HTML,
         )
@@ -7721,8 +7066,8 @@ async def _execute_bind_mail_to(message, raw_addr: str) -> None:
     kb = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("立即发测试邮件", callback_data="a:mail:today"),
-                InlineKeyboardButton("查看日常记录", callback_data="p:notes:today"),
+                InlineKeyboardButton("立即发测试邮件", callback_data="a:mail:now"),
+                InlineKeyboardButton("管理 Google 日历", callback_data="p:cal"),
             ],
             [InlineKeyboardButton("更换收件邮箱", callback_data="i:bind_mail_to")],
         ]
@@ -7730,7 +7075,7 @@ async def _execute_bind_mail_to(message, raw_addr: str) -> None:
     await message.reply_text(
         "<b>收件邮箱已绑定</b>\n\n"
         f"<blockquote>• 收件地址：<code>{html.escape(masked)}</code>\n"
-        f"• 定时计划：每天 {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d} 自动汇总近 24 小时记录与今日日程</blockquote>\n\n"
+        f"• 定时计划：每天 {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d} 自动汇总日程倒计时、日历时间线与节假</blockquote>\n\n"
         "现在就可以点下方按钮或发送 <code>/mail</code> 实测收信。",
         parse_mode=ParseMode.HTML,
         reply_markup=kb,
@@ -7743,22 +7088,15 @@ async def cmd_mail(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _clear_pending(context)
     args = context.args or []
     if not args:
-        await _run_manual_mail_send(update.effective_message, context, mode="auto")
+        await _run_manual_mail_send(update.effective_message, context)
         return
 
     first = args[0].strip()
     first_low = first.lower()
     if first_low in ("status", "info", "config", "状态"):
-        kb = InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton("设置收件邮箱", callback_data="i:bind_mail_to"),
-                    InlineKeyboardButton("发今日测试邮件", callback_data="a:mail:today"),
-                ]
-            ]
-        )
+        text, kb = build_mail_panel()
         await update.effective_message.reply_text(
-            build_mail_status_html(),
+            text,
             parse_mode=ParseMode.HTML,
             reply_markup=kb,
         )
@@ -7773,7 +7111,7 @@ async def cmd_mail(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not rest:
             _set_pending(context, "bind_mail_to")
             kb = InlineKeyboardMarkup(
-                [[InlineKeyboardButton("取消并返回", callback_data="i:cancel:notes")]]
+                [[InlineKeyboardButton("取消并返回", callback_data="i:cancel:mail")]]
             )
             await update.effective_message.reply_text(
                 "<b>设置收件邮箱</b>\n\n"
@@ -7790,7 +7128,14 @@ async def cmd_mail(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _execute_bind_mail_to(update.effective_message, " ".join(args))
         return
 
-    await _run_manual_mail_send(update.effective_message, context, mode=first_low)
+    if first_low in ("now", "send", "today", "morning", "立即", "发送"):
+        await _run_manual_mail_send(update.effective_message, context)
+        return
+
+    await update.effective_message.reply_text(
+        "用法：<code>/mail</code>（立即发送今日邮件）、<code>/mail status</code>（查看状态）、<code>/mail 邮箱地址</code>（绑定）或 <code>/mail off</code>（解绑）。",
+        parse_mode=ParseMode.HTML,
+    )
 
 
 # ==================== Google 日历管理指令 ====================
@@ -7858,7 +7203,7 @@ async def _execute_add_calendar(
         [
             [
                 InlineKeyboardButton("查看日历管理", callback_data="p:cal"),
-                InlineKeyboardButton("立即发测试邮件", callback_data="a:mail:today"),
+                InlineKeyboardButton("立即发测试邮件", callback_data="a:mail:now"),
             ]
         ]
     )
@@ -8393,11 +7738,6 @@ async def handle_pending_text_input(update: Update, context: ContextTypes.DEFAUL
         await _execute_bind_leetcode(update.effective_message, context, handle_in)
         return
 
-    if action_type == "add_note":
-        _clear_pending(context)
-        await _execute_add_note(update.effective_message, raw_text)
-        return
-
     if action_type == "bind_mail_to":
         clean_low = raw_text.strip().lower()
         if clean_low in ("off", "unbind", "clear", "解绑", "none"):
@@ -8407,7 +7747,7 @@ async def handle_pending_text_input(update: Update, context: ContextTypes.DEFAUL
         valid, invalid = parse_mail_recipients_input(raw_text)
         if not valid or invalid:
             cancel_kb = InlineKeyboardMarkup(
-                [[InlineKeyboardButton("取消并返回", callback_data="i:cancel:notes")]]
+                [[InlineKeyboardButton("取消并返回", callback_data="i:cancel:mail")]]
             )
             await update.effective_message.reply_text(
                 "邮箱格式有误，请重新发送有效邮箱地址（如 <code>you@example.com</code>），或发送 <code>off</code> 解绑：",
@@ -8516,9 +7856,9 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         await _edit_panel(query, text, kb)
         return
 
-    if len(parts) == 3 and parts[0] == "p" and parts[1] == "notes":
+    if data == "p:mail":
         _clear_pending(context)
-        text, kb = build_notes_panel(parts[2])
+        text, kb = build_mail_panel()
         await _edit_panel(query, text, kb)
         return
 
@@ -8720,19 +8060,6 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         await _edit_panel(query, text, kb)
         return
 
-    if data == "i:add_note":
-        _set_pending(context, "add_note")
-        text = (
-            "<b>新增日常记录</b>\n\n"
-            "请直接发送要记录的内容（支持多行），发送后将附带当前北京时间存入今日记录。\n\n"
-            "5 分钟内有效。"
-        )
-        kb = InlineKeyboardMarkup(
-            [[InlineKeyboardButton("取消并返回日常记录", callback_data="i:cancel:notes")]]
-        )
-        await _edit_panel(query, text, kb)
-        return
-
     if data == "i:bind_mail_to":
         _set_pending(context, "bind_mail_to")
         cur_recs = get_mail_recipients()
@@ -8750,7 +8077,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             "5 分钟内有效。"
         )
         kb = InlineKeyboardMarkup(
-            [[InlineKeyboardButton("取消并返回日常记录", callback_data="i:cancel:notes")]]
+            [[InlineKeyboardButton("取消并返回邮件与日历", callback_data="i:cancel:mail")]]
         )
         await _edit_panel(query, text, kb)
         return
@@ -8851,8 +8178,8 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             text, kb = build_feeds_panel(0)
         elif target == "targets":
             text, kb = build_targets_panel()
-        elif target == "notes":
-            text, kb = build_notes_panel("today")
+        elif target == "mail":
+            text, kb = build_mail_panel()
         elif target == "cal":
             text, kb = build_calendar_panel_sync(events=None)
         elif target == "filters":
@@ -8907,10 +8234,10 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         await _run_morning_preview(update, context)
         return
 
-    if len(parts) == 3 and parts[0] == "a" and parts[1] == "mail" and parts[2] in ("today", "yesterday", "morning", "auto"):
+    if len(parts) == 3 and parts[0] == "a" and parts[1] == "mail" and parts[2] in ("now", "today", "auto"):
         _clear_pending(context)
         await query.answer("正在发送邮件...")
-        await _run_manual_mail_send(query.message, context, mode=parts[2])
+        await _run_manual_mail_send(query.message, context)
         return
 
     # ---- 即时执行类动作 ----
@@ -11701,7 +11028,7 @@ async def job_morning_digest(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def job_daily_email(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """每日固定时间（默认 08:00）汇总近 24 小时日常记录（含凌晨记录）+ 今日日程与节假并发送邮件"""
+    """每日固定时间（默认 08:00）汇总今日日程倒计时 + Google 日历未来 24 小时时间线 + 节假并发送邮件"""
     if not is_daily_mail_schedule_enabled():
         return
     ok_cfg, cfg_err = is_mail_configured()
@@ -11709,21 +11036,18 @@ async def job_daily_email(context: ContextTypes.DEFAULT_TYPE) -> None:
         logger.info("跳过定时每日邮件：%s", cfg_err)
         return
     now = datetime.now(TIMEZONE)
-    mail_window = get_daily_mail_window(now)
     result = await send_daily_email_briefing(
-        note_window=mail_window,
         now=now,
         is_manual=False,
         client=get_http_client(context),
     )
     if result["ok"]:
         logger.info(
-            "定时每日邮件发送成功 (%s): %s（%s 记录 %d 条，日程 %d 项）",
+            "定时每日邮件发送成功 (%s): %s（日程 %d 项，日历 %d 项）",
             result["provider"],
             result["subject"],
-            result["note_date"],
-            result["note_count"],
             result["target_count"],
+            result["calendar_count"],
         )
     else:
         logger.warning("定时每日邮件发送失败: %s", result["error"])
@@ -11733,7 +11057,7 @@ async def job_daily_email(context: ContextTypes.DEFAULT_TYPE) -> None:
                 text=(
                     "<b>每日定时邮件发送失败</b>\n\n"
                     f"原因：<code>{html.escape(result['error'])}</code>\n"
-                    "可稍后发送 <code>/mail morning</code> 手动补发。"
+                    "可稍后发送 <code>/mail</code> 手动补发。"
                 ),
                 parse_mode=ParseMode.HTML,
             )
@@ -12363,10 +11687,7 @@ def main() -> None:
     app.add_handler(CommandHandler("alltargets", cmd_alltargets))
     app.add_handler(CommandHandler("deltarget", cmd_deltarget))
 
-    # 日常记录、Google 日历与每日邮件指令
-    app.add_handler(CommandHandler("note", cmd_note))
-    app.add_handler(CommandHandler("notes", cmd_notes))
-    app.add_handler(CommandHandler("delnote", cmd_delnote))
+    # Google 日历与每日邮件指令
     app.add_handler(CommandHandler("cal", cmd_cal))
     app.add_handler(CommandHandler("calendar", cmd_cal))
     app.add_handler(CommandHandler("mail", cmd_mail))
