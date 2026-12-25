@@ -4295,9 +4295,9 @@ def build_daily_email_content(
     header_banner_html = ""
     if header_cid:
         header_banner_html = (
-            '<tr><td style="padding:0;background:#f6f2e9;border-bottom:1px solid #efeae0;">'
+            '<tr><td style="padding:0;background:#1c1a17;color:#f2eee4;border-bottom:1px solid #efeae0;">'
             f'<img src="cid:{html.escape(header_cid)}" '
-            'alt="Attention is not free, you have to pay" '
+            'alt="You become what you practice." '
             'style="display:block;width:100%;max-width:100%;height:auto;border:0;'
             'outline:none;text-decoration:none;">'
             '</td></tr>'
