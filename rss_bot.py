@@ -23,6 +23,7 @@ import datetime as dt_module
 import gc
 import html
 import io
+import ipaddress
 import json
 import logging
 import math
@@ -44,8 +45,13 @@ from email.message import EmailMessage
 from email.utils import formatdate, make_msgid, parseaddr
 from logging.handlers import RotatingFileHandler
 from types import SimpleNamespace
-from urllib.parse import urlparse
+from urllib.parse import quote, unquote, urlparse
 from zoneinfo import ZoneInfo
+
+try:
+    from dateutil.rrule import rrulestr as _dateutil_rrulestr
+except ImportError:
+    _dateutil_rrulestr = None
 
 import feedparser
 import httpx
@@ -436,6 +442,16 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT
+            );
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS calendar_sources (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                label TEXT NOT NULL,
+                ics_url TEXT UNIQUE NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
             """
         )
@@ -4217,6 +4233,952 @@ def render_note_markdown_html(raw: str, _depth: int = 0) -> str:
     return "".join(blocks)
 
 
+# ==================== Google 日历（私有 iCal / .ics）集成引擎 ====================
+CALENDAR_MAX_BYTES = 5 * 1024 * 1024
+CALENDAR_HTTP_TIMEOUT = 15.0
+CALENDAR_EVENT_MAX_ITEMS = 20
+
+_WINDOWS_TZ_MAP = {
+    "china standard time": "Asia/Shanghai",
+    "taipei standard time": "Asia/Taipei",
+    "singapore standard time": "Asia/Singapore",
+    "tokyo standard time": "Asia/Tokyo",
+    "korea standard time": "Asia/Seoul",
+    "utc": "UTC",
+    "gmt standard time": "Europe/London",
+    "w. europe standard time": "Europe/Berlin",
+    "central europe standard time": "Europe/Prague",
+    "central european standard time": "Europe/Warsaw",
+    "romance standard time": "Europe/Paris",
+    "pacific standard time": "America/Los_Angeles",
+    "mountain standard time": "America/Denver",
+    "central standard time": "America/Chicago",
+    "eastern standard time": "America/New_York",
+    "aus eastern standard time": "Australia/Sydney",
+}
+
+_ICS_SECRET_RE = re.compile(r"(private-)[^/\s?#]+", re.IGNORECASE)
+_ICS_QUERY_SECRET_RE = re.compile(r"([?&](?:key|token|secret|auth|sig|password)=)[^&#\s]+", re.IGNORECASE)
+_ICS_UNESCAPE_RE = re.compile(r"\\([\\,;nN])")
+_ICS_DURATION_RE = re.compile(
+    r"^([+-]?)P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$",
+    re.IGNORECASE,
+)
+
+
+def mask_calendar_url(url: str) -> str:
+    """脱敏隐藏私有 iCal 链接中的密钥片段，绝不在日志或界面回显完整秘密地址"""
+    s = (url or "").strip()
+    if not s:
+        return ""
+    s = _ICS_SECRET_RE.sub(r"\1***", s)
+    s = _ICS_QUERY_SECRET_RE.sub(r"\1***", s)
+    return s
+
+
+def _validate_calendar_https_url(url: str) -> tuple[bool, str]:
+    """校验日历 .ics 链接的 HTTPS 协议与防内网 SSRF 安全规则"""
+    clean = (url or "").strip()
+    if not clean or any(ch.isspace() for ch in clean):
+        return False, "链接格式无效，包含空白字符"
+    try:
+        parsed = urlparse(clean)
+    except Exception:
+        return False, "无法解析链接格式"
+    if parsed.scheme.lower() != "https":
+        return False, "仅支持 https:// 安全链接"
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False, "缺少有效域名"
+    if host in ("localhost", "localhost.localdomain") or host.endswith((".local", ".internal", ".localhost")):
+        return False, "不允许访问本地或内网地址"
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            return False, "不允许访问内网或保留 IP 地址"
+    except ValueError:
+        pass
+    return True, ""
+
+
+def infer_calendar_label(ics_url: str) -> str:
+    """从 Google 日历 .ics 链接自动推断可读名称（如 example@gmail.com）"""
+    try:
+        parsed = urlparse((ics_url or "").strip())
+        parts = [p for p in parsed.path.split("/") if p]
+        if "ical" in parts:
+            idx = parts.index("ical")
+            if idx + 1 < len(parts):
+                cand = unquote(parts[idx + 1]).strip()
+                if cand:
+                    return cand[:64]
+        host = (parsed.hostname or "").strip()
+        if host:
+            return host[:64]
+    except Exception:
+        pass
+    return "Google 日历"
+
+
+def normalize_calendar_input(raw_text: str) -> tuple[str, str, bool, str]:
+    """解析 /cal add 参数，返回 (label, ics_url, is_public_guess, err_msg)"""
+    cleaned = " ".join((raw_text or "").strip().split())
+    if not cleaned:
+        return "", "", False, "请提供 Google 日历的 iCal 秘密地址"
+    tokens = cleaned.split(" ")
+    url_idx = -1
+    for i, tok in enumerate(tokens):
+        low = tok.lower()
+        if low.startswith(("https://", "http://")):
+            url_idx = i
+            break
+    if url_idx >= 0:
+        ics_url = tokens[url_idx].strip()
+        ok, err = _validate_calendar_https_url(ics_url)
+        if not ok:
+            return "", "", False, err
+        label_tokens = tokens[:url_idx] + tokens[url_idx + 1 :]
+        label = " ".join(label_tokens).strip()[:64] or infer_calendar_label(ics_url)
+        return label, ics_url, False, ""
+
+    # 若未给链接而直接给邮箱，尝试构造 Google 公开日历 .ics 并在失败时给出私有链接指引
+    email_idx = -1
+    for i, tok in enumerate(tokens):
+        if "@" in tok and "." in tok.split("@", 1)[-1]:
+            email_idx = i
+            break
+    if email_idx >= 0:
+        email_addr = tokens[email_idx].strip()
+        label_tokens = tokens[:email_idx] + tokens[email_idx + 1 :]
+        label = " ".join(label_tokens).strip()[:64] or email_addr[:64]
+        ics_url = f"https://calendar.google.com/calendar/ical/{quote(email_addr, safe='')}/public/basic.ics"
+        return label, ics_url, True, ""
+
+    return "", "", False, "未识别到有效的 https:// 日历链接或邮箱地址"
+
+
+def list_calendar_sources_indexed(conn: sqlite3.Connection | None = None) -> list[dict]:
+    """按添加顺序返回已绑定日历列表（连续编号 1..N）"""
+    def _query(c: sqlite3.Connection) -> list[dict]:
+        rows = c.execute(
+            "SELECT id, label, ics_url, created_at FROM calendar_sources ORDER BY id ASC"
+        ).fetchall()
+        out: list[dict] = []
+        for idx, r in enumerate(rows, 1):
+            out.append(
+                {
+                    "idx": idx,
+                    "id": int(r["id"]),
+                    "label": r["label"],
+                    "ics_url": r["ics_url"],
+                    "masked_url": mask_calendar_url(r["ics_url"]),
+                    "created_at": r["created_at"],
+                }
+            )
+        return out
+
+    if conn is not None:
+        return _query(conn)
+    with get_db() as c:
+        return _query(c)
+
+
+def count_calendar_sources() -> int:
+    with get_db() as conn:
+        return int(conn.execute("SELECT COUNT(*) FROM calendar_sources").fetchone()[0])
+
+
+def add_or_update_calendar_source(label: str, ics_url: str) -> tuple[bool, dict]:
+    """新增或更新日历源，返回 (is_created, row_dict)"""
+    clean_label = (label or "").strip()[:64] or infer_calendar_label(ics_url)
+    clean_url = (ics_url or "").strip()
+    with get_db() as conn:
+        existing = conn.execute(
+            "SELECT id FROM calendar_sources WHERE ics_url = ?", (clean_url,)
+        ).fetchone()
+        if existing:
+            conn.execute(
+                "UPDATE calendar_sources SET label = ? WHERE id = ?",
+                (clean_label, int(existing["id"])),
+            )
+            conn.commit()
+            created = False
+        else:
+            conn.execute(
+                "INSERT INTO calendar_sources (label, ics_url) VALUES (?, ?)",
+                (clean_label, clean_url),
+            )
+            conn.commit()
+            created = True
+        indexed = list_calendar_sources_indexed(conn)
+    row = next((x for x in indexed if x["ics_url"] == clean_url), indexed[-1])
+    return created, row
+
+
+def delete_calendar_source_by_id(cal_id: int) -> dict | None:
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT id, label, ics_url FROM calendar_sources WHERE id = ?", (cal_id,)
+        ).fetchone()
+        if not row:
+            return None
+        conn.execute("DELETE FROM calendar_sources WHERE id = ?", (cal_id,))
+        conn.commit()
+        return {
+            "id": int(row["id"]),
+            "label": row["label"],
+            "masked_url": mask_calendar_url(row["ics_url"]),
+        }
+
+
+def delete_calendar_sources_by_specs(tokens: list[str]) -> tuple[list[dict], list[str]]:
+    """支持 all / 序号 / 区间(1-3) / 名称 批量删除日历源"""
+    indexed = list_calendar_sources_indexed()
+    if not indexed:
+        return [], tokens
+
+    if len(tokens) == 1 and tokens[0].strip().lower() in ("all", "全部", "*"):
+        with get_db() as conn:
+            conn.execute("DELETE FROM calendar_sources")
+            conn.commit()
+        return indexed, []
+
+    to_delete_ids: list[int] = []
+    seen_ids: set[int] = set()
+    not_found: list[str] = []
+
+    for tok in tokens:
+        t_clean = tok.strip()
+        if not t_clean:
+            continue
+        rng = _parse_range_or_int(t_clean)
+        if rng is not None:
+            matched_any = False
+            for idx_num in rng:
+                hit = next((x for x in indexed if x["idx"] == idx_num), None)
+                if hit:
+                    matched_any = True
+                    if hit["id"] not in seen_ids:
+                        seen_ids.add(hit["id"])
+                        to_delete_ids.append(hit["id"])
+            if not matched_any:
+                not_found.append(t_clean)
+            continue
+        low = t_clean.lower()
+        hits = [x for x in indexed if low in x["label"].lower()]
+        if hits:
+            for h in hits:
+                if h["id"] not in seen_ids:
+                    seen_ids.add(h["id"])
+                    to_delete_ids.append(h["id"])
+        else:
+            not_found.append(t_clean)
+
+    if not to_delete_ids:
+        return [], not_found
+
+    removed = [x for x in indexed if x["id"] in seen_ids]
+    with get_db() as conn:
+        placeholders = ",".join("?" for _ in to_delete_ids)
+        conn.execute(f"DELETE FROM calendar_sources WHERE id IN ({placeholders})", to_delete_ids)
+        conn.commit()
+    return removed, not_found
+
+
+def _ics_unescape(text: str) -> str:
+    if not text:
+        return ""
+
+    def _repl(m: re.Match) -> str:
+        ch = m.group(1)
+        if ch in ("n", "N"):
+            return " "
+        return ch
+
+    return " ".join(_ICS_UNESCAPE_RE.sub(_repl, text).split())
+
+
+def _unfold_ics_lines(raw_text: str) -> list[str]:
+    """按 RFC 5545 展开折行（CRLF/LF 后紧跟空格或 Tab）"""
+    lines = raw_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    unfolded: list[str] = []
+    for ln in lines:
+        if ln.startswith((" ", "\t")) and unfolded:
+            unfolded[-1] += ln[1:]
+        else:
+            unfolded.append(ln)
+    return unfolded
+
+
+def _split_ics_property(line: str) -> tuple[str, dict[str, str], str] | None:
+    """解析单行 RFC 5545 属性：NAME;PARAM=VAL:VALUE"""
+    in_quotes = False
+    colon_idx = -1
+    for i, ch in enumerate(line):
+        if ch == '"':
+            in_quotes = not in_quotes
+        elif ch == ":" and not in_quotes:
+            colon_idx = i
+            break
+    if colon_idx <= 0:
+        return None
+    left = line[:colon_idx]
+    value = line[colon_idx + 1 :]
+
+    # 按引号外的分号切分属性名与参数
+    parts: list[str] = []
+    cur: list[str] = []
+    in_quotes = False
+    for ch in left:
+        if ch == '"':
+            in_quotes = not in_quotes
+            cur.append(ch)
+        elif ch == ";" and not in_quotes:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append("".join(cur))
+
+    name = parts[0].strip().upper()
+    if not name:
+        return None
+    params: dict[str, str] = {}
+    for p in parts[1:]:
+        if "=" in p:
+            k, v = p.split("=", 1)
+            params[k.strip().upper()] = v.strip().strip('"')
+    return name, params, value
+
+
+def _resolve_ics_tz(tzid: str | None, default_tz: ZoneInfo = TIMEZONE) -> ZoneInfo | timezone:
+    raw = (tzid or "").strip().strip('"')
+    if not raw:
+        return default_tz
+    if raw.upper() in ("UTC", "GMT", "Z", "ETC/UTC", "ETC/GMT"):
+        return timezone.utc
+    mapped = _WINDOWS_TZ_MAP.get(raw.lower())
+    cand = mapped or raw
+    try:
+        return ZoneInfo(cand)
+    except Exception:
+        # 兼容带前缀的 TZID（如 /mozilla.org/20050126_1/Asia/Shanghai）
+        if "/" in cand:
+            tail2 = "/".join(cand.split("/")[-2:])
+            try:
+                return ZoneInfo(tail2)
+            except Exception:
+                pass
+        return default_tz
+
+
+def _parse_ics_datetime(
+    raw_val: str,
+    params: dict[str, str],
+    default_tz: ZoneInfo | timezone = TIMEZONE,
+) -> tuple[date | datetime | None, bool, ZoneInfo | timezone]:
+    """解析 ICS 日期/时间戳，返回 (date_or_dt, is_all_day, orig_tz)"""
+    val = (raw_val or "").strip()
+    if not val:
+        return None, False, default_tz
+    val_type = params.get("VALUE", "").upper()
+    if val_type == "DATE" or (len(val) == 8 and val.isdigit()):
+        try:
+            d = date(int(val[0:4]), int(val[4:6]), int(val[6:8]))
+            return d, True, default_tz
+        except Exception:
+            return None, True, default_tz
+
+    is_utc = val.endswith(("Z", "z"))
+    core = val[:-1] if is_utc else val
+    try:
+        dt_naive = datetime.strptime(core, "%Y%m%dT%H%M%S")
+    except ValueError:
+        try:
+            dt_naive = datetime.strptime(core, "%Y%m%dT%H%M")
+        except ValueError:
+            return None, False, default_tz
+
+    if is_utc:
+        return dt_naive.replace(tzinfo=timezone.utc), False, timezone.utc
+    orig_tz = _resolve_ics_tz(params.get("TZID"), default_tz=default_tz)
+    return dt_naive.replace(tzinfo=orig_tz), False, orig_tz
+
+
+def _parse_ics_duration(raw_val: str) -> timedelta | None:
+    m = _ICS_DURATION_RE.match((raw_val or "").strip())
+    if not m:
+        return None
+    sign = -1 if m.group(1) == "-" else 1
+    weeks = int(m.group(2) or 0)
+    days = int(m.group(3) or 0)
+    hours = int(m.group(4) or 0)
+    minutes = int(m.group(5) or 0)
+    seconds = int(m.group(6) or 0)
+    return sign * timedelta(weeks=weeks, days=days, hours=hours, minutes=minutes, seconds=seconds)
+
+
+def _normalize_rrule_until_for_naive(rrule_str: str, target_tz: ZoneInfo | timezone) -> str:
+    """将 RRULE 中的 UNTIL 统一转换为目标时区的无时区本地墙钟格式，避免 dateutil 混用报错"""
+    tokens = [t.strip() for t in rrule_str.split(";") if t.strip()]
+    out: list[str] = []
+    for tok in tokens:
+        if tok.upper().startswith("UNTIL="):
+            uval = tok.split("=", 1)[1].strip()
+            if uval.endswith(("Z", "z")):
+                try:
+                    u_utc = datetime.strptime(uval[:-1], "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc)
+                    u_local = u_utc.astimezone(target_tz).replace(tzinfo=None)
+                    out.append("UNTIL=" + u_local.strftime("%Y%m%dT%H%M%S"))
+                    continue
+                except Exception:
+                    pass
+            elif len(uval) == 8 and uval.isdigit():
+                out.append(f"UNTIL={uval}T235959")
+                continue
+        out.append(tok)
+    return ";".join(out)
+
+
+def _expand_vevent_occurrences(
+    ev: dict,
+    win_start: datetime,
+    win_end: datetime,
+    target_tz: ZoneInfo,
+    overridden_keys: set,
+) -> list[tuple[date | datetime, date | datetime]]:
+    """展开单条或重复 VEVENT 在目标窗口附近的所有有效实例，返回 [(start, end), ...]"""
+    is_all_day = ev["is_all_day"]
+    dtstart = ev["dtstart"]
+    duration = ev["duration"]
+    orig_tz = ev["orig_tz"]
+    rrule_str = ev.get("rrule", "")
+    exdates: set = set(ev.get("exdates") or set()) | overridden_keys
+    rdates: list = ev.get("rdates") or []
+
+    if is_all_day:
+        dur_days = max(1, duration.days if isinstance(duration, timedelta) else 1)
+        search_start_d = win_start.date() - timedelta(days=dur_days + 2)
+        search_end_d = win_end.date() + timedelta(days=2)
+        occ_dates: list[date] = []
+
+        if rrule_str and _dateutil_rrulestr is not None:
+            try:
+                norm_rule = _normalize_rrule_until_for_naive(rrule_str, target_tz)
+                dt0 = datetime(dtstart.year, dtstart.month, dtstart.day, 0, 0)
+                rule = _dateutil_rrulestr(norm_rule, dtstart=dt0)
+                s_dt = datetime(search_start_d.year, search_start_d.month, search_start_d.day, 0, 0)
+                e_dt = datetime(search_end_d.year, search_end_d.month, search_end_d.day, 23, 59, 59)
+                occ_dates.extend(x.date() for x in rule.between(s_dt, e_dt, inc=True))
+            except Exception as exc:
+                logger.warning("解析全天 RRULE 失败，降级为单次事件: %s", exc)
+                occ_dates.append(dtstart)
+        else:
+            occ_dates.append(dtstart)
+
+        for rd in rdates:
+            rd_d = rd.date() if isinstance(rd, datetime) else rd
+            if isinstance(rd_d, date) and search_start_d <= rd_d <= search_end_d:
+                occ_dates.append(rd_d)
+
+        results: list[tuple[date, date]] = []
+        seen_d: set[date] = set()
+        for d in occ_dates:
+            if d in exdates or d in seen_d:
+                continue
+            seen_d.add(d)
+            results.append((d, d + timedelta(days=dur_days)))
+        return results
+
+    # 定时事件
+    dur_td = duration if isinstance(duration, timedelta) and duration >= timedelta(0) else timedelta(0)
+    pad_before = max(dur_td, timedelta(days=1)) + timedelta(hours=2)
+    search_start_utc = (win_start - pad_before).astimezone(timezone.utc)
+    search_end_utc = (win_end + timedelta(days=1)).astimezone(timezone.utc)
+
+    occ_dts: list[datetime] = []
+    if rrule_str and _dateutil_rrulestr is not None:
+        try:
+            # 在事件原时区的无时区墙钟坐标系下展开 RRULE，天然正确处理夏令时跨季偏移
+            dt0_local = dtstart.astimezone(orig_tz).replace(tzinfo=None)
+            norm_rule = _normalize_rrule_until_for_naive(rrule_str, orig_tz)
+            rule = _dateutil_rrulestr(norm_rule, dtstart=dt0_local)
+            s_local = search_start_utc.astimezone(orig_tz).replace(tzinfo=None) - timedelta(hours=2)
+            e_local = search_end_utc.astimezone(orig_tz).replace(tzinfo=None) + timedelta(hours=2)
+            for occ_naive in rule.between(s_local, e_local, inc=True):
+                occ_aware = occ_naive.replace(tzinfo=orig_tz).astimezone(target_tz)
+                occ_dts.append(occ_aware)
+        except Exception as exc:
+            logger.warning("解析定时 RRULE 失败，降级为单次事件: %s", exc)
+            occ_dts.append(dtstart.astimezone(target_tz))
+    else:
+        occ_dts.append(dtstart.astimezone(target_tz))
+
+    for rd in rdates:
+        if isinstance(rd, datetime):
+            occ_dts.append(rd.astimezone(target_tz))
+
+    results_dt: list[tuple[datetime, datetime]] = []
+    seen_ts: set[int] = set()
+    for st_dt in occ_dts:
+        ts_key = int(st_dt.astimezone(timezone.utc).timestamp())
+        if ts_key in exdates or ts_key in seen_ts:
+            continue
+        seen_ts.add(ts_key)
+        results_dt.append((st_dt, st_dt + dur_td))
+    return results_dt
+
+
+def parse_ics_events_in_window(
+    ics_text: str,
+    now: datetime,
+    calendar_label: str = "",
+    window_hours: int = 24,
+    tz: ZoneInfo = TIMEZONE,
+) -> list[dict]:
+    """解析 RFC 5545 .ics 文本，提取未来 window_hours 小时内有效定时日程 + 当日全天日程"""
+    if not ics_text or "BEGIN:VEVENT" not in ics_text.upper():
+        return []
+
+    cur_now = now.astimezone(tz) if now.tzinfo else now.replace(tzinfo=tz)
+    win_start = cur_now
+    win_end = cur_now + timedelta(hours=window_hours)
+    today = cur_now.date()
+
+    lines = _unfold_ics_lines(ics_text)
+    cal_default_tz: ZoneInfo | timezone = tz
+    raw_vevents: list[list[tuple[str, dict[str, str], str]]] = []
+    in_vevent = False
+    nested_depth = 0
+    cur_props: list[tuple[str, dict[str, str], str]] = []
+
+    for ln in lines:
+        s = ln.strip()
+        if not s:
+            continue
+        upper_s = s.upper()
+        if not in_vevent:
+            if upper_s == "BEGIN:VEVENT":
+                in_vevent = True
+                nested_depth = 0
+                cur_props = []
+            elif upper_s.startswith("X-WR-TIMEZONE"):
+                parsed = _split_ics_property(s)
+                if parsed:
+                    cal_default_tz = _resolve_ics_tz(parsed[2], default_tz=tz)
+            continue
+
+        if upper_s == "END:VEVENT" and nested_depth == 0:
+            raw_vevents.append(cur_props)
+            in_vevent = False
+            cur_props = []
+            continue
+        if upper_s.startswith("BEGIN:"):
+            nested_depth += 1
+            continue
+        if upper_s.startswith("END:"):
+            nested_depth = max(0, nested_depth - 1)
+            continue
+        if nested_depth > 0:
+            continue
+
+        parsed = _split_ics_property(s)
+        if parsed:
+            cur_props.append(parsed)
+
+    # 第一轮：解析所有 VEVENT 并收集 RECURRENCE-ID 覆盖记录（含单次取消）
+    parsed_events: list[dict] = []
+    overrides_by_uid: dict[str, set] = {}
+
+    for props in raw_vevents:
+        uid = ""
+        summary = ""
+        location = ""
+        status = ""
+        transp = ""
+        rrule_str = ""
+        dtstart = None
+        dtend = None
+        is_all_day = False
+        orig_tz: ZoneInfo | timezone = cal_default_tz
+        duration_val: timedelta | None = None
+        exdates: set = set()
+        rdates: list = []
+        rec_id_key = None
+
+        for pname, pparams, pval in props:
+            if pname == "UID":
+                uid = pval.strip()
+            elif pname == "SUMMARY":
+                summary = _ics_unescape(pval)
+            elif pname == "LOCATION":
+                location = _ics_unescape(pval)
+            elif pname == "STATUS":
+                status = pval.strip().upper()
+            elif pname == "TRANSP":
+                transp = pval.strip().upper()
+            elif pname == "RRULE":
+                rrule_str = pval.strip()
+            elif pname == "DTSTART":
+                dtstart, is_all_day, orig_tz = _parse_ics_datetime(pval, pparams, default_tz=cal_default_tz)
+            elif pname == "DTEND":
+                dtend, _, _ = _parse_ics_datetime(pval, pparams, default_tz=cal_default_tz)
+            elif pname == "DURATION":
+                duration_val = _parse_ics_duration(pval)
+            elif pname == "RECURRENCE-ID":
+                rid_val, rid_all_day, _ = _parse_ics_datetime(pval, pparams, default_tz=cal_default_tz)
+                if rid_val is not None:
+                    if rid_all_day and isinstance(rid_val, date) and not isinstance(rid_val, datetime):
+                        rec_id_key = rid_val
+                    elif isinstance(rid_val, datetime):
+                        rec_id_key = int(rid_val.astimezone(timezone.utc).timestamp())
+            elif pname == "EXDATE":
+                for piece in pval.split(","):
+                    ex_val, ex_all_day, _ = _parse_ics_datetime(piece, pparams, default_tz=cal_default_tz)
+                    if ex_val is None:
+                        continue
+                    if ex_all_day and isinstance(ex_val, date) and not isinstance(ex_val, datetime):
+                        exdates.add(ex_val)
+                    elif isinstance(ex_val, datetime):
+                        exdates.add(int(ex_val.astimezone(timezone.utc).timestamp()))
+            elif pname == "RDATE":
+                for piece in pval.split(","):
+                    rd_val, _, _ = _parse_ics_datetime(piece, pparams, default_tz=cal_default_tz)
+                    if rd_val is not None:
+                        rdates.append(rd_val)
+
+        if uid and rec_id_key is not None:
+            overrides_by_uid.setdefault(uid, set()).add(rec_id_key)
+
+        if status == "CANCELLED" or transp == "TRANSPARENT":
+            continue
+        if not summary or dtstart is None:
+            continue
+
+        if is_all_day:
+            if isinstance(dtend, date) and not isinstance(dtend, datetime) and dtend > dtstart:
+                dur = dtend - dtstart
+            elif isinstance(duration_val, timedelta) and duration_val.days >= 1:
+                dur = timedelta(days=duration_val.days)
+            else:
+                dur = timedelta(days=1)
+        else:
+            if isinstance(dtend, datetime) and dtend >= dtstart:
+                dur = dtend - dtstart
+            elif isinstance(duration_val, timedelta) and duration_val >= timedelta(0):
+                dur = duration_val
+            else:
+                dur = timedelta(0)
+
+        parsed_events.append(
+            {
+                "uid": uid,
+                "title": summary,
+                "location": location,
+                "is_all_day": is_all_day,
+                "dtstart": dtstart,
+                "duration": dur,
+                "orig_tz": orig_tz,
+                "rrule": "" if rec_id_key is not None else rrule_str,
+                "exdates": exdates,
+                "rdates": [] if rec_id_key is not None else rdates,
+                "is_override": rec_id_key is not None,
+            }
+        )
+
+    # 第二轮：展开实例并筛选窗口内的有效事件
+    matched: list[dict] = []
+    for ev in parsed_events:
+        overridden = set() if ev["is_override"] else overrides_by_uid.get(ev["uid"], set())
+        occs = _expand_vevent_occurrences(ev, win_start, win_end, tz, overridden)
+        for st, ed in occs:
+            if ev["is_all_day"]:
+                assert isinstance(st, date) and isinstance(ed, date)
+                if st <= today < ed:
+                    matched.append(
+                        {
+                            "title": ev["title"],
+                            "location": ev["location"],
+                            "calendar": calendar_label,
+                            "is_all_day": True,
+                            "start_date": st,
+                            "end_date": ed,
+                            "start_dt": None,
+                            "end_dt": None,
+                        }
+                    )
+            else:
+                assert isinstance(st, datetime) and isinstance(ed, datetime)
+                if ed > st:
+                    in_win = ed > win_start and st < win_end
+                else:
+                    in_win = win_start <= st < win_end
+                if in_win:
+                    matched.append(
+                        {
+                            "title": ev["title"],
+                            "location": ev["location"],
+                            "calendar": calendar_label,
+                            "is_all_day": False,
+                            "start_date": st.date(),
+                            "end_date": ed.date(),
+                            "start_dt": st,
+                            "end_dt": ed,
+                        }
+                    )
+
+    return matched
+
+
+async def _fetch_single_ics_text(
+    ics_url: str,
+    client: httpx.AsyncClient | None = None,
+) -> tuple[str | None, str]:
+    """安全抓取单个 .ics 订阅文本，返回 (ics_text, error_msg)"""
+    ok, err = _validate_calendar_https_url(ics_url)
+    if not ok:
+        return None, err
+
+    own_client = client is None
+    http_client = client or httpx.AsyncClient(
+        timeout=CALENDAR_HTTP_TIMEOUT,
+        follow_redirects=True,
+        headers={"User-Agent": DEFAULT_USER_AGENT},
+    )
+    try:
+        resp = await http_client.get(ics_url, timeout=CALENDAR_HTTP_TIMEOUT, follow_redirects=True)
+        final_url = str(resp.url)
+        ok_final, err_final = _validate_calendar_https_url(final_url)
+        if not ok_final:
+            return None, f"重定向目标不安全：{err_final}"
+        if resp.status_code >= 400:
+            return None, f"HTTP {resp.status_code}"
+        raw_bytes = resp.content
+        if len(raw_bytes) > CALENDAR_MAX_BYTES:
+            return None, f"日历文件超过大小上限（>{CALENDAR_MAX_BYTES // (1024 * 1024)}MB）"
+        text = raw_bytes.decode("utf-8", errors="replace")
+        if "BEGIN:VCALENDAR" not in text.upper():
+            return None, "返回内容不是有效的 iCal (.ics) 格式"
+        return text, ""
+    except Exception as exc:
+        safe_err = mask_calendar_url(str(exc))
+        return None, safe_err or "网络请求超时"
+    finally:
+        if own_client:
+            await http_client.aclose()
+
+
+async def fetch_upcoming_calendar_events(
+    now: datetime | None = None,
+    client: httpx.AsyncClient | None = None,
+    window_hours: int = 24,
+) -> tuple[list[dict], list[tuple[str, str]]]:
+    """并发拉取所有已绑定日历在未来 window_hours 小时内的有效日程（含当日全天），返回 (events, errors)"""
+    sources = list_calendar_sources_indexed()
+    if not sources:
+        return [], []
+
+    cur_now = now or datetime.now(TIMEZONE)
+
+    async def _one(src: dict):
+        text, err = await _fetch_single_ics_text(src["ics_url"], client=client)
+        if err or text is None:
+            return [], (src["label"], err or "抓取失败")
+        try:
+            evs = parse_ics_events_in_window(
+                text,
+                now=cur_now,
+                calendar_label=src["label"],
+                window_hours=window_hours,
+                tz=TIMEZONE,
+            )
+            return evs, None
+        except Exception as exc:
+            return [], (src["label"], f"解析异常：{mask_calendar_url(str(exc))}")
+
+    results = await asyncio.gather(*(_one(s) for s in sources))
+    all_events: list[dict] = []
+    errors: list[tuple[str, str]] = []
+    for evs, err_item in results:
+        all_events.extend(evs)
+        if err_item is not None:
+            errors.append(err_item)
+
+    # 去重并按「全天优先 -> 开始时间升序」排序
+    deduped: list[dict] = []
+    seen_keys: set = set()
+    for ev in all_events:
+        if ev["is_all_day"]:
+            k = (True, ev["start_date"].isoformat(), ev["end_date"].isoformat(), ev["title"].lower(), ev["location"].lower())
+        else:
+            k = (
+                False,
+                int(ev["start_dt"].timestamp()),
+                int(ev["end_dt"].timestamp()),
+                ev["title"].lower(),
+                ev["location"].lower(),
+            )
+        if k in seen_keys:
+            continue
+        seen_keys.add(k)
+        deduped.append(ev)
+
+    deduped.sort(
+        key=lambda e: (
+            0 if e["is_all_day"] else 1,
+            datetime.min.replace(tzinfo=TIMEZONE) if e["is_all_day"] else e["start_dt"],
+            datetime.min.replace(tzinfo=TIMEZONE) if e["is_all_day"] else e["end_dt"],
+            e["title"].lower(),
+        )
+    )
+    return deduped[:CALENDAR_EVENT_MAX_ITEMS], errors
+
+
+def _format_calendar_event_display(
+    ev: dict,
+    now: datetime,
+    show_calendar_name: bool = False,
+) -> tuple[str, str, bool]:
+    """生成日历条目的 (右侧时间胶囊文本, 次行元信息文本, 是否紧急高亮)"""
+    today = now.date()
+    tomorrow = today + timedelta(days=1)
+
+    if ev["is_all_day"]:
+        badge = "全天"
+        end_incl = ev["end_date"] - timedelta(days=1)
+        if ev["start_date"] < today or end_incl > today:
+            date_lbl = f"{ev['start_date'].strftime('%m-%d')}~{end_incl.strftime('%m-%d')}"
+        else:
+            date_lbl = f"今日 {today.strftime('%m-%d')}"
+        is_urgent = False
+    else:
+        st: datetime = ev["start_dt"]
+        ed: datetime = ev["end_dt"]
+        st_hm = st.strftime("%H:%M")
+        ed_hm = ed.strftime("%H:%M")
+        if ed > st:
+            if ed.date() == st.date():
+                time_span = f"{st_hm}-{ed_hm}"
+            else:
+                time_span = f"{st_hm}-{ed.strftime('%m-%d %H:%M')}"
+        else:
+            time_span = st_hm
+
+        if st.date() == today:
+            badge = time_span
+            date_lbl = f"今日 {today.strftime('%m-%d')}"
+        elif st.date() == tomorrow:
+            badge = f"明日 {st_hm}" if ed == st else f"明日 {time_span}"
+            date_lbl = f"明日 {tomorrow.strftime('%m-%d')}"
+        elif st.date() < today:
+            badge = f"进行中至 {ed_hm}" if ed.date() == today else f"进行中至 {ed.strftime('%m-%d %H:%M')}"
+            date_lbl = f"{st.strftime('%m-%d %H:%M')} 起"
+        else:
+            badge = time_span
+            date_lbl = st.strftime("%m-%d")
+
+        # 正在进行中或 2 小时内即将开始高亮提醒
+        is_urgent = (st <= now < ed) or (timedelta(0) <= (st - now) <= timedelta(hours=2))
+
+    meta_items = [date_lbl]
+    loc = (ev.get("location") or "").strip()
+    if loc:
+        meta_items.append(loc)
+    if show_calendar_name and (ev.get("calendar") or "").strip():
+        meta_items.append(ev["calendar"].strip())
+    return badge, "  ".join(meta_items), is_urgent
+
+
+def build_calendar_panel_sync(
+    events: list[dict] | None = None,
+    errors: list[tuple[str, str]] | None = None,
+    now: datetime | None = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """构建日历管理与未来 24h 日程预览面板"""
+    cur_now = now or datetime.now(TIMEZONE)
+    sources = list_calendar_sources_indexed()
+    lines = ["<b>Google 日历管理</b>", ""]
+
+    if sources:
+        src_block = ["<b>已绑定日历</b>"]
+        for s in sources:
+            src_block.append(f"{s['idx']}. <b>{html.escape(s['label'])}</b>")
+            src_block.append(f"   <code>{html.escape(s['masked_url'])}</code>")
+        lines.append("<blockquote>" + "\n".join(src_block) + "</blockquote>")
+    else:
+        lines.append(
+            "<blockquote><i>尚未绑定日历。绑定后，每天 08:00 邮件将在倒计时下方自动汇总未来 24 小时日程。</i></blockquote>"
+        )
+
+    if sources and events is not None:
+        show_cal = len(sources) > 1
+        ev_block = ["<b>未来 24 小时日程</b>"]
+        if events:
+            for ev in events[:12]:
+                badge, meta_txt, _ = _format_calendar_event_display(ev, cur_now, show_calendar_name=show_cal)
+                loc = (ev.get("location") or "").strip()
+                extra = f"  <i>{html.escape(loc)}</i>" if loc else ""
+                ev_block.append(f"• <code>{html.escape(badge)}</code>  <b>{html.escape(ev['title'])}</b>{extra}")
+        else:
+            ev_block.append("<i>未来 24 小时暂无有效日程（邮件中将自动隐藏此板块）。</i>")
+        if errors:
+            for lbl, err in errors:
+                ev_block.append(f"异常（{html.escape(lbl)}）：<code>{html.escape(err)}</code>")
+        lines.append("")
+        lines.append("<blockquote>" + "\n".join(ev_block) + "</blockquote>")
+
+    lines.extend(
+        [
+            "",
+            "快捷命令：<code>/cal add [别名] &lt;iCal秘密链接&gt;</code> · 删除：<code>/cal del 序号</code>",
+        ]
+    )
+
+    kb_rows = [
+        [
+            InlineKeyboardButton("添加 Google 日历", callback_data="i:add_cal"),
+            InlineKeyboardButton("刷新 24h 预览", callback_data="p:cal"),
+        ]
+    ]
+    if sources:
+        kb_rows.append(
+            [
+                InlineKeyboardButton("移除日历", callback_data="p:cdel"),
+                InlineKeyboardButton("返回日常与邮件", callback_data="p:notes:today"),
+            ]
+        )
+    else:
+        kb_rows.append([InlineKeyboardButton("返回日常与邮件", callback_data="p:notes:today")])
+    kb_rows.append([InlineKeyboardButton("返回控制中心", callback_data="p:home")])
+    return "\n".join(lines), InlineKeyboardMarkup(kb_rows)
+
+
+def build_calendar_del_panel() -> tuple[str, InlineKeyboardMarkup]:
+    sources = list_calendar_sources_indexed()
+    if not sources:
+        return build_calendar_panel_sync(events=[])
+    lines = ["<b>移除已绑定日历</b>", "", "点击下方对应条目即可立即移除："]
+    kb_rows: list[list[InlineKeyboardButton]] = []
+    for s in sources:
+        kb_rows.append(
+            [
+                InlineKeyboardButton(
+                    f"移除 [{s['idx']}] {_short_label(s['label'], 22)}",
+                    callback_data=f"p:cdel_ok:{s['id']}",
+                )
+            ]
+        )
+    kb_rows.append([InlineKeyboardButton("返回日历管理", callback_data="p:cal")])
+    return "\n".join(lines), InlineKeyboardMarkup(kb_rows)
+
+
 DAILY_EMAIL_HEADER_CID = "daily-header"
 DAILY_EMAIL_HEADER_PATH = os.path.join(BASE_DIR, "assets", "email_header.jpg")
 
@@ -4248,12 +5210,18 @@ def build_daily_email_content(
     is_manual: bool = False,
     upcoming_holidays: list[tuple[str, int, str]] | None = None,
     header_cid: str = "",
+    calendar_events: list[dict] | None = None,
 ) -> tuple[str, str, str]:
-    """生成暖纸刊物风每日邮件（支持 CID 头图、Markdown 渲染、分层记录/日程/节假、剔除一切元信息与空占位，零 Emoji）"""
+    """生成暖纸刊物风每日邮件（支持 CID 头图、Markdown 渲染、分层记录/日程/日历/节假、剔除一切元信息与空占位，零 Emoji）"""
     wd_en = WEEKDAY_EN[now.weekday()]
     date_pill = f"{now.strftime('%m.%d')} {wd_en}"
     subject = date_pill
     holidays_list = upcoming_holidays if upcoming_holidays else [holiday_info]
+    cal_list = calendar_events or []
+    cal_names_distinct = {
+        (ev.get("calendar") or "").strip() for ev in cal_list if (ev.get("calendar") or "").strip()
+    }
+    show_cal_name = len(cal_names_distinct) > 1
 
     # ---- 纯文本正文 ----
     txt_lines: list[str] = [date_pill]
@@ -4283,6 +5251,14 @@ def build_daily_email_content(
             rm = (t.get("remark") or "").strip()
             title_part = f"{t['title']} {rm}" if rm else t["title"]
             txt_lines.append(f"{badge}  {title_part}  {dt_lbl}")
+
+    if cal_list:
+        txt_lines.extend(["", "日历"])
+        for ev in cal_list:
+            c_badge, c_meta, _ = _format_calendar_event_display(
+                ev, now, show_calendar_name=show_cal_name
+            )
+            txt_lines.append(f"{c_badge}  {ev['title']}  {c_meta}")
 
     txt_lines.extend(["", "节假"])
     for h_name, h_days, h_date in holidays_list:
@@ -4391,6 +5367,61 @@ def build_daily_email_content(
             + '</table></td></tr>'
         )
 
+    calendar_section_html = ""
+    if cal_list:
+        cal_rows: list[str] = []
+        for idx_c, ev in enumerate(cal_list):
+            c_badge, c_meta, c_urgent = _format_calendar_event_display(
+                ev, now, show_calendar_name=show_cal_name
+            )
+            c_badge_bg = "#c45d3e" if c_urgent else "#f4efe6"
+            c_badge_fg = "#ffffff" if c_urgent else "#5c544b"
+            meta_pieces = c_meta.split("  ")
+            date_part = html.escape(meta_pieces[0]) if meta_pieces else ""
+            rest_parts = [p for p in meta_pieces[1:] if p]
+            c_meta_html = (
+                f'<span style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;">'
+                f'{date_part}</span>'
+            )
+            if rest_parts:
+                c_meta_html += (
+                    f'&nbsp;&nbsp;<span style="color:#6d6359;">{html.escape("  ".join(rest_parts))}</span>'
+                )
+            c_border = "border-top:1px solid #f0ebe2;" if idx_c > 0 else ""
+            c_pad = "padding:13px 0 0;" if idx_c == len(cal_list) - 1 and idx_c > 0 else (
+                "padding:0 0 13px;" if idx_c == 0 and len(cal_list) > 1 else (
+                    "padding:0;" if len(cal_list) == 1 else "padding:13px 0;"
+                )
+            )
+            cal_rows.append(
+                '<tr>'
+                f'<td style="{c_pad}{c_border}">'
+                '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+                'style="border-collapse:collapse;"><tr>'
+                '<td style="vertical-align:baseline;padding-right:12px;">'
+                f'<span style="font-size:15px;font-weight:600;color:#1f1b17;line-height:1.45;">'
+                f'{html.escape(ev["title"])}</span></td>'
+                '<td style="vertical-align:baseline;text-align:right;white-space:nowrap;">'
+                f'<span style="display:inline-block;padding:2px 10px;border-radius:999px;'
+                f'background:{c_badge_bg};color:{c_badge_fg};'
+                'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
+                f'font-size:12px;font-weight:500;line-height:1.5;">'
+                f'{html.escape(c_badge)}</span></td>'
+                '</tr></table>'
+                f'<div style="margin-top:4px;font-size:12.5px;color:#8b8176;line-height:1.5;">'
+                f'{c_meta_html}</div>'
+                '</td></tr>'
+            )
+        calendar_section_html = (
+            '<tr><td style="padding:24px 28px 26px;background:#ffffff;border-bottom:1px solid #efeae0;">'
+            '<div style="font-size:11px;font-weight:600;letter-spacing:0.14em;color:#8b8176;'
+            'margin-bottom:14px;">日历</div>'
+            '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+            'style="border-collapse:collapse;">'
+            + "".join(cal_rows)
+            + '</table></td></tr>'
+        )
+
     holiday_rows: list[str] = []
     for idx_h, (h_name, h_days, h_date) in enumerate(holidays_list):
         h_badge = format_holiday_countdown(h_days)
@@ -4452,6 +5483,7 @@ def build_daily_email_content(
         '</td></tr>'
         f"{notes_section_html}"
         f"{sched_section_html}"
+        f"{calendar_section_html}"
         f"{holiday_section_html}"
         '</table></body></html>'
     )
@@ -4594,6 +5626,13 @@ async def send_daily_email_briefing(
         notes = list_daily_notes(target_note_date)
     upcoming_targets = get_upcoming_targets(now=cur_now)
     upcoming_holidays = get_upcoming_holidays(cur_now.date(), limit=3)
+    calendar_events, cal_errors = await fetch_upcoming_calendar_events(
+        now=cur_now,
+        client=client,
+        window_hours=24,
+    )
+    for cal_lbl, cal_err in cal_errors:
+        logger.warning("抓取日历 [%s] 失败（已跳过，不阻塞发信）: %s", cal_lbl, cal_err)
 
     header_img = _load_daily_email_header_image()
     header_cid = DAILY_EMAIL_HEADER_CID if header_img else ""
@@ -4608,6 +5647,7 @@ async def send_daily_email_briefing(
         is_manual=is_manual,
         upcoming_holidays=upcoming_holidays,
         header_cid=header_cid,
+        calendar_events=calendar_events,
     )
 
     try:
@@ -4650,6 +5690,7 @@ async def send_daily_email_briefing(
             "subject": subject,
             "note_count": len(notes),
             "target_count": len(upcoming_targets),
+            "calendar_count": len(calendar_events),
             "note_date": range_label,
             "error": err_str,
         }
@@ -4661,6 +5702,7 @@ async def send_daily_email_briefing(
         "subject": subject,
         "note_count": len(notes),
         "target_count": len(upcoming_targets),
+        "calendar_count": len(calendar_events),
         "note_date": range_label,
         "error": "",
     }
@@ -4689,6 +5731,12 @@ def build_mail_status_html(now: datetime | None = None) -> str:
     yest_cnt = count_daily_notes(cur_now.date() - timedelta(days=1))
     next_win = get_next_daily_mail_window(cur_now)
     next_cycle_cnt = count_daily_notes_in_window(*next_win)
+    cal_sources = list_calendar_sources_indexed()
+    cal_summary = (
+        f"已绑定 {len(cal_sources)} 个（" + " ".join(s["label"] for s in cal_sources[:3]) + "）"
+        if cal_sources
+        else "未绑定（/cal add 添加 iCal 秘密地址）"
+    )
 
     return (
         "<b>每日邮件配置状态</b>\n\n"
@@ -4698,11 +5746,12 @@ def build_mail_status_html(now: datetime | None = None) -> str:
         f"• 发件地址：<code>{html.escape(mail_from)}</code>\n"
         f"• 收件地址：<code>{html.escape(masked_to)}</code>\n"
         f"• 定时计划：{html.escape(sched_str)}\n"
-        f"• 记录统计：今日 {today_cnt} 条 · 昨日 {yest_cnt} 条 · 下期定时 {next_cycle_cnt} 条\n"
+        f"• Google 日历：{html.escape(cal_summary)}\n"
+        f"• 记录统计：今日 {today_cnt} 条  昨日 {yest_cnt} 条  下期定时 {next_cycle_cnt} 条\n"
         f"• 最近发送：<code>{html.escape(last_sent)}</code>"
         "</blockquote>\n\n"
         "绑定/更换收件邮箱：<code>/mail 你的邮箱地址</code>（解绑：<code>/mail off</code>）\n"
-        "立即发信：<code>/mail</code>（当前/今日）· <code>/mail morning</code>（今早 24h 窗口）· <code>/mail yesterday</code>"
+        "管理 Google 日历：<code>/cal</code> · 立即发信：<code>/mail</code>（当前/今日）"
     )
 
 
@@ -4767,9 +5816,12 @@ def build_notes_panel(
             ],
             [
                 InlineKeyboardButton("设置收件邮箱", callback_data="i:bind_mail_to"),
-                InlineKeyboardButton("刷新列表", callback_data=f"p:notes:{cur_mode}"),
+                InlineKeyboardButton(f"Google 日历 ({count_calendar_sources()})", callback_data="p:cal"),
             ],
-            [InlineKeyboardButton("返回控制中心", callback_data="p:home")],
+            [
+                InlineKeyboardButton("刷新列表", callback_data=f"p:notes:{cur_mode}"),
+                InlineKeyboardButton("返回控制中心", callback_data="p:home"),
+            ],
         ]
     )
     return "\n".join(lines), kb
@@ -4811,10 +5863,11 @@ HELP_TEXT = (
     "• <code>/del &lt;序号/区间/名称...&gt;</code> - 支持批量移除（如 <code>/del 3 5</code>、<code>/del 10-12</code> 或 <code>/del 源名</code>）\n"
     "• <code>/export</code> - 导出标准 .opml 订阅文件\n"
     "• <b>直接发送 .opml 文件</b> - 并发探测连通性并批量导入\n\n"
-    f"<b>五、 日常记录与每日邮件（每天 {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d} 自动送达）</b>\n"
+    f"<b>五、 日常记录、Google 日历与每日邮件（每天 {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d} 自动送达）</b>\n"
     "• <code>/note &lt;内容&gt;</code> - 随时记录日常信息（支持多行与 Markdown，带时间戳存档）\n"
     "• <code>/notes [yesterday|日期]</code> - 查看今日、昨日或指定日期的日常记录\n"
     "• <code>/delnote [yesterday] &lt;序号/区间/all&gt;</code> - 删除指定日常记录\n"
+    "• <code>/cal [add|del]</code> - 绑定/管理 Google 日历（私有 iCal 链接），未来 24 小时日程自动展示在邮件倒计时下方\n"
     "• <code>/mail [邮箱地址|off|morning|today|yesterday|status]</code> - 绑定收件邮箱、手动发信或查看状态\n\n"
     "<b>六、 日程倒数看板</b>\n"
     "• <code>/targets</code> - 查看进行中的日程倒数（精确到天与小时，提前 24h 自动提醒）\n"
@@ -4839,6 +5892,7 @@ def get_bot_commands() -> list[BotCommand]:
         BotCommand("note", "日常 · 记录一条日常信息 (/note 内容)"),
         BotCommand("notes", "日常 · 查看今日/昨日日常记录"),
         BotCommand("delnote", "日常 · 删除指定日常记录 (/delnote 序号)"),
+        BotCommand("cal", "日历 · 管理 Google 日历与未来 24h 日程"),
         BotCommand("mail", "邮件 · 手动发邮件或查看状态 (/mail)"),
         BotCommand("acm", "竞赛 · 三平台战绩与完整赛程"),
         BotCommand("cf", "竞赛 · 绑定或查看 Codeforces"),
@@ -6626,13 +7680,15 @@ async def _run_manual_mail_send(
     )
     if result["ok"]:
         recipients = ", ".join(mask_email_address(a) for a in get_mail_recipients())
+        cal_cnt = int(result.get("calendar_count") or 0)
+        cal_part = f" + 日历 {cal_cnt} 项" if cal_cnt > 0 else ""
         await status_msg.edit_text(
             "<b>邮件已发送</b>\n\n"
             "<blockquote>"
             f"• 主题：{html.escape(result['subject'])}\n"
             f"• 通道：{result['provider'].upper()}\n"
             f"• 收件：<code>{html.escape(recipients)}</code>\n"
-            f"• 内容：{result['note_date']} 日常记录 {result['note_count']} 条 + 日程 {result['target_count']} 项与节假"
+            f"• 内容：{result['note_date']} 日常记录 {result['note_count']} 条 + 日程 {result['target_count']} 项{cal_part}与节假"
             "</blockquote>",
             parse_mode=ParseMode.HTML,
         )
@@ -6735,6 +7791,175 @@ async def cmd_mail(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     await _run_manual_mail_send(update.effective_message, context, mode=first_low)
+
+
+# ==================== Google 日历管理指令 ====================
+CALENDAR_ICAL_GUIDE_HTML = (
+    "<b>如何获取 Google 日历「iCal 秘密地址」</b>\n"
+    "<blockquote>"
+    "1. 电脑浏览器打开 <code>calendar.google.com</code>\n"
+    "2. 左侧「我的日历」目标日历右侧点菜单 -> <b>设置和共享</b>\n"
+    "3. 滑到底部「集成日历」-> 复制<b>iCal 格式的秘密地址</b>\n"
+    "4. 直接发送：<code>/cal add 粘贴链接</code>（或 <code>/cal add 别名 粘贴链接</code>）"
+    "</blockquote>"
+)
+
+
+async def _execute_add_calendar(
+    message,
+    context: ContextTypes.DEFAULT_TYPE,
+    raw_input: str,
+) -> None:
+    label, ics_url, is_public_guess, err = normalize_calendar_input(raw_input)
+    if err:
+        await message.reply_text(
+            f"<b>无法添加日历</b>\n\n原因：{html.escape(err)}\n\n{CALENDAR_ICAL_GUIDE_HTML}",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    status_msg = await message.reply_text("正在连通并校验 Google 日历订阅...")
+    text, fetch_err = await _fetch_single_ics_text(ics_url, client=get_http_client(context))
+    if fetch_err or text is None:
+        if is_public_guess:
+            await status_msg.edit_text(
+                f"<b>无法直接读取私人日历</b>（<code>{html.escape(label)}</code> 返回 {html.escape(fetch_err)}）\n\n"
+                "Google 私人日历不会仅凭邮箱开放访问，请改用私有 iCal 链接（无需公开日历、永不过期）：\n\n"
+                + CALENDAR_ICAL_GUIDE_HTML,
+                parse_mode=ParseMode.HTML,
+            )
+        else:
+            await status_msg.edit_text(
+                f"<b>日历校验失败</b>\n\n原因：<code>{html.escape(fetch_err)}</code>\n"
+                "请确认复制的是完整的「iCal 格式的秘密地址」（以 <code>https://</code> 开头且以 <code>.ics</code> 结尾）。",
+                parse_mode=ParseMode.HTML,
+            )
+        return
+
+    now = datetime.now(TIMEZONE)
+    preview_events = parse_ics_events_in_window(
+        text,
+        now=now,
+        calendar_label=label,
+        window_hours=24,
+        tz=TIMEZONE,
+    )
+    created, row = add_or_update_calendar_source(label, ics_url)
+    verb = "已绑定" if created else "已更新"
+    ev_lines: list[str] = []
+    if preview_events:
+        for ev in preview_events[:6]:
+            badge, _, _ = _format_calendar_event_display(ev, now, show_calendar_name=False)
+            ev_lines.append(f"• <code>{html.escape(badge)}</code>  {html.escape(ev['title'])}")
+    else:
+        ev_lines.append("<i>未来 24 小时暂无有效日程（邮件中无日程时会自动隐藏）。</i>")
+
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("查看日历管理", callback_data="p:cal"),
+                InlineKeyboardButton("立即发测试邮件", callback_data="a:mail:today"),
+            ]
+        ]
+    )
+    await status_msg.edit_text(
+        f"<b>Google 日历{verb}</b>\n\n"
+        "<blockquote>"
+        f"• 名称：<b>{html.escape(row['label'])}</b>（序号 #{row['idx']}）\n"
+        f"• 地址：<code>{html.escape(row['masked_url'])}</code>\n"
+        f"• 未来 24 小时日程（{len(preview_events)} 项）：\n"
+        + "\n".join(ev_lines)
+        + "</blockquote>\n\n"
+        f"每日 {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d} 邮件将在倒计时下方自动展示未来 24 小时日程。",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
+    )
+
+
+async def cmd_cal(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await auth_check(update):
+        return
+    _clear_pending(context)
+    args = context.args or []
+    if not args:
+        sources = list_calendar_sources_indexed()
+        if not sources:
+            text, kb = build_calendar_panel_sync(events=[])
+            await update.effective_message.reply_text(
+                text + "\n\n" + CALENDAR_ICAL_GUIDE_HTML,
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
+            return
+        status_msg = await update.effective_message.reply_text("正在刷新已绑定日历的未来 24 小时日程...")
+        now = datetime.now(TIMEZONE)
+        events, errors = await fetch_upcoming_calendar_events(
+            now=now,
+            client=get_http_client(context),
+            window_hours=24,
+        )
+        text, kb = build_calendar_panel_sync(events=events, errors=errors, now=now)
+        await status_msg.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+
+    first = args[0].strip()
+    first_low = first.lower()
+    if first_low in ("add", "bind", "set", "添加", "绑定"):
+        rest = " ".join(args[1:]).strip()
+        if not rest:
+            _set_pending(context, "add_cal")
+            kb = InlineKeyboardMarkup(
+                [[InlineKeyboardButton("取消并返回日历管理", callback_data="i:cancel:cal")]]
+            )
+            await update.effective_message.reply_text(
+                "<b>添加 Google 日历</b>\n\n"
+                "请直接发送你的 iCal 秘密链接（可选在前面加别名，如 <code>主日历 https://...basic.ics</code>）。\n\n"
+                + CALENDAR_ICAL_GUIDE_HTML
+                + "\n\n5 分钟内有效。",
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
+            return
+        await _execute_add_calendar(update.effective_message, context, rest)
+        return
+
+    if first_low in ("del", "rm", "remove", "unbind", "off", "删除", "移除", "解绑"):
+        tokens = args[1:]
+        if not tokens:
+            await update.effective_message.reply_text(
+                "请指定要移除的日历序号或名称（如 <code>/cal del 1</code> 或 <code>/cal del all</code>）。",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        removed, not_found = delete_calendar_sources_by_specs(tokens)
+        if not removed:
+            await update.effective_message.reply_text(
+                "未找到匹配的已绑定日历，请发送 <code>/cal</code> 查看当前列表。",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        lines = [f"已移除 <b>{len(removed)}</b> 个日历："]
+        for item in removed:
+            lines.append(f"• <b>{html.escape(item['label'])}</b>")
+        if not_found:
+            lines.append(f"\n未匹配项：<code>{html.escape(', '.join(not_found))}</code>")
+        await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+        return
+
+    if first_low in ("help", "guide", "教程", "帮助"):
+        await update.effective_message.reply_text(CALENDAR_ICAL_GUIDE_HTML, parse_mode=ParseMode.HTML)
+        return
+
+    # 快捷方式：直接发送 /cal https://...ics 或 /cal 别名 https://...ics
+    raw_rest = " ".join(args).strip()
+    if "https://" in raw_rest.lower() or "http://" in raw_rest.lower() or "@" in raw_rest:
+        await _execute_add_calendar(update.effective_message, context, raw_rest)
+        return
+
+    await update.effective_message.reply_text(
+        "用法：<code>/cal</code>（查看与预览）、<code>/cal add [别名] &lt;iCal秘密链接&gt;</code> 或 <code>/cal del &lt;序号/名称/all&gt;</code>。",
+        parse_mode=ParseMode.HTML,
+    )
 
 
 # ==================== 关键词过滤指令 ====================
@@ -7194,6 +8419,11 @@ async def handle_pending_text_input(update: Update, context: ContextTypes.DEFAUL
         await _execute_bind_mail_to(update.effective_message, raw_text)
         return
 
+    if action_type == "add_cal":
+        _clear_pending(context)
+        await _execute_add_calendar(update.effective_message, context, raw_text)
+        return
+
 
 LEGACY_CALLBACK_MAP = {
     "menu_digest": "a:dg:daily",
@@ -7290,6 +8520,47 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         _clear_pending(context)
         text, kb = build_notes_panel(parts[2])
         await _edit_panel(query, text, kb)
+        return
+
+    if data == "p:cal":
+        _clear_pending(context)
+        sources = list_calendar_sources_indexed()
+        if sources:
+            await query.answer("正在刷新未来 24 小时日历...")
+            now = datetime.now(TIMEZONE)
+            events, errors = await fetch_upcoming_calendar_events(
+                now=now,
+                client=get_http_client(context),
+                window_hours=24,
+            )
+            text, kb = build_calendar_panel_sync(events=events, errors=errors, now=now)
+            try:
+                await query.edit_message_text(
+                    text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb,
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
+            except BadRequest as exc:
+                if "message is not modified" not in str(exc).lower():
+                    raise
+        else:
+            text, kb = build_calendar_panel_sync(events=[])
+            await _edit_panel(query, text, kb)
+        return
+
+    if data == "p:cdel":
+        _clear_pending(context)
+        text, kb = build_calendar_del_panel()
+        await _edit_panel(query, text, kb)
+        return
+
+    if len(parts) == 3 and parts[0] == "p" and parts[1] == "cdel_ok" and parts[2].isdigit():
+        _clear_pending(context)
+        removed = delete_calendar_source_by_id(int(parts[2]))
+        toast = f"已移除日历：{removed['label']}" if removed else "该日历已不存在"
+        text, kb = build_calendar_panel_sync(events=None)
+        await _edit_panel(query, text, kb, toast=toast)
         return
 
     if data == "p:tdel":
@@ -7484,6 +8755,20 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         await _edit_panel(query, text, kb)
         return
 
+    if data == "i:add_cal":
+        _set_pending(context, "add_cal")
+        text = (
+            "<b>添加 Google 日历</b>\n\n"
+            "请直接发送你的 iCal 秘密链接（可选在前面加别名，如 <code>主日历 https://...basic.ics</code>）：\n\n"
+            + CALENDAR_ICAL_GUIDE_HTML
+            + "\n\n5 分钟内有效。"
+        )
+        kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("取消并返回日历管理", callback_data="i:cancel:cal")]]
+        )
+        await _edit_panel(query, text, kb)
+        return
+
     if len(parts) == 3 and parts[0] == "i" and parts[1] == "add_block" and parts[2].isdigit():
         fid = int(parts[2])
         row = next((f for f in list_feeds_indexed() if f["id"] == fid), None)
@@ -7568,6 +8853,8 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             text, kb = build_targets_panel()
         elif target == "notes":
             text, kb = build_notes_panel("today")
+        elif target == "cal":
+            text, kb = build_calendar_panel_sync(events=None)
         elif target == "filters":
             text, kb = build_filters_panel(0)
         elif target == "acm":
@@ -11076,10 +12363,12 @@ def main() -> None:
     app.add_handler(CommandHandler("alltargets", cmd_alltargets))
     app.add_handler(CommandHandler("deltarget", cmd_deltarget))
 
-    # 日常记录与每日邮件指令
+    # 日常记录、Google 日历与每日邮件指令
     app.add_handler(CommandHandler("note", cmd_note))
     app.add_handler(CommandHandler("notes", cmd_notes))
     app.add_handler(CommandHandler("delnote", cmd_delnote))
+    app.add_handler(CommandHandler("cal", cmd_cal))
+    app.add_handler(CommandHandler("calendar", cmd_cal))
     app.add_handler(CommandHandler("mail", cmd_mail))
 
     # 关键词屏蔽指令
