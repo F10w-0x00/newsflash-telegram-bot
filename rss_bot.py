@@ -408,20 +408,6 @@ def init_db() -> None:
         )
         conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS countdown_targets (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                title TEXT NOT NULL,
-                target_date TEXT NOT NULL,
-                remark TEXT DEFAULT '',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
-            """
-        )
-        _ensure_column(conn, "countdown_targets", "remark", "TEXT DEFAULT ''")
-        _ensure_column(conn, "countdown_targets", "time_range", "TEXT DEFAULT ''")
-
-        conn.execute(
-            """
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT
@@ -599,36 +585,6 @@ def delete_filters_by_db_ids(rule_ids: list[int]) -> list[dict]:
     return removed
 
 
-def delete_targets_by_db_ids(target_ids: list[int]) -> list[dict]:
-    """单事务原子批量删除日程倒数"""
-    clean_ids = list(dict.fromkeys(int(tid) for tid in target_ids))
-    if not clean_ids:
-        return []
-    with get_db() as conn:
-        placeholders = ",".join("?" for _ in clean_ids)
-        rows = conn.execute(
-            "SELECT id, title, target_date, COALESCE(time_range, '') AS time_range, "
-            "COALESCE(remark, '') AS remark "
-            "FROM countdown_targets WHERE id IN ({placeholders}) ORDER BY target_date ASC, id ASC".format(
-                placeholders=placeholders
-            ),
-            clean_ids,
-        ).fetchall()
-        if not rows:
-            return []
-        conn.execute(f"DELETE FROM countdown_targets WHERE id IN ({placeholders})", clean_ids)
-        return [
-            {
-                "id": r["id"],
-                "title": r["title"],
-                "target_date": r["target_date"],
-                "time_range": (r["time_range"] or "").strip(),
-                "remark": (r["remark"] or "").strip(),
-            }
-            for r in rows
-        ]
-
-
 def _parse_range_or_int(token: str) -> list[int] | None:
     """解析单个序号或区间（如 5 / #5 / 10-14 / 10~14 / 10..14）"""
     tok = (token or "").strip().lstrip("#")
@@ -802,69 +758,6 @@ def resolve_filter_selectors(
     if matched:
         return matched, []
     return [], tokens
-
-
-def resolve_target_selectors(raw_text: str, targets: list[dict]) -> tuple[list[dict], list[str]]:
-    """解析 /deltarget 批量选择器：支持日程名称（多行/逗号）或连续位置序号 (1 2 / 1-3)"""
-    lines = [ln.strip() for ln in (raw_text or "").splitlines() if ln.strip()]
-    entries: list[str] = []
-    for ln in lines:
-        low = ln.lower()
-        if low == "/deltarget" or low.startswith("/deltarget@"):
-            continue
-        if low.startswith("/deltarget "):
-            ln = ln[11:].strip()
-        elif low.startswith("/deltarget@"):
-            parts = ln.split(None, 1)
-            ln = parts[1].strip() if len(parts) > 1 else ""
-        if ln:
-            entries.append(ln)
-    if not entries:
-        return [], []
-
-    # 如果整个输入只是纯序号/区间（如 "1 2" 或 "1-2"），按位置批量解析
-    flat_tokens = _tokenize_batch_args(raw_text, "deltarget")
-    if flat_tokens and all(_parse_range_or_int(t) is not None for t in flat_tokens):
-        matched: list[dict] = []
-        seen: set[int] = set()
-        unmatched: list[str] = []
-        for t in flat_tokens:
-            hit = False
-            for n in _parse_range_or_int(t) or []:
-                if 1 <= n <= len(targets):
-                    item = targets[n - 1]
-                    if item["id"] not in seen:
-                        seen.add(item["id"])
-                        matched.append(item)
-                    hit = True
-            if not hit:
-                unmatched.append(t)
-        return matched, unmatched
-
-    # 否则按行/逗号解析名称（兼容带空格的事项名）
-    terms: list[str] = []
-    for ent in entries:
-        for seg in ent.replace("，", ",").replace("；", ",").replace(";", ",").split(","):
-            s = seg.strip()
-            if s:
-                terms.append(s)
-
-    matched = []
-    seen = set()
-    unmatched = []
-    for term in terms:
-        low = term.lower()
-        hit = [t for t in targets if t["title"].strip().lower() == low]
-        if not hit:
-            hit = [t for t in targets if low in t["title"].lower()]
-        if hit:
-            for item in hit:
-                if item["id"] not in seen:
-                    seen.add(item["id"])
-                    matched.append(item)
-        else:
-            unmatched.append(term)
-    return matched, unmatched
 
 
 def load_filters_map(conn: sqlite3.Connection) -> dict[int, list[str]]:
@@ -1848,7 +1741,7 @@ def format_holiday_countdown(days: int) -> str:
     return f"还有 {days} 天"
 
 
-def _extract_target_time_bounds(time_range: str) -> tuple[str, str]:
+def _extract_ddl_time_bounds(time_range: str) -> tuple[str, str]:
     tr = (time_range or "").strip()
     if not tr:
         return "", ""
@@ -1858,17 +1751,17 @@ def _extract_target_time_bounds(time_range: str) -> tuple[str, str]:
     return tr, ""
 
 
-def _extract_target_start_time(time_range: str) -> str:
-    return _extract_target_time_bounds(time_range)[0]
+def _extract_ddl_start_time(time_range: str) -> str:
+    return _extract_ddl_time_bounds(time_range)[0]
 
 
-def format_target_countdown(
+def format_ddl_countdown(
     target_date: str,
     time_range: str = "",
     now: datetime | None = None,
     compact: bool = False,
 ) -> str:
-    """将日程距离开始的剩余间隔格式化为精确倒计时（默认「7天16小时」，compact=True 时输出等宽「 7d16h」）"""
+    """将日历 [DDL] 距离开始的剩余间隔格式化为精确倒计时（默认「7天16小时」，compact=True 时输出等宽「 7d16h」，零「进行中」）"""
     cur_now = (now or datetime.now(TIMEZONE)).astimezone(TIMEZONE)
     try:
         y, m, d = (int(p) for p in target_date.split("-"))
@@ -1891,7 +1784,7 @@ def format_target_countdown(
             return f"{days_left}天{hours_left}小时" if hours_left > 0 else f"{days_left}天"
         return f"{hours_left}小时"
 
-    start_hm, end_hm = _extract_target_time_bounds(time_range)
+    start_hm, end_hm = _extract_ddl_time_bounds(time_range)
     if start_hm:
         try:
             sh, sm = (int(p) for p in start_hm.split(":"))
@@ -1910,11 +1803,11 @@ def format_target_countdown(
             if cur_now < start_dt:
                 return _fmt_future(int((start_dt - cur_now).total_seconds()), start_dt)
             if end_dt is not None and cur_now < end_dt:
-                return "进行中"
+                return "今天"
             if cur_now.date() == t_date:
                 if compact:
-                    return "已结束" if end_dt is not None else "已开始"
-                return "今日已结束" if end_dt is not None else "已开始"
+                    return "已结束" if end_dt is not None else "今天"
+                return "今日已结束" if end_dt is not None else "今天"
             return "已过期"
 
     if cur_now.date() == t_date:
@@ -1925,7 +1818,7 @@ def format_target_countdown(
     return "已过期"
 
 
-def _format_compact_target_dt(
+def _format_compact_ddl_dt(
     target_date: str,
     time_range: str = "",
     today: date | None = None,
@@ -1939,18 +1832,18 @@ def _format_compact_target_dt(
         except ValueError:
             t_year = ref_today.year
         base = target_date[5:] if t_year == ref_today.year else target_date[2:]
-    start_hm = _extract_target_start_time(time_range)
+    start_hm = _extract_ddl_start_time(time_range)
     return f"{base} {start_hm}" if start_hm else base
 
 
-def _format_target_datetime_label(
+def _format_ddl_datetime_label(
     target_date: str,
     days: int | None = None,
     time_range: str = "",
     short: bool = True,
     today: date | None = None,
 ) -> str:
-    """组合日程日期与可选 24 小时制时间段（同年 12-23 15:05-16:40，跨年保留 2027-01-04 15:10-16:45）"""
+    """组合 DDL 日期与可选 24 小时制时间段（同年 12-23 15:05-16:40，跨年保留 2027-01-04 15:10-16:45）"""
     if short and days is not None:
         base = _format_short_date(target_date, days, today=today)
     else:
@@ -1959,21 +1852,21 @@ def _format_target_datetime_label(
     return f"{base} {tr}" if tr else base
 
 
-def _format_target_title_with_remark(title: str, remark: str = "", bold_title: bool = True) -> str:
-    """统一格式化日程标题与可选备注（空格分隔，HTML 转义安全）"""
+def _format_ddl_title_with_remark(title: str, remark: str = "", bold_title: bool = True) -> str:
+    """统一格式化 DDL 标题与可选地点/备注（空格分隔，HTML 转义安全）"""
     t_esc = html.escape(title)
     t_html = f"<b>{t_esc}</b>" if bold_title else t_esc
     rm = (remark or "").strip()
     return f"{t_html} {html.escape(rm)}" if rm else t_html
 
 
-def format_target_elapsed(
+def format_ddl_elapsed(
     target_date: str,
     time_range: str = "",
     now: datetime | None = None,
     compact: bool = True,
 ) -> str:
-    """将已过期日程距结束已经过的时间格式化为等宽「 3d 5h前」/「13h前」/「25m前」"""
+    """将已过期 DDL 距结束已经过的时间格式化为等宽「 3d 5h前」/「13h前」/「25m前」"""
     cur_now = (now or datetime.now(TIMEZONE)).astimezone(TIMEZONE)
     try:
         y, m, d = (int(p) for p in target_date.split("-"))
@@ -1981,7 +1874,7 @@ def format_target_elapsed(
     except Exception:
         return ""
 
-    start_hm, end_hm = _extract_target_time_bounds(time_range)
+    start_hm, end_hm = _extract_ddl_time_bounds(time_range)
     ref_dt: datetime | None = None
     anchor_hm = end_hm or start_hm
     if anchor_hm:
@@ -2011,269 +1904,6 @@ def format_target_elapsed(
     if days_ago > 0:
         return f"{days_ago}天{hours_ago}小时前" if hours_ago > 0 else f"{days_ago}天前"
     return f"{hours_ago}小时前"
-
-
-def get_upcoming_targets(
-    today: date | None = None,
-    now: datetime | None = None,
-) -> list[dict]:
-    """返回按日期与开始时间排序的今天及未来日程列表（过期日程永久归档保留，不自动删除）"""
-    if now is not None:
-        ref_now = now.astimezone(TIMEZONE)
-        ref_today = today or ref_now.date()
-    elif today is not None:
-        cur_dt = datetime.now(TIMEZONE)
-        ref_today = today
-        ref_now = cur_dt if today == cur_dt.date() else datetime(
-            today.year, today.month, today.day, 0, 0, tzinfo=TIMEZONE
-        )
-    else:
-        ref_now = datetime.now(TIMEZONE)
-        ref_today = ref_now.date()
-
-    today_str = ref_today.strftime("%Y-%m-%d")
-    with get_db() as conn:
-        rows = conn.execute(
-            "SELECT id, title, target_date, COALESCE(time_range, '') AS time_range, "
-            "COALESCE(remark, '') AS remark "
-            "FROM countdown_targets WHERE target_date >= ? ORDER BY target_date ASC, id ASC",
-            (today_str,),
-        ).fetchall()
-
-    upcoming: list[dict] = []
-    for r in rows:
-        try:
-            t_date = datetime.strptime(r["target_date"], "%Y-%m-%d").date()
-        except ValueError:
-            continue
-        diff = (t_date - ref_today).days
-        if diff >= 0:
-            tr = (r["time_range"] or "").strip()
-            rm = (r["remark"] or "").strip()
-            upcoming.append(
-                {
-                    "id": r["id"],
-                    "title": r["title"],
-                    "target_date": r["target_date"],
-                    "time_range": tr,
-                    "start_time": _extract_target_start_time(tr),
-                    "remark": rm,
-                    "days": diff,
-                    "countdown": format_target_countdown(r["target_date"], tr, now=ref_now),
-                }
-            )
-    upcoming.sort(
-        key=lambda item: (
-            item["target_date"],
-            1 if not item["start_time"] else 0,
-            item["start_time"],
-            item["id"],
-        )
-    )
-    return upcoming
-
-
-def get_past_targets(
-    today: date | None = None,
-    now: datetime | None = None,
-) -> list[dict]:
-    """返回全部已过期历史日程（按日期与时间倒序，最近结束排最前，附带已过时长）"""
-    if now is not None:
-        ref_now = now.astimezone(TIMEZONE)
-        ref_today = today or ref_now.date()
-    elif today is not None:
-        cur_dt = datetime.now(TIMEZONE)
-        ref_today = today
-        ref_now = cur_dt if today == cur_dt.date() else datetime(
-            today.year, today.month, today.day, 0, 0, tzinfo=TIMEZONE
-        )
-    else:
-        ref_now = datetime.now(TIMEZONE)
-        ref_today = ref_now.date()
-
-    today_str = ref_today.strftime("%Y-%m-%d")
-    with get_db() as conn:
-        rows = conn.execute(
-            "SELECT id, title, target_date, COALESCE(time_range, '') AS time_range, "
-            "COALESCE(remark, '') AS remark "
-            "FROM countdown_targets WHERE target_date < ? ORDER BY target_date DESC, id DESC",
-            (today_str,),
-        ).fetchall()
-
-    past: list[dict] = []
-    for r in rows:
-        try:
-            t_date = datetime.strptime(r["target_date"], "%Y-%m-%d").date()
-        except ValueError:
-            continue
-        diff = (ref_today - t_date).days
-        if diff > 0:
-            tr = (r["time_range"] or "").strip()
-            rm = (r["remark"] or "").strip()
-            past.append(
-                {
-                    "id": r["id"],
-                    "title": r["title"],
-                    "target_date": r["target_date"],
-                    "time_range": tr,
-                    "start_time": _extract_target_start_time(tr),
-                    "remark": rm,
-                    "days_ago": diff,
-                    "elapsed": format_target_elapsed(r["target_date"], tr, now=ref_now, compact=True),
-                }
-            )
-    past.sort(
-        key=lambda item: (
-            item["target_date"],
-            item["start_time"] or "99:99",
-            item["id"],
-        ),
-        reverse=True,
-    )
-    return past
-
-
-def count_past_targets(today: date | None = None) -> int:
-    ref_today = today or datetime.now(TIMEZONE).date()
-    with get_db() as conn:
-        row = conn.execute(
-            "SELECT COUNT(*) AS c FROM countdown_targets WHERE target_date < ?",
-            (ref_today.strftime("%Y-%m-%d"),),
-        ).fetchone()
-    return int(row["c"]) if row else 0
-
-
-def parse_target_date(date_str: str, today: date | None = None) -> tuple[str | None, str | None]:
-    now = today or datetime.now(TIMEZONE).date()
-    raw = (date_str or "").strip()
-    if re.fullmatch(r"\d{8}", raw):
-        try:
-            y, m, d = int(raw[:4]), int(raw[4:6]), int(raw[6:8])
-            return date(y, m, d).strftime("%Y-%m-%d"), None
-        except ValueError as exc:
-            return None, f"日期解析失败：{exc}"
-
-    s = (
-        raw.replace("年", "-")
-        .replace("月", "-")
-        .replace("日", "")
-        .replace("号", "")
-        .replace(".", "-")
-        .replace("/", "-")
-        .strip()
-    )
-    parts = [p for p in s.split("-") if p]
-    try:
-        if len(parts) == 3:
-            if len(parts[0]) == 2 and parts[0].isdigit():
-                y = 2000 + int(parts[0])
-            elif len(parts[0]) == 4 and parts[0].isdigit():
-                y = int(parts[0])
-            else:
-                return None, "年份格式不支持，请使用如 2027-01-04、20270104 或 27-01-04"
-            m, d = int(parts[1]), int(parts[2])
-        elif len(parts) == 2:
-            m, d = int(parts[0]), int(parts[1])
-            target_this_year = date(now.year, m, d)
-            y = now.year + 1 if target_this_year < now else now.year
-        else:
-            return None, "日期格式不支持，请使用如 2027-01-04、20270104、27-01-04 或 12-23"
-        target_date = date(y, m, d)
-        return target_date.strftime("%Y-%m-%d"), None
-    except ValueError as exc:
-        return None, f"日期解析失败：{exc}"
-
-
-_TARGET_TIME_LOOKALIKE_RE = re.compile(
-    r"^\d{1,2}[:：]\d{1,2}(?:\s*(?:[-~–—]|至|到)\s*\d{1,2}[:：]\d{1,2})?$"
-)
-_TARGET_TIME_STRICT_RE = re.compile(
-    r"^([01]?\d|2[0-3]):([0-5]\d)(?:\s*(?:[-~–—]|至|到)\s*([01]?\d|2[0-3]):([0-5]\d))?$"
-)
-
-
-def parse_target_time_range(token: str) -> tuple[str | None, str | None]:
-    """解析 24 小时制时间或时间段（如 15:05 / 15:05-16:40）；非法 24h 格式返回错误信息"""
-    raw = (token or "").strip().replace("：", ":")
-    m = _TARGET_TIME_STRICT_RE.fullmatch(raw)
-    if not m:
-        return None, (
-            "时间格式无效，请使用 24 小时制（例如 15:05 或 15:05-16:40，小时 00-23，分钟 00-59）。"
-        )
-    sh, sm = int(m.group(1)), int(m.group(2))
-    start_str = f"{sh:02d}:{sm:02d}"
-    if m.group(3) is None or m.group(4) is None:
-        return start_str, None
-    eh, em = int(m.group(3)), int(m.group(4))
-    if (eh * 60 + em) <= (sh * 60 + sm):
-        return None, "结束时间必须晚于开始时间（例如 15:05-16:40）。"
-    return f"{start_str}-{eh:02d}:{em:02d}", None
-
-
-def parse_target_submission(
-    raw_body: str, today: date | None = None
-) -> tuple[str | None, str, str, str, str | None]:
-    """统一解析日程输入：<日期> [HH:MM | HH:MM-HH:MM] <事项名称> [备注]（支持 | 显式分隔备注）"""
-    cleaned = (raw_body or "").strip()
-    if cleaned.lower().startswith("/target"):
-        cmd_parts = cleaned.split(None, 1)
-        cleaned = cmd_parts[1].strip() if len(cmd_parts) > 1 else ""
-
-    parts = cleaned.split(None, 1)
-    if len(parts) < 2 or not parts[1].strip():
-        return (
-            None,
-            "",
-            "",
-            "",
-            "请按「日期 [时间] 事项名称 [备注]」格式输入，例如：2026-12-23 15:05-16:40 线性代数 教学2B305",
-        )
-    date_token, rest = parts[0].strip(), parts[1].strip()
-    target_date, err = parse_target_date(date_token, today=today)
-    if err or not target_date:
-        return None, "", "", "", err or "日期格式无效"
-
-    rest_parts = rest.split(None, 1)
-    maybe_time = rest_parts[0].strip().replace("：", ":")
-    time_range = ""
-    body = rest
-    if _TARGET_TIME_LOOKALIKE_RE.fullmatch(maybe_time):
-        parsed_tr, t_err = parse_target_time_range(maybe_time)
-        if t_err or not parsed_tr:
-            return None, "", "", "", t_err or "时间格式无效"
-        time_range = parsed_tr
-        body = rest_parts[1].strip() if len(rest_parts) > 1 else ""
-
-    if not body:
-        return (
-            None,
-            "",
-            "",
-            "",
-            "事项名称不能为空，请补充后重试（例如：2026-12-23 15:05-16:40 线性代数 教学2B305）。",
-        )
-
-    # 1A 规则：优先按显式 | / ｜ 切分备注；无分隔符且存在多个词时取最后一个空白段为备注
-    pipe_match = re.search(r"[|｜]", body)
-    if pipe_match:
-        title = body[: pipe_match.start()].strip()
-        remark = body[pipe_match.end() :].strip()
-    else:
-        split_body = body.rsplit(None, 1)
-        if len(split_body) == 2:
-            title, remark = split_body[0].strip(), split_body[1].strip()
-        else:
-            title, remark = body.strip(), ""
-
-    if not title:
-        return (
-            None,
-            "",
-            "",
-            "",
-            "事项名称不能为空，请补充后重试（例如：2026-12-23 15:05-16:40 线性代数 教学2B305）。",
-        )
-    return target_date, time_range, title, remark, None
 
 
 # ==================== 竞赛引擎（Codeforces + AtCoder + LeetCode）与 06:00 早报排版 ====================
@@ -3296,26 +2926,26 @@ def build_morning_digest_card_html(
     preview_badge = " <i>[预览]</i>" if is_preview else ""
     header_line = f"<code>{now.strftime('%m.%d')} {wd_en}</code>{preview_badge}"
 
-    # 卡片 1：日程与节假（方案 B 极简真单行：左列等宽 7d16h + 空格分隔事项、备注与紧凑开始时间）
+    # 卡片 1：DDL（来自 Google 日历 [DDL]）与节假（极简真单行：左列等宽 7d16h + 空格分隔事项、备注与紧凑开始时间）
     holidays_list = upcoming_holidays if upcoming_holidays else [holiday_info]
     h_lines: list[str] = []
     for h_name, h_days, h_date in holidays_list:
-        h_compact_dt = _format_compact_target_dt(h_date, "", today=now.date())
+        h_compact_dt = _format_compact_ddl_dt(h_date, "", today=now.date())
         h_cd = format_holiday_countdown(h_days)
         h_lines.append(
             f"<code>{html.escape(h_cd)}</code>  <b>{html.escape(h_name)}</b>  <i>{html.escape(h_compact_dt)}</i>"
         )
 
     if upcoming_targets:
-        cal_lines = ["<b>日程</b>"]
+        cal_lines = ["<b>DDL</b>"]
         for t in upcoming_targets:
-            dt_lbl = _format_compact_target_dt(
+            dt_lbl = _format_compact_ddl_dt(
                 t["target_date"], t.get("time_range", ""), today=now.date()
             )
-            cd_lbl = format_target_countdown(
+            cd_lbl = format_ddl_countdown(
                 t["target_date"], t.get("time_range", ""), now=now, compact=True
             )
-            title_part = _format_target_title_with_remark(
+            title_part = _format_ddl_title_with_remark(
                 t["title"], t.get("remark", ""), bold_title=False
             )
             cal_lines.append(
@@ -3490,10 +3120,18 @@ async def build_morning_digest_payload(
     featured = select_morning_featured_contests(cf_contests, ac_fresh, lc_fresh)
 
     upcoming_holidays = get_upcoming_holidays(now_fresh.date(), limit=3)
+    cal_bundle = await fetch_calendar_bundle(
+        now=now_fresh,
+        client=http_client,
+        window_hours=24,
+        ddl_forward_days=365,
+    )
+    for cal_lbl, cal_err in cal_bundle["errors"]:
+        logger.warning("早报拉取日历 [%s] [DDL] 失败（已跳过）: %s", cal_lbl, cal_err)
     card_html = build_morning_digest_card_html(
         now=now_fresh,
         holiday_info=upcoming_holidays[0],
-        upcoming_targets=get_upcoming_targets(now=now_fresh),
+        upcoming_targets=cal_bundle["ddls"],
         cf_handle=cf_handle,
         cf_summary=cf_summary,
         ac_handle=ac_handle,
@@ -4127,21 +3765,70 @@ def _expand_vevent_occurrences(
     return results_dt
 
 
-def parse_ics_events_in_window(
+_DDL_TAG_RE = re.compile(r"(?:\[ddl\]|【ddl】)", re.IGNORECASE)
+_DDL_LEADING_SEP_RE = re.compile(r"^[\s:：\-–—·]+|[\s:：\-–—·]+$")
+_HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+
+
+def is_ddl_summary(summary: str) -> bool:
+    """判断日历事件标题是否带有 [DDL] / 【DDL】 标签（不区分大小写）"""
+    return bool(_DDL_TAG_RE.search(summary or ""))
+
+
+def strip_ddl_tag(summary: str) -> str:
+    """剥离标题中的 [DDL] / 【DDL】 标签及多余分隔符，保留干净事项名称"""
+    raw = (summary or "").strip()
+    cleaned = _DDL_TAG_RE.sub(" ", raw)
+    cleaned = " ".join(cleaned.split())
+    cleaned = _DDL_LEADING_SEP_RE.sub("", cleaned).strip()
+    return cleaned or raw
+
+
+def _extract_ics_desc_hint(description: str, max_len: int = 44) -> str:
+    """无 LOCATION 时从 DESCRIPTION 提取干净首行作为备选地点/备注"""
+    raw = (description or "").strip()
+    if not raw:
+        return ""
+    plain = _HTML_TAG_STRIP_RE.sub(" ", raw)
+    for ln in plain.splitlines():
+        s = " ".join(ln.split()).strip()
+        if not s:
+            continue
+        if s.lower().startswith(("http://", "https://", "mailto:")):
+            continue
+        return s if len(s) <= max_len else (s[: max_len - 1].rstrip() + "…")
+    return ""
+
+
+def parse_ics_calendar_bundle(
     ics_text: str,
     now: datetime,
     calendar_label: str = "",
     window_hours: int = 24,
+    ddl_forward_days: int = 365,
+    ddl_past_days: int = 0,
     tz: ZoneInfo = TIMEZONE,
-) -> list[dict]:
-    """解析 RFC 5545 .ics 文本，提取未来 window_hours 小时内有效定时日程 + 当日全天日程"""
+) -> dict:
+    """
+    单次解析 RFC 5545 .ics 文本，同步产出双流数据：
+    - timeline：未来 window_hours 小时内定时日程（含当日定时 [DDL]）+ 当日非 [DDL] 全天日程
+    - ddls：未来 ddl_forward_days 天内所有带 [DDL] 标签的待办/考试截止日期（强制放行 Google 全天透明事件）
+    - past_ddls：当 ddl_past_days > 0 时，返回近 ddl_past_days 天内已过期的 [DDL] 历史归档
+    """
+    empty = {"timeline": [], "ddls": [], "past_ddls": []}
     if not ics_text or "BEGIN:VEVENT" not in ics_text.upper():
-        return []
+        return empty
 
     cur_now = now.astimezone(tz) if now.tzinfo else now.replace(tzinfo=tz)
     win_start = cur_now
     win_end = cur_now + timedelta(hours=window_hours)
     today = cur_now.date()
+    ddl_start = (
+        cur_now - timedelta(days=ddl_past_days)
+        if ddl_past_days > 0
+        else datetime(today.year, today.month, today.day, 0, 0, tzinfo=tz)
+    )
+    ddl_end = cur_now + timedelta(days=max(1, ddl_forward_days))
 
     lines = _unfold_ics_lines(ics_text)
     cal_default_tz: ZoneInfo | timezone = tz
@@ -4192,6 +3879,7 @@ def parse_ics_events_in_window(
         uid = ""
         summary = ""
         location = ""
+        description = ""
         status = ""
         transp = ""
         rrule_str = ""
@@ -4211,6 +3899,8 @@ def parse_ics_events_in_window(
                 summary = _ics_unescape(pval)
             elif pname == "LOCATION":
                 location = _ics_unescape(pval)
+            elif pname == "DESCRIPTION":
+                description = _ics_unescape(pval)
             elif pname == "STATUS":
                 status = pval.strip().upper()
             elif pname == "TRANSP":
@@ -4248,7 +3938,11 @@ def parse_ics_events_in_window(
         if uid and rec_id_key is not None:
             overrides_by_uid.setdefault(uid, set()).add(rec_id_key)
 
-        if status == "CANCELLED" or transp == "TRANSPARENT":
+        is_ddl = is_ddl_summary(summary)
+        if status == "CANCELLED":
+            continue
+        # Google 日历全天事件默认标为 TRANSP:TRANSPARENT（空闲），对 [DDL] 事件强制放行绝不漏抓
+        if transp == "TRANSPARENT" and not is_ddl:
             continue
         if not summary or dtstart is None:
             continue
@@ -4272,7 +3966,10 @@ def parse_ics_events_in_window(
             {
                 "uid": uid,
                 "title": summary,
-                "location": location,
+                "clean_title": strip_ddl_tag(summary) if is_ddl else summary,
+                "is_ddl": is_ddl,
+                "location": location.strip(),
+                "desc_hint": _extract_ics_desc_hint(description),
                 "is_all_day": is_all_day,
                 "dtstart": dtstart,
                 "duration": dur,
@@ -4284,48 +3981,153 @@ def parse_ics_events_in_window(
             }
         )
 
-    # 第二轮：展开实例并筛选窗口内的有效事件
-    matched: list[dict] = []
+    # 第二轮：按事件类型分别在对应时间窗口展开，避免无谓计算
+    timeline: list[dict] = []
+    ddls: list[dict] = []
+    past_ddls: list[dict] = []
+
     for ev in parsed_events:
         overridden = set() if ev["is_override"] else overrides_by_uid.get(ev["uid"], set())
-        occs = _expand_vevent_occurrences(ev, win_start, win_end, tz, overridden)
+        is_ddl = ev["is_ddl"]
+        exp_start = ddl_start if is_ddl else win_start
+        exp_end = ddl_end if is_ddl else win_end
+        occs = _expand_vevent_occurrences(ev, exp_start, exp_end, tz, overridden)
+        remark = ev["location"] or ev["desc_hint"]
+
         for st, ed in occs:
             if ev["is_all_day"]:
                 assert isinstance(st, date) and isinstance(ed, date)
-                if st <= today < ed:
-                    matched.append(
-                        {
-                            "title": ev["title"],
-                            "location": ev["location"],
-                            "calendar": calendar_label,
-                            "is_all_day": True,
-                            "start_date": st,
-                            "end_date": ed,
-                            "start_dt": None,
-                            "end_dt": None,
-                        }
-                    )
+                if is_ddl:
+                    # 未来或当日有效全天 [DDL] -> 仅进入顶部 DDL 汇总，不在下方时间轴重复占位
+                    if ed > today and st <= ddl_end.date():
+                        ref_d = st if st >= today else today
+                        d_str = ref_d.strftime("%Y-%m-%d")
+                        diff_days = max(0, (ref_d - today).days)
+                        ddls.append(
+                            {
+                                "uid": ev["uid"] or f"ddl:{ev['clean_title']}:{d_str}",
+                                "title": ev["clean_title"],
+                                "target_date": d_str,
+                                "time_range": "",
+                                "start_time": "",
+                                "remark": remark,
+                                "days": diff_days,
+                                "countdown": format_ddl_countdown(d_str, "", now=cur_now),
+                                "is_all_day": True,
+                                "calendar": calendar_label,
+                            }
+                        )
+                    elif ddl_past_days > 0 and ed <= today and st >= ddl_start.date():
+                        d_str = st.strftime("%Y-%m-%d")
+                        past_ddls.append(
+                            {
+                                "uid": ev["uid"] or f"ddl:{ev['clean_title']}:{d_str}",
+                                "title": ev["clean_title"],
+                                "target_date": d_str,
+                                "time_range": "",
+                                "start_time": "",
+                                "remark": remark,
+                                "days_ago": max(1, (today - st).days),
+                                "elapsed": format_ddl_elapsed(d_str, "", now=cur_now, compact=True),
+                                "is_all_day": True,
+                                "calendar": calendar_label,
+                            }
+                        )
+                else:
+                    if st <= today < ed:
+                        timeline.append(
+                            {
+                                "title": ev["title"],
+                                "location": ev["location"],
+                                "calendar": calendar_label,
+                                "is_all_day": True,
+                                "is_ddl": False,
+                                "start_date": st,
+                                "end_date": ed,
+                                "start_dt": None,
+                                "end_dt": None,
+                            }
+                        )
             else:
                 assert isinstance(st, datetime) and isinstance(ed, datetime)
                 if ed > st:
-                    in_win = ed > win_start and st < win_end
+                    in_timeline = ed > win_start and st < win_end
                 else:
-                    in_win = win_start <= st < win_end
-                if in_win:
-                    matched.append(
+                    in_timeline = win_start <= st < win_end
+                if in_timeline:
+                    timeline.append(
                         {
-                            "title": ev["title"],
-                            "location": ev["location"],
+                            "title": ev["clean_title"] if is_ddl else ev["title"],
+                            "location": remark if is_ddl else ev["location"],
                             "calendar": calendar_label,
                             "is_all_day": False,
+                            "is_ddl": is_ddl,
                             "start_date": st.date(),
                             "end_date": ed.date(),
                             "start_dt": st,
                             "end_dt": ed,
                         }
                     )
+                if is_ddl:
+                    d_str = st.strftime("%Y-%m-%d")
+                    st_hm = st.strftime("%H:%M")
+                    if ed > st and ed.date() == st.date():
+                        tr_str = f"{st_hm}-{ed.strftime('%H:%M')}"
+                    else:
+                        tr_str = st_hm
+                    is_upcoming_ddl = (ed > cur_now if ed > st else st >= cur_now) and st <= ddl_end
+                    if is_upcoming_ddl:
+                        diff_days = max(0, (st.date() - today).days)
+                        ddls.append(
+                            {
+                                "uid": ev["uid"] or f"ddl:{ev['clean_title']}:{d_str}:{st_hm}",
+                                "title": ev["clean_title"],
+                                "target_date": d_str,
+                                "time_range": tr_str,
+                                "start_time": st_hm,
+                                "remark": remark,
+                                "days": diff_days,
+                                "countdown": format_ddl_countdown(d_str, tr_str, now=cur_now),
+                                "is_all_day": False,
+                                "calendar": calendar_label,
+                            }
+                        )
+                    elif ddl_past_days > 0 and st >= ddl_start and (ed <= cur_now if ed > st else st < cur_now):
+                        past_ddls.append(
+                            {
+                                "uid": ev["uid"] or f"ddl:{ev['clean_title']}:{d_str}:{st_hm}",
+                                "title": ev["clean_title"],
+                                "target_date": d_str,
+                                "time_range": tr_str,
+                                "start_time": st_hm,
+                                "remark": remark,
+                                "days_ago": max(0, (today - st.date()).days),
+                                "elapsed": format_ddl_elapsed(d_str, tr_str, now=cur_now, compact=True),
+                                "is_all_day": False,
+                                "calendar": calendar_label,
+                            }
+                        )
 
-    return matched
+    return {"timeline": timeline, "ddls": ddls, "past_ddls": past_ddls}
+
+
+def parse_ics_events_in_window(
+    ics_text: str,
+    now: datetime,
+    calendar_label: str = "",
+    window_hours: int = 24,
+    tz: ZoneInfo = TIMEZONE,
+) -> list[dict]:
+    """解析 RFC 5545 .ics 文本，提取未来 window_hours 小时内有效定时日程 + 当日非 DDL 全天日程"""
+    return parse_ics_calendar_bundle(
+        ics_text,
+        now=now,
+        calendar_label=calendar_label,
+        window_hours=window_hours,
+        ddl_forward_days=1,
+        ddl_past_days=0,
+        tz=tz,
+    )["timeline"]
 
 
 async def _fetch_single_ics_text(
@@ -4366,46 +4168,57 @@ async def _fetch_single_ics_text(
             await http_client.aclose()
 
 
-async def fetch_upcoming_calendar_events(
+async def fetch_calendar_bundle(
     now: datetime | None = None,
     client: httpx.AsyncClient | None = None,
     window_hours: int = 24,
-) -> tuple[list[dict], list[tuple[str, str]]]:
-    """并发拉取所有已绑定日历在未来 window_hours 小时内的有效日程（含当日全天），返回 (events, errors)"""
+    ddl_forward_days: int = 365,
+    ddl_past_days: int = 0,
+) -> dict:
+    """并发单次拉取所有已绑定日历，同时返回去重排序后的 timeline、ddls、past_ddls 与 errors"""
     sources = list_calendar_sources_indexed()
     if not sources:
-        return [], []
+        return {"timeline": [], "ddls": [], "past_ddls": [], "errors": []}
 
     cur_now = now or datetime.now(TIMEZONE)
 
     async def _one(src: dict):
         text, err = await _fetch_single_ics_text(src["ics_url"], client=client)
         if err or text is None:
-            return [], (src["label"], err or "抓取失败")
+            return {"timeline": [], "ddls": [], "past_ddls": []}, (src["label"], err or "抓取失败")
         try:
-            evs = parse_ics_events_in_window(
+            bundle = parse_ics_calendar_bundle(
                 text,
                 now=cur_now,
                 calendar_label=src["label"],
                 window_hours=window_hours,
+                ddl_forward_days=ddl_forward_days,
+                ddl_past_days=ddl_past_days,
                 tz=TIMEZONE,
             )
-            return evs, None
+            return bundle, None
         except Exception as exc:
-            return [], (src["label"], f"解析异常：{mask_calendar_url(str(exc))}")
+            return {"timeline": [], "ddls": [], "past_ddls": []}, (
+                src["label"],
+                f"解析异常：{mask_calendar_url(str(exc))}",
+            )
 
     results = await asyncio.gather(*(_one(s) for s in sources))
-    all_events: list[dict] = []
+    all_timeline: list[dict] = []
+    all_ddls: list[dict] = []
+    all_past_ddls: list[dict] = []
     errors: list[tuple[str, str]] = []
-    for evs, err_item in results:
-        all_events.extend(evs)
+    for bundle, err_item in results:
+        all_timeline.extend(bundle["timeline"])
+        all_ddls.extend(bundle["ddls"])
+        all_past_ddls.extend(bundle["past_ddls"])
         if err_item is not None:
             errors.append(err_item)
 
-    # 去重并按「全天优先 -> 开始时间升序」排序
-    deduped: list[dict] = []
-    seen_keys: set = set()
-    for ev in all_events:
+    # 时间轴去重排序：全天优先 -> 开始时间升序
+    dedup_tl: list[dict] = []
+    seen_tl: set = set()
+    for ev in all_timeline:
         if ev["is_all_day"]:
             k = (True, ev["start_date"].isoformat(), ev["end_date"].isoformat(), ev["title"].lower(), ev["location"].lower())
         else:
@@ -4416,12 +4229,11 @@ async def fetch_upcoming_calendar_events(
                 ev["title"].lower(),
                 ev["location"].lower(),
             )
-        if k in seen_keys:
+        if k in seen_tl:
             continue
-        seen_keys.add(k)
-        deduped.append(ev)
-
-    deduped.sort(
+        seen_tl.add(k)
+        dedup_tl.append(ev)
+    dedup_tl.sort(
         key=lambda e: (
             0 if e["is_all_day"] else 1,
             datetime.min.replace(tzinfo=TIMEZONE) if e["is_all_day"] else e["start_dt"],
@@ -4429,7 +4241,65 @@ async def fetch_upcoming_calendar_events(
             e["title"].lower(),
         )
     )
-    return deduped[:CALENDAR_EVENT_MAX_ITEMS], errors
+
+    # 未来 [DDL] 去重排序：日期升序 -> 定时优先 -> 开始时间升序
+    dedup_ddl: list[dict] = []
+    seen_ddl: set = set()
+    for d_ev in all_ddls:
+        k = (d_ev["target_date"], d_ev["time_range"], d_ev["title"].lower(), d_ev["remark"].lower())
+        if k in seen_ddl:
+            continue
+        seen_ddl.add(k)
+        dedup_ddl.append(d_ev)
+    dedup_ddl.sort(
+        key=lambda item: (
+            item["target_date"],
+            1 if not item["start_time"] else 0,
+            item["start_time"],
+            item["title"].lower(),
+        )
+    )
+
+    # 历史 [DDL] 去重倒序
+    dedup_past: list[dict] = []
+    seen_past: set = set()
+    for p_ev in all_past_ddls:
+        k = (p_ev["target_date"], p_ev["time_range"], p_ev["title"].lower(), p_ev["remark"].lower())
+        if k in seen_past:
+            continue
+        seen_past.add(k)
+        dedup_past.append(p_ev)
+    dedup_past.sort(
+        key=lambda item: (
+            item["target_date"],
+            item["start_time"] or "99:99",
+            item["title"].lower(),
+        ),
+        reverse=True,
+    )
+
+    return {
+        "timeline": dedup_tl[:CALENDAR_EVENT_MAX_ITEMS],
+        "ddls": dedup_ddl,
+        "past_ddls": dedup_past,
+        "errors": errors,
+    }
+
+
+async def fetch_upcoming_calendar_events(
+    now: datetime | None = None,
+    client: httpx.AsyncClient | None = None,
+    window_hours: int = 24,
+) -> tuple[list[dict], list[tuple[str, str]]]:
+    """兼容封装：拉取所有已绑定日历未来 window_hours 小时内的时间轴日程"""
+    bundle = await fetch_calendar_bundle(
+        now=now,
+        client=client,
+        window_hours=window_hours,
+        ddl_forward_days=1,
+        ddl_past_days=0,
+    )
+    return bundle["timeline"], bundle["errors"]
 
 
 def _format_calendar_event_display(
@@ -4437,7 +4307,7 @@ def _format_calendar_event_display(
     now: datetime,
     show_calendar_name: bool = False,
 ) -> tuple[str, str, bool]:
-    """生成日历条目的 (右侧时间胶囊文本, 次行元信息文本, 是否紧急高亮)"""
+    """生成日历条目的 (时间段文本, 次行元信息文本, 是否 DDL 强调)，绝不输出「进行中」"""
     today = now.date()
     tomorrow = today + timedelta(days=1)
 
@@ -4469,14 +4339,13 @@ def _format_calendar_event_display(
             badge = f"明日 {st_hm}" if ed == st else f"明日 {time_span}"
             date_lbl = f"明日 {tomorrow.strftime('%m-%d')}"
         elif st.date() < today:
-            badge = f"进行中至 {ed_hm}" if ed.date() == today else f"进行中至 {ed.strftime('%m-%d %H:%M')}"
+            badge = f"至 {ed_hm}" if ed.date() == today else f"至 {ed.strftime('%m-%d %H:%M')}"
             date_lbl = f"{st.strftime('%m-%d %H:%M')} 起"
         else:
             badge = time_span
             date_lbl = st.strftime("%m-%d")
 
-        # 正在进行中或 2 小时内即将开始高亮提醒
-        is_urgent = (st <= now < ed) or (timedelta(0) <= (st - now) <= timedelta(hours=2))
+        is_urgent = bool(ev.get("is_ddl"))
 
     meta_items = [date_lbl]
     loc = (ev.get("location") or "").strip()
@@ -4487,12 +4356,130 @@ def _format_calendar_event_display(
     return badge, "  ".join(meta_items), is_urgent
 
 
+def build_ddl_panel_sync(
+    ddls: list[dict] | None = None,
+    past_ddls: list[dict] | None = None,
+    errors: list[tuple[str, str]] | None = None,
+    now: datetime | None = None,
+    show_history: bool = False,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """构建基于 Google 日历 [DDL] 标签的 DDL 看板与近期历史归档"""
+    now_dt = (now or datetime.now(TIMEZONE)).astimezone(TIMEZONE)
+    now_date = now_dt.date()
+    sources = list_calendar_sources_indexed()
+
+    if not sources:
+        text = (
+            "<b>DDL 看板</b>\n\n"
+            "<blockquote><i>尚未绑定 Google 日历。绑定后，只需在 Google 日历中把考试或截止任务标题加上 <code>[DDL]</code>，系统将自动汇总到早报、每日邮件，并在开始前 24 小时提醒。</i></blockquote>"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("添加 Google 日历", callback_data="i:add_cal"),
+                    InlineKeyboardButton("返回控制中心", callback_data="p:home"),
+                ]
+            ]
+        )
+        return text, kb
+
+    if show_history:
+        past_list = past_ddls or []
+        quote_lines = ["<b>近 90 天已过 DDL</b>"]
+        if past_list:
+            for item in past_list[:20]:
+                el = item.get("elapsed") or format_ddl_elapsed(
+                    item["target_date"], item.get("time_range", ""), now=now_dt, compact=True
+                )
+                dt_lbl = _format_compact_ddl_dt(
+                    item["target_date"], item.get("time_range", ""), today=now_date
+                )
+                title_part = _format_ddl_title_with_remark(
+                    item["title"], item.get("remark", ""), bold_title=False
+                )
+                quote_lines.append(
+                    f"• <code>{html.escape(el)}</code>  {title_part} (<code>{html.escape(dt_lbl)}</code>)"
+                )
+        else:
+            quote_lines.append("• 近 90 天内暂无已过期 [DDL] 记录")
+        text = (
+            f"<b>历史 DDL（共 {len(past_list)} 项）</b>\n\n"
+            f"<blockquote>{chr(10).join(quote_lines)}</blockquote>\n\n"
+            "<i>直接读取自已绑定的 Google 日历 [DDL] 历史事件。</i>"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("返回待办 DDL", callback_data="p:ddl"),
+                    InlineKeyboardButton("管理 Google 日历", callback_data="p:cal"),
+                ],
+                [InlineKeyboardButton("返回控制中心", callback_data="p:home")],
+            ]
+        )
+        return text, kb
+
+    upcoming = ddls or []
+    upcoming_holidays = get_upcoming_holidays(now_date, limit=3)
+    quote_lines: list[str] = ["<b>未来 DDL</b>"]
+    if upcoming:
+        for item in upcoming[:20]:
+            cd_lbl = format_ddl_countdown(
+                item["target_date"], item.get("time_range", ""), now=now_dt, compact=True
+            )
+            dt_lbl = _format_compact_ddl_dt(
+                item["target_date"], item.get("time_range", ""), today=now_date
+            )
+            title_part = _format_ddl_title_with_remark(
+                item["title"], item.get("remark", ""), bold_title=False
+            )
+            quote_lines.append(
+                f"• <code>{html.escape(cd_lbl)}</code>  {title_part} (<code>{html.escape(dt_lbl)}</code>)"
+            )
+    else:
+        quote_lines.append("• 日历中暂无带 [DDL] 标签的未来事项")
+
+    if errors:
+        quote_lines.append("")
+        for lbl, err in errors:
+            quote_lines.append(f"异常（{html.escape(lbl)}）：<code>{html.escape(err)}</code>")
+
+    quote_lines.append("")
+    quote_lines.append("<b>近期节假</b>")
+    for h_name, h_days, h_date in upcoming_holidays:
+        h_cd = format_holiday_countdown(h_days)
+        h_dt = _format_compact_ddl_dt(h_date, "", today=now_date)
+        quote_lines.append(
+            f"• <code>{html.escape(h_cd)}</code>  {html.escape(h_name)} (<code>{html.escape(h_dt)}</code>)"
+        )
+
+    cnt_suffix = f"（共 {len(upcoming)} 项）" if upcoming else ""
+    text = (
+        f"<b>DDL 看板{cnt_suffix}</b>\n\n"
+        f"<blockquote>{chr(10).join(quote_lines)}</blockquote>\n\n"
+        "<i>在 Google 日历任意事件标题加入 <code>[DDL]</code>（地点填考场或备注），即自动同步到早报、每日邮件并提前 24 小时提醒。</i>"
+    )
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("刷新 DDL", callback_data="p:ddl"),
+                InlineKeyboardButton("历史 DDL", callback_data="p:ddl_hist"),
+            ],
+            [
+                InlineKeyboardButton("管理 Google 日历", callback_data="p:cal"),
+                InlineKeyboardButton("返回控制中心", callback_data="p:home"),
+            ],
+        ]
+    )
+    return text, kb
+
+
 def build_calendar_panel_sync(
     events: list[dict] | None = None,
     errors: list[tuple[str, str]] | None = None,
     now: datetime | None = None,
+    ddls: list[dict] | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
-    """构建日历管理与未来 24h 日程预览面板"""
+    """构建日历管理与未来 24h 日程 / [DDL] 预览面板"""
     cur_now = now or datetime.now(TIMEZONE)
     sources = list_calendar_sources_indexed()
     lines = ["<b>Google 日历管理</b>", ""]
@@ -4505,18 +4492,25 @@ def build_calendar_panel_sync(
         lines.append("<blockquote>" + "\n".join(src_block) + "</blockquote>")
     else:
         lines.append(
-            "<blockquote><i>尚未绑定日历。绑定后，每天 08:00 邮件将在倒计时下方自动汇总未来 24 小时日程。</i></blockquote>"
+            "<blockquote><i>尚未绑定日历。绑定后，每天 08:00 邮件将自动汇总日历中的 [DDL] 倒数与未来 24 小时时间轴。</i></blockquote>"
         )
 
     if sources and events is not None:
         show_cal = len(sources) > 1
-        ev_block = ["<b>未来 24 小时日程</b>"]
+        ev_block: list[str] = []
+        if ddls is not None:
+            ev_block.append(f"<b>已识别未来 [DDL]：{len(ddls)} 项</b>（发送 /ddl 查看全部）")
+            ev_block.append("")
+        ev_block.append("<b>未来 24 小时日程</b>")
         if events:
             for ev in events[:12]:
-                badge, meta_txt, _ = _format_calendar_event_display(ev, cur_now, show_calendar_name=show_cal)
+                badge, _, _ = _format_calendar_event_display(ev, cur_now, show_calendar_name=show_cal)
                 loc = (ev.get("location") or "").strip()
                 extra = f"  <i>{html.escape(loc)}</i>" if loc else ""
-                ev_block.append(f"• <code>{html.escape(badge)}</code>  <b>{html.escape(ev['title'])}</b>{extra}")
+                ddl_pfx = "[DDL] " if ev.get("is_ddl") else ""
+                ev_block.append(
+                    f"• <code>{html.escape(badge)}</code>  <b>{ddl_pfx}{html.escape(ev['title'])}</b>{extra}"
+                )
         else:
             ev_block.append("<i>未来 24 小时暂无有效日程（邮件中将自动隐藏此板块）。</i>")
         if errors:
@@ -4528,26 +4522,29 @@ def build_calendar_panel_sync(
     lines.extend(
         [
             "",
-            "快捷命令：<code>/cal add [别名] &lt;iCal秘密链接&gt;</code> · 删除：<code>/cal del 序号</code>",
+            "快捷命令：<code>/cal add [别名] &lt;iCal秘密链接&gt;</code>  删除：<code>/cal del 序号</code>  DDL：<code>/ddl</code>",
         ]
     )
 
     kb_rows = [
         [
             InlineKeyboardButton("添加 Google 日历", callback_data="i:add_cal"),
-            InlineKeyboardButton("刷新 24h 预览", callback_data="p:cal"),
+            InlineKeyboardButton("刷新日历预览", callback_data="p:cal"),
         ]
     ]
     if sources:
         kb_rows.append(
             [
+                InlineKeyboardButton("查看 DDL 看板", callback_data="p:ddl"),
                 InlineKeyboardButton("移除日历", callback_data="p:cdel"),
-                InlineKeyboardButton("返回邮件与日历", callback_data="p:mail"),
             ]
         )
-    else:
-        kb_rows.append([InlineKeyboardButton("返回邮件与日历", callback_data="p:mail")])
-    kb_rows.append([InlineKeyboardButton("返回控制中心", callback_data="p:home")])
+    kb_rows.append(
+        [
+            InlineKeyboardButton("返回邮件与日历", callback_data="p:mail"),
+            InlineKeyboardButton("返回控制中心", callback_data="p:home"),
+        ]
+    )
     return "\n".join(lines), InlineKeyboardMarkup(kb_rows)
 
 
@@ -4575,10 +4572,29 @@ def _format_calendar_duration_compact(minutes: int) -> str:
         return ""
     h, m = divmod(minutes, 60)
     if h and m:
+        if m == 30:
+            return f"{h}.5h"
         return f"{h}h{m}m"
     if h:
         return f"{h}h"
     return f"{m}m"
+
+
+def _format_calendar_axis_tick(dt: datetime) -> str:
+    """日历左轴简洁时间刻度：整点省略 :00（如 7、8、18、21），非整点保留分钟（如 21:30）"""
+    if dt.minute == 0:
+        return str(dt.hour)
+    return f"{dt.hour}:{dt.minute:02d}"
+
+
+def _calendar_intermediate_hours(st: datetime, ed: datetime) -> list[datetime]:
+    """返回严格位于 (st, ed) 开区间内的全部整点时刻"""
+    res: list[datetime] = []
+    cur = st.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+    while cur < ed:
+        res.append(cur)
+        cur += timedelta(hours=1)
+    return res
 
 
 def build_calendar_daygrid_html(
@@ -4586,17 +4602,50 @@ def build_calendar_daygrid_html(
     now: datetime,
     show_cal_name: bool = False,
 ) -> str:
-    """生成 Apple / Notion Calendar 风格小时刻度日视图时间线（纯内联表格，支持并行重叠分栏、长空闲折叠与统一双行备注，零 Emoji）"""
+    """
+    莫兰迪雾蓝灰日历标尺时间轴（方案 B v4 定稿）：
+    - 锁定 44px 左列（colgroup + nowrap，杜绝移动端竖排崩坏）
+    - 关键起止时刻：深色数字（去 :00）与右侧实线水平边垂直居中严格齐平
+    - 中间非关键整点（如 8-12 间的 9/10/11）：淡灰纯数字（无多余横杠）按真实时间比例纵向等距对齐
+    - 直接渲染在同 tr 右侧 td 上保证 100% 等高零假白缝；零「进行中」；无顶部「明日 MM-DD」冗余标注
+    """
     if not cal_list:
         return ""
     all_day_evs = [e for e in cal_list if e["is_all_day"]]
     timed_evs = [e for e in cal_list if not e["is_all_day"]]
-    today = now.date()
-    tomorrow = today + timedelta(days=1)
+
+    # 配色 1：莫兰迪雾蓝灰
+    P_LONG_BG = "#eef2f6"
+    P_LONG_BAR = "#527191"
+    P_LONG_TITLE = "#18212b"
+    P_LONG_META = "#5e7083"
+    P_LONG_DUR_BG = "#e0e8f1"
+    P_LONG_DUR_FG = "#3f5d7a"
+
+    P_SHORT_BG = "#f8f9fa"
+    P_SHORT_BAR = "#bcc6d0"
+    P_SHORT_BORDER = "1px solid #eef0f3"
+    P_SHORT_TITLE = "#232930"
+    P_SHORT_META = "#7a8490"
+    P_SHORT_DUR_BG = "#eef1f4"
+    P_SHORT_DUR_FG = "#6b7683"
+
+    P_DDL_BG = "#fdf0ec"
+    P_DDL_BAR = "#c45d3e"
+    P_DDL_META = "#9c4d35"
+    P_DDL_DUR_BG = "#f6ddd4"
+    P_DDL_DUR_FG = "#a84a2d"
+
+    P_TICK_BOLD = "#2c3844"
+    P_TICK_MID = "#6f7b87"
+    P_TICK_INTER = "#a9b3be"
+    P_TICK_DASH = "#cfd7df"
+    P_RULE_BOLD = "#dce3ea"
+    P_RULE_SOFT = "#edf0f3"
 
     parts: list[str] = []
 
-    # 1. 全天日程：置于时间网格顶部的柔和暖色条（若有地点/备注则优雅另起一行）
+    # 1. 非 [DDL] 全天日程：置于时间标尺顶部的柔和莫兰迪灰蓝条
     if all_day_evs:
         ad_items: list[str] = []
         for idx_a, ev in enumerate(all_day_evs):
@@ -4608,242 +4657,277 @@ def build_calendar_daygrid_html(
             if show_cal_name and (ev.get("calendar") or "").strip():
                 meta_bits.append(ev["calendar"].strip())
             meta_div = (
-                '<div style="margin-top:3px;font-size:12px;color:#7a7065;line-height:1.4;">'
+                f'<div style="margin-top:3px;font-size:11.5px;color:{P_SHORT_META};line-height:1.4;">'
                 f'{html.escape("  ".join(meta_bits))}</div>'
                 if meta_bits
                 else ""
             )
             ad_items.append(
-                f'<div style="{mt}padding:8px 12px;background:#f3efe7;border-left:3px solid #9e9283;'
+                f'<div style="{mt}padding:8px 11px;background:#f4f6f8;border-left:3px solid #8a9bab;'
                 'border-radius:0 6px 6px 0;line-height:1.4;">'
                 '<div>'
                 '<span style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
-                'font-size:11px;font-weight:600;color:#7d7266;margin-right:8px;">全天</span>'
-                f'<span style="font-size:14px;font-weight:600;color:#1f1b17;">{html.escape(ev["title"])}</span>'
+                'font-size:10.5px;font-weight:600;color:#5e7083;margin-right:8px;">全天</span>'
+                f'<span style="font-size:13.5px;font-weight:600;color:{P_LONG_TITLE};">{html.escape(ev["title"])}</span>'
                 '</div>'
                 f'{meta_div}</div>'
             )
-        mb = "margin-bottom:18px;" if timed_evs else ""
+        mb = "margin-bottom:14px;" if timed_evs else ""
         parts.append(f'<div style="{mb}">' + "".join(ad_items) + "</div>")
 
-    # 2. 定时日程：按真实分钟比例伸缩的整点刻度时间网格（空闲 >2h 或跨夜自动折叠）
+    # 2. 定时日程标尺时间轴
     if timed_evs:
-        clusters: list[list[dict]] = []
-        for ev in timed_evs:
-            if not clusters:
-                clusters.append([ev])
-                continue
-            prev_end = max(
-                (x["end_dt"] if x["end_dt"] > x["start_dt"] else x["start_dt"] + timedelta(minutes=30))
-                for x in clusters[-1]
+        PX_PER_HOUR = 30.0
+        MIN_CARD_H = 52
+        MAX_CARD_H = 148
+        ROW_H = 14
+        rows: list[str] = []
+
+        def _key_tick_row(dt: datetime, bold: bool = False, muted: bool = False) -> str:
+            lbl = _format_calendar_axis_tick(dt)
+            txt_col = P_TICK_BOLD if bold else (P_TICK_INTER if muted else P_TICK_MID)
+            txt_wt = "600" if bold else "500"
+            rule_col = P_RULE_BOLD if bold else P_RULE_SOFT
+            return (
+                '<tr>'
+                '<td width="44" style="width:44px;min-width:44px;max-width:44px;white-space:nowrap;'
+                'vertical-align:middle;text-align:right;padding:0 9px 0 0;'
+                'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
+                f'font-size:11px;font-weight:{txt_wt};color:{txt_col};line-height:1.15;">'
+                f'{html.escape(lbl)}</td>'
+                '<td style="vertical-align:middle;padding:0;">'
+                f'<div style="border-top:1px solid {rule_col};height:0;font-size:0;line-height:0;">&nbsp;</div>'
+                '</td></tr>'
             )
-            gap_min = (ev["start_dt"] - prev_end).total_seconds() / 60.0
-            cross_day = ev["start_dt"].date() > clusters[-1][-1]["start_dt"].date()
-            if cross_day or gap_min > 120:
-                clusters.append([ev])
-            else:
-                clusters[-1].append(ev)
 
-        px_per_min = 0.85  # 1 小时约 51px，30 分钟约 26px，紧凑清晰且比例真实
-        cluster_blocks: list[str] = []
+        def _build_left_inter_hours(st: datetime, ed: datetime, total_h: int) -> str:
+            inter = _calendar_intermediate_hours(st, ed)
+            if not inter:
+                return "&nbsp;"
+            total_secs = max(1.0, (ed - st).total_seconds())
+            items: list[tuple[int, str]] = []
+            for h_dt in inter:
+                frac = (h_dt - st).total_seconds() / total_secs
+                y = max(11, min(total_h - 11, int(round(frac * total_h))))
+                if items and y - items[-1][0] < 16:
+                    continue
+                items.append((y, _format_calendar_axis_tick(h_dt)))
+            if not items:
+                return "&nbsp;"
 
-        for c_idx, cluster in enumerate(clusters):
-            # 若首条日程已在明日，展示清晰跨日提示
-            if c_idx == 0 and cluster[0]["start_dt"].date() > today:
-                d0 = cluster[0]["start_dt"].date()
-                d0_lbl = f"明日 {d0.strftime('%m-%d')}" if d0 == tomorrow else d0.strftime("%m-%d")
-                cluster_blocks.append(
-                    '<div style="margin:0 0 10px 56px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
-                    f'font-size:11px;font-weight:600;color:#8b8176;letter-spacing:0.04em;">{html.escape(d0_lbl)}</div>'
-                )
-
-            # 集群间折叠带（长空闲或跨日）
-            if c_idx > 0:
-                prev_end = max(
-                    (x["end_dt"] if x["end_dt"] > x["start_dt"] else x["start_dt"] + timedelta(minutes=30))
-                    for x in clusters[c_idx - 1]
-                )
-                cur_start = cluster[0]["start_dt"]
-                cross_day = cur_start.date() > clusters[c_idx - 1][-1]["start_dt"].date()
-                gap_min = max(0, int(round((cur_start - prev_end).total_seconds() / 60.0)))
-                if cross_day:
-                    d_lbl = f"明日 {cur_start.strftime('%m-%d')}" if cur_start.date() == tomorrow else cur_start.strftime("%m-%d")
-                    fold_txt = d_lbl
-                else:
-                    fold_txt = f"{prev_end.strftime('%H:%M')} - {cur_start.strftime('%H:%M')}  空闲 {_format_calendar_duration_compact(gap_min)}"
-                cluster_blocks.append(
-                    '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
-                    'style="border-collapse:collapse;margin:8px 0;"><tr>'
-                    '<td style="width:46px;padding:4px 10px 4px 0;text-align:right;vertical-align:middle;">'
+            sub_rows: list[str] = []
+            cursor = 0
+            for y, lbl in items:
+                top = max(cursor, min(total_h - ROW_H, y - ROW_H // 2))
+                gap = top - cursor
+                if gap > 0:
+                    sub_rows.append(
+                        f'<tr><td style="height:{gap}px;line-height:{gap}px;padding:0;font-size:0;">&nbsp;</td></tr>'
+                    )
+                sub_rows.append(
+                    f'<tr><td style="height:{ROW_H}px;line-height:{ROW_H}px;padding:0 9px 0 0;'
+                    'vertical-align:middle;text-align:right;white-space:nowrap;">'
                     '<span style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
-                    'font-size:10px;color:#c2b7a8;">•••</span></td>'
-                    '<td style="padding:4px 0;vertical-align:middle;">'
-                    '<div style="border-top:1px dashed #e3dacb;padding-top:6px;'
-                    'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
-                    f'font-size:11px;color:#9a9085;letter-spacing:0.03em;">{html.escape(fold_txt)}</div>'
-                    '</td></tr></table>'
+                    f'font-size:10px;font-weight:400;color:{P_TICK_INTER};line-height:{ROW_H}px;">'
+                    f'{html.escape(lbl)}</span></td></tr>'
                 )
+                cursor = top + ROW_H
+            rem = max(0, total_h - cursor)
+            if rem > 0:
+                sub_rows.append(
+                    f'<tr><td style="height:{rem}px;line-height:{rem}px;padding:0;font-size:0;">&nbsp;</td></tr>'
+                )
+            return (
+                '<table role="presentation" width="44" cellpadding="0" cellspacing="0" '
+                'style="width:44px;border-collapse:collapse;">'
+                + "".join(sub_rows)
+                + '</table>'
+            )
 
-            # 贪心区间着泳道：并行重叠日程自动分栏展示，绝不漏显
-            lane_ends: list[datetime] = []
-            ev_with_lane: list[tuple[dict, datetime, int]] = []
-            for ev in cluster:
-                vis_ed = ev["end_dt"] if ev["end_dt"] > ev["start_dt"] else ev["start_dt"] + timedelta(minutes=30)
-                placed_lane = -1
-                for l_idx, l_end in enumerate(lane_ends):
-                    if ev["start_dt"] >= l_end:
-                        lane_ends[l_idx] = vis_ed
-                        placed_lane = l_idx
-                        break
-                if placed_lane < 0:
-                    placed_lane = len(lane_ends)
-                    lane_ends.append(vis_ed)
-                ev_with_lane.append((ev, vis_ed, placed_lane))
-            num_lanes = max(1, len(lane_ends))
+        running_max_end: datetime | None = None
+        prev_was_key_adjacent = False
 
-            # 收集关键时间切点：整点刻度 + 每个事件起止点
-            c_start = min(e["start_dt"] for e, _, _ in ev_with_lane)
-            c_end = max(ved for _, ved, _ in ev_with_lane)
-            pts_set: set[datetime] = set()
-            h_cur = c_start.replace(minute=0, second=0, microsecond=0)
-            while h_cur <= c_end:
-                if h_cur >= c_start:
-                    pts_set.add(h_cur)
-                h_cur += timedelta(hours=1)
-            for ev, vis_ed, _ in ev_with_lane:
-                pts_set.add(ev["start_dt"])
-                pts_set.add(vis_ed)
-            pts = sorted(pts_set)
-            n_slices = len(pts) - 1
+        for idx, ev in enumerate(timed_evs):
+            st_dt: datetime = ev["start_dt"]
+            raw_ed: datetime = ev["end_dt"]
+            vis_ed: datetime = raw_ed if raw_ed > st_dt else st_dt + timedelta(minutes=30)
+            dur_min = max(0, int(round((raw_ed - st_dt).total_seconds() / 60.0)))
+            vis_dur_min = max(30, int(round((vis_ed - st_dt).total_seconds() / 60.0)))
+            is_ddl = bool(ev.get("is_ddl"))
+            is_long = dur_min >= 120
+            is_overlap = running_max_end is not None and st_dt < running_max_end
 
-            # 预计算每条时间切片高度（单切片限幅，避免超长 6h 事项拉出巨大空白框）
-            slice_heights: list[int] = []
-            for i in range(n_slices):
-                mins = max(15, int(round((pts[i + 1] - pts[i]).total_seconds() / 60.0)))
-                slice_heights.append(max(22, min(52, int(round(mins * px_per_min)))))
-
-            # 映射 (lane, slice_idx) -> (ev, rowspan) 及占用表
-            lane_start_map: dict[tuple[int, int], tuple[dict, int]] = {}
-            lane_covered: set[tuple[int, int]] = set()
-            for ev, vis_ed, l_idx in ev_with_lane:
-                s_i = pts.index(ev["start_dt"])
-                e_i = pts.index(vis_ed)
-                lane_start_map[(l_idx, s_i)] = (ev, e_i - s_i)
-                for k in range(s_i, e_i):
-                    lane_covered.add((l_idx, k))
-
-            lane_width_pct = int(100 // num_lanes)
-            grid_rows: list[str] = []
-
-            for i in range(n_slices):
-                t0 = pts[i]
-                row_h = slice_heights[i]
-                is_hour_tick = t0.minute == 0
-                is_any_ev_start = any((l_idx, i) in lane_start_map for l_idx in range(num_lanes))
-                show_tick = is_hour_tick or is_any_ev_start
-                tick_lbl = t0.strftime("%H:%M") if show_tick else ""
-                tick_color = "#8b8176" if is_hour_tick else "#a89d8f"
-                top_rule = "border-top:1px solid #f0ebe2;" if is_hour_tick else ""
-
-                lane_cells: list[str] = []
-                for l_idx in range(num_lanes):
-                    gutter_pad = "padding-left:4px;" if l_idx > 0 else ""
-                    if (l_idx, i) in lane_start_map:
-                        ev, rspan = lane_start_map[(l_idx, i)]
-                        st_dt, ed_dt = ev["start_dt"], ev["end_dt"]
-                        dur_m = max(0, int(round((ed_dt - st_dt).total_seconds() / 60.0)))
-                        is_urgent = (st_dt <= now < ed_dt) or (timedelta(0) <= (st_dt - now) <= timedelta(hours=2))
-                        bg = "#faeae4" if is_urgent else "#f3efe7"
-                        bar = "#c45d3e" if is_urgent else "#9e9283"
-                        sub_col = "#9c4d35" if is_urgent else "#7a7065"
-
-                        if ed_dt > st_dt:
-                            if ed_dt.date() == st_dt.date():
-                                span_str = f"{st_dt.strftime('%H:%M')}-{ed_dt.strftime('%H:%M')}"
-                            else:
-                                span_str = f"{st_dt.strftime('%H:%M')}-次日 {ed_dt.strftime('%H:%M')}"
+            if idx > 0 and running_max_end is not None and not is_overlap:
+                gap_min = int(round((st_dt - running_max_end).total_seconds() / 60.0))
+                cross_day = st_dt.date() > running_max_end.date()
+                if gap_min >= 15 or cross_day:
+                    rows.append(_key_tick_row(running_max_end, bold=False))
+                    prev_was_key_adjacent = False
+                    if not cross_day and gap_min <= 120:
+                        inter_g = _calendar_intermediate_hours(running_max_end, st_dt)
+                        if inter_g:
+                            g_pts = [running_max_end] + inter_g + [st_dt]
+                            for gi in range(len(g_pts) - 1):
+                                seg_min = max(1, int(round((g_pts[gi + 1] - g_pts[gi]).total_seconds() / 60.0)))
+                                seg_px = max(14, int(round((seg_min / 60.0) * PX_PER_HOUR)))
+                                if gi > 0:
+                                    rows.append(
+                                        '<tr>'
+                                        '<td width="44" style="width:44px;min-width:44px;white-space:nowrap;'
+                                        'vertical-align:middle;text-align:right;padding:0 9px 0 0;'
+                                        'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
+                                        f'font-size:10px;color:{P_TICK_INTER};line-height:1;">'
+                                        f'{html.escape(_format_calendar_axis_tick(g_pts[gi]))}</td>'
+                                        '<td style="vertical-align:middle;padding:0;">'
+                                        f'<div style="border-top:1px dashed {P_TICK_DASH};height:0;font-size:0;line-height:0;">&nbsp;</div>'
+                                        '</td></tr>'
+                                    )
+                                rows.append(
+                                    '<tr>'
+                                    f'<td width="44" style="width:44px;height:{seg_px}px;padding:0;font-size:0;line-height:0;">&nbsp;</td>'
+                                    f'<td style="height:{seg_px}px;padding:0;font-size:0;line-height:0;">&nbsp;</td>'
+                                    '</tr>'
+                                )
                         else:
-                            span_str = st_dt.strftime("%H:%M")
-
-                        sub_parts: list[str] = []
-                        if st_dt < now < ed_dt:
-                            sub_parts.append("进行中")
-                        sub_parts.append(span_str)
-                        loc = (ev.get("location") or "").strip()
-                        if loc:
-                            sub_parts.append(loc)
-                        if show_cal_name and (ev.get("calendar") or "").strip():
-                            sub_parts.append(ev["calendar"].strip())
-
-                        # 所有事项统一清晰双行（标题行 + 时间/地点备注另起一行，短事项同样整齐易读）
-                        pad_css = "padding:7px 11px;" if dur_m <= 35 else "padding:9px 12px;"
-                        total_px = sum(slice_heights[k] for k in range(i, i + rspan))
-                        box_min_h = max(44, min(160, total_px - 4))
-                        inner = (
-                            '<div style="font-size:14.5px;font-weight:600;color:#1f1b17;line-height:1.38;">'
-                            f'{html.escape(ev["title"])}</div>'
-                            f'<div style="margin-top:3px;font-size:12px;color:{sub_col};line-height:1.45;">'
-                            '<span style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;">'
-                            f'{html.escape(sub_parts[0])}</span>'
-                            + (
-                                f'&nbsp;&nbsp;{html.escape("  ".join(sub_parts[1:]))}'
-                                if len(sub_parts) > 1
-                                else ""
+                            gap_h = max(24, int(round((gap_min / 60.0) * PX_PER_HOUR)))
+                            rows.append(
+                                '<tr>'
+                                f'<td width="44" style="width:44px;height:{gap_h}px;padding:0;font-size:0;line-height:0;">&nbsp;</td>'
+                                f'<td style="height:{gap_h}px;padding:0 0 0 10px;vertical-align:middle;">'
+                                '<span style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
+                                f'font-size:10.5px;color:{P_TICK_INTER};">空档 {_format_calendar_duration_compact(gap_min)}</span></td>'
+                                '</tr>'
                             )
-                            + '</div>'
-                        )
-                        lane_cells.append(
-                            f'<td rowspan="{rspan}" width="{lane_width_pct}%" '
-                            f'style="vertical-align:top;padding:2px 0;{gutter_pad}">'
-                            f'<div style="min-height:{box_min_h}px;box-sizing:border-box;'
-                            f'background:{bg};border-left:3px solid {bar};'
-                            f'border-radius:0 6px 6px 0;{pad_css}">'
-                            f'{inner}</div></td>'
-                        )
-                    elif (l_idx, i) not in lane_covered:
-                        lane_cells.append(
-                            f'<td width="{lane_width_pct}%" '
-                            f'style="height:{row_h}px;{top_rule}padding:0;{gutter_pad}'
-                            'font-size:0;line-height:0;">&nbsp;</td>'
+                    else:
+                        fold_lbl = f"空闲 {_format_calendar_duration_compact(gap_min)}" if gap_min > 0 else "次日"
+                        rows.append(
+                            '<tr>'
+                            '<td width="44" style="width:44px;padding:9px 9px 9px 0;text-align:right;vertical-align:middle;">&nbsp;</td>'
+                            '<td style="padding:9px 0;vertical-align:middle;">'
+                            f'<div style="border-top:1px dashed {P_TICK_DASH};padding-top:5px;'
+                            'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
+                            f'font-size:10.5px;color:{P_TICK_INTER};letter-spacing:0.03em;">{html.escape(fold_lbl)}</div>'
+                            '</td></tr>'
                         )
 
-                grid_rows.append(
-                    '<tr>'
-                    f'<td style="width:46px;height:{row_h}px;padding:2px 10px 0 0;text-align:right;vertical-align:top;">'
-                    '<span style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
-                    f'font-size:11px;color:{tick_color};line-height:1;">{html.escape(tick_lbl)}</span>'
-                    '</td>'
-                    + "".join(lane_cells)
-                    + '</tr>'
+            rows.append(_key_tick_row(st_dt, bold=(is_ddl or is_long or prev_was_key_adjacent)))
+
+            raw_h = int(round((vis_dur_min / 60.0) * PX_PER_HOUR))
+            card_h = max(MIN_CARD_H, min(MAX_CARD_H, raw_h))
+            if len(_calendar_intermediate_hours(st_dt, vis_ed)) == 1 and card_h < 58:
+                card_h = 58
+
+            st_s = st_dt.strftime("%H:%M")
+            if raw_ed > st_dt:
+                if raw_ed.date() == st_dt.date():
+                    span_str = f"{st_s}-{raw_ed.strftime('%H:%M')}"
+                else:
+                    span_str = f"{st_s}-次日 {raw_ed.strftime('%H:%M')}"
+            else:
+                span_str = st_s
+
+            dur_lbl = _format_calendar_duration_compact(dur_min)
+
+            if is_ddl:
+                bg = P_DDL_BG
+                bar = P_DDL_BAR
+                title_col = P_LONG_TITLE
+                meta_col = P_DDL_META
+                dur_bg = P_DDL_DUR_BG
+                dur_fg = P_DDL_DUR_FG
+                extra_border = ""
+            elif is_long:
+                bg = P_LONG_BG
+                bar = P_LONG_BAR
+                title_col = P_LONG_TITLE
+                meta_col = P_LONG_META
+                dur_bg = P_LONG_DUR_BG
+                dur_fg = P_LONG_DUR_FG
+                extra_border = ""
+            else:
+                bg = P_SHORT_BG
+                bar = P_SHORT_BAR
+                title_col = P_SHORT_TITLE
+                meta_col = P_SHORT_META
+                dur_bg = P_SHORT_DUR_BG
+                dur_fg = P_SHORT_DUR_FG
+                extra_border = (
+                    f"border-top:{P_SHORT_BORDER};border-right:{P_SHORT_BORDER};border-bottom:{P_SHORT_BORDER};"
                 )
 
-            # 最后一个集群底部收尾刻度线
-            if c_idx == len(clusters) - 1:
-                end_lbl = pts[-1].strftime("%H:%M")
-                grid_rows.append(
-                    '<tr>'
-                    '<td style="width:46px;padding:2px 10px 0 0;text-align:right;vertical-align:top;">'
-                    '<span style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
-                    f'font-size:11px;color:#b2a696;line-height:1;">{html.escape(end_lbl)}</span>'
-                    '</td>'
-                    f'<td colspan="{num_lanes}" style="border-top:1px solid #f0ebe2;height:4px;padding:0;'
-                    'font-size:0;line-height:0;">&nbsp;</td>'
-                    '</tr>'
-                )
-
-            cluster_blocks.append(
-                '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
-                'style="border-collapse:collapse;">'
-                + "".join(grid_rows)
-                + "</table>"
+            ddl_tag = (
+                '<span style="display:inline-block;padding:0 5px;margin-right:6px;border-radius:3px;'
+                f'background:{P_DDL_BAR};color:#ffffff;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
+                'font-size:10px;font-weight:600;line-height:1.55;vertical-align:1px;">DDL</span>'
+                if is_ddl
+                else ""
             )
 
-        parts.append("".join(cluster_blocks))
+            rhs_badges: list[str] = []
+            if is_overlap:
+                rhs_badges.append(
+                    '<span style="display:inline-block;padding:1px 5px;margin-right:4px;border-radius:4px;'
+                    f'background:{P_SHORT_DUR_BG};color:{P_SHORT_DUR_FG};font-size:10px;font-weight:600;">并行</span>'
+                )
+            if dur_lbl:
+                rhs_badges.append(
+                    f'<span style="display:inline-block;padding:1px 6px;border-radius:4px;background:{dur_bg};color:{dur_fg};'
+                    f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:10.5px;font-weight:600;">'
+                    f'{html.escape(dur_lbl)}</span>'
+                )
+            rhs_cell = (
+                '<td style="vertical-align:baseline;text-align:right;white-space:nowrap;">'
+                + "".join(rhs_badges)
+                + '</td>'
+                if rhs_badges
+                else ""
+            )
+
+            sub_bits: list[str] = []
+            loc = (ev.get("location") or "").strip()
+            if loc:
+                sub_bits.append(loc)
+            if show_cal_name and (ev.get("calendar") or "").strip():
+                sub_bits.append(ev["calendar"].strip())
+
+            left_ruler_html = _build_left_inter_hours(st_dt, vis_ed, card_h)
+
+            rows.append(
+                '<tr>'
+                f'<td width="44" style="width:44px;min-width:44px;max-width:44px;vertical-align:top;padding:0;">{left_ruler_html}</td>'
+                f'<td style="height:{card_h}px;vertical-align:top;padding:7px 9px 7px 10px;'
+                f'background:{bg};{extra_border}border-left:3px solid {bar};border-radius:0 6px 6px 0;">'
+                '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;"><tr>'
+                f'<td style="vertical-align:baseline;padding-right:6px;font-size:13.5px;font-weight:600;color:{title_col};line-height:1.38;">'
+                f'{ddl_tag}{html.escape(ev["title"])}</td>'
+                f'{rhs_cell}'
+                '</tr></table>'
+                f'<div style="margin-top:3px;font-size:11.5px;color:{meta_col};line-height:1.4;">'
+                '<span style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;">'
+                f'{html.escape(span_str)}</span>'
+                + (f'&nbsp;&nbsp;<span>{html.escape("  ".join(sub_bits))}</span>' if sub_bits else '')
+                + '</div></td></tr>'
+            )
+
+            if running_max_end is None or vis_ed > running_max_end:
+                running_max_end = vis_ed
+            prev_was_key_adjacent = is_ddl or is_long
+
+        if running_max_end is not None:
+            rows.append(_key_tick_row(running_max_end, bold=False, muted=True))
+
+        parts.append(
+            '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+            'style="border-collapse:collapse;table-layout:fixed;">'
+            '<colgroup><col style="width:44px;"><col></colgroup>'
+            + "".join(rows)
+            + '</table>'
+        )
 
     return (
-        '<tr><td style="padding:24px 28px 26px;background:#ffffff;border-bottom:1px solid #efeae0;">'
+        '<tr><td style="padding:20px 20px 22px;background:#ffffff;border-bottom:1px solid #efeae0;">'
         '<div style="font-size:11px;font-weight:600;letter-spacing:0.14em;color:#8b8176;'
-        'margin-bottom:14px;">日历</div>'
+        'margin-bottom:12px;">日历</div>'
         + "".join(parts)
         + "</td></tr>"
     )
@@ -4880,7 +4964,7 @@ def build_daily_email_content(
     header_cid: str = "",
     calendar_events: list[dict] | None = None,
 ) -> tuple[str, str, str]:
-    """生成暖纸刊物风每日邮件（支持 CID 头图、分层日程倒计时/Google 日历时间线/节假、剔除一切元信息与空占位，零 Emoji）"""
+    """生成暖纸刊物风每日邮件（支持 CID 头图、日历 [DDL] 汇总 / 莫兰迪雾蓝灰日历时间轴 / 节假，零 Emoji、零进行中）"""
     wd_en = WEEKDAY_EN[now.weekday()]
     date_pill = f"{now.strftime('%m.%d')} {wd_en}"
     subject = date_pill
@@ -4894,13 +4978,13 @@ def build_daily_email_content(
     # ---- 纯文本正文 ----
     txt_lines: list[str] = [date_pill]
     if upcoming_targets:
-        txt_lines.extend(["", "日程"])
+        txt_lines.extend(["", "DDL"])
         for t in upcoming_targets:
             d_cnt = int(t["days"])
-            badge = t.get("countdown") or format_target_countdown(
+            badge = t.get("countdown") or format_ddl_countdown(
                 t["target_date"], t.get("time_range", ""), now=now
             )
-            dt_lbl = _format_target_datetime_label(
+            dt_lbl = _format_ddl_datetime_label(
                 t["target_date"],
                 d_cnt,
                 t.get("time_range", ""),
@@ -4938,21 +5022,21 @@ def build_daily_email_content(
             '</td></tr>'
         )
 
-    sched_section_html = ""
+    ddl_section_html = ""
     if upcoming_targets:
-        sched_rows: list[str] = []
+        ddl_rows: list[str] = []
         for idx_t, t in enumerate(upcoming_targets):
             d_cnt = int(t["days"])
-            badge_txt = t.get("countdown") or format_target_countdown(
+            badge_txt = t.get("countdown") or format_ddl_countdown(
                 t["target_date"], t.get("time_range", ""), now=now
             )
-            is_urgent = d_cnt <= 0 or badge_txt in ("今天", "进行中", "已开始") or (
+            is_urgent = d_cnt <= 0 or badge_txt == "今天" or (
                 "天" not in badge_txt and badge_txt != "今日已结束"
             )
             badge_bg = "#c45d3e" if is_urgent else "#f4efe6"
             badge_fg = "#ffffff" if is_urgent else "#5c544b"
             dt_lbl = html.escape(
-                _format_target_datetime_label(
+                _format_ddl_datetime_label(
                     t["target_date"],
                     d_cnt,
                     t.get("time_range", ""),
@@ -4970,37 +5054,37 @@ def build_daily_email_content(
                     f'&nbsp;&nbsp;<span style="color:#6d6359;">{html.escape(rm)}</span>'
                 )
             row_border = "border-top:1px solid #f0ebe2;" if idx_t > 0 else ""
-            row_pad = "padding:13px 0 0;" if idx_t == len(upcoming_targets) - 1 and idx_t > 0 else (
-                "padding:0 0 13px;" if idx_t == 0 and len(upcoming_targets) > 1 else (
-                    "padding:0;" if len(upcoming_targets) == 1 else "padding:13px 0;"
+            row_pad = "padding:12px 0 0;" if idx_t == len(upcoming_targets) - 1 and idx_t > 0 else (
+                "padding:0 0 12px;" if idx_t == 0 and len(upcoming_targets) > 1 else (
+                    "padding:0;" if len(upcoming_targets) == 1 else "padding:12px 0;"
                 )
             )
-            sched_rows.append(
+            ddl_rows.append(
                 '<tr>'
                 f'<td style="{row_pad}{row_border}">'
                 '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
                 'style="border-collapse:collapse;"><tr>'
-                '<td style="vertical-align:baseline;padding-right:12px;">'
+                '<td style="vertical-align:baseline;padding-right:10px;">'
                 f'<span style="font-size:15px;font-weight:600;color:#1f1b17;line-height:1.45;">'
                 f'{html.escape(t["title"])}</span></td>'
                 '<td style="vertical-align:baseline;text-align:right;white-space:nowrap;">'
-                f'<span style="display:inline-block;padding:2px 10px;border-radius:999px;'
+                f'<span style="display:inline-block;padding:2px 9px;border-radius:999px;'
                 f'background:{badge_bg};color:{badge_fg};'
                 'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
-                f'font-size:12px;font-weight:500;line-height:1.5;">'
+                f'font-size:11.5px;font-weight:500;line-height:1.5;">'
                 f'{html.escape(badge_txt)}</span></td>'
                 '</tr></table>'
-                f'<div style="margin-top:4px;font-size:12.5px;color:#8b8176;line-height:1.5;">'
+                f'<div style="margin-top:3px;font-size:12px;color:#8b8176;line-height:1.45;">'
                 f'{meta_parts}</div>'
                 '</td></tr>'
             )
-        sched_section_html = (
-            '<tr><td style="padding:24px 28px 26px;background:#ffffff;border-bottom:1px solid #efeae0;">'
+        ddl_section_html = (
+            '<tr><td style="padding:20px 20px 22px;background:#ffffff;border-bottom:1px solid #efeae0;">'
             '<div style="font-size:11px;font-weight:600;letter-spacing:0.14em;color:#8b8176;'
-            'margin-bottom:14px;">日程</div>'
+            'margin-bottom:12px;">DDL</div>'
             '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
             'style="border-collapse:collapse;">'
-            + "".join(sched_rows)
+            + "".join(ddl_rows)
             + '</table></td></tr>'
         )
 
@@ -5022,18 +5106,18 @@ def build_daily_email_content(
         )
         if h_days <= 0:
             h_right_html = (
-                '<span style="display:inline-block;padding:2px 10px;border-radius:999px;'
-                'background:#f9ebe6;color:#a84a2d;font-size:12px;font-weight:600;line-height:1.5;">'
+                '<span style="display:inline-block;padding:2px 9px;border-radius:999px;'
+                'background:#f9ebe6;color:#a84a2d;font-size:11.5px;font-weight:600;line-height:1.5;">'
                 f'{html.escape(h_badge)}</span>'
             )
         else:
             h_right_html = (
-                f'<span style="font-size:13px;color:#8a5a44;font-weight:500;">'
+                f'<span style="font-size:12.5px;color:#8a5a44;font-weight:500;">'
                 f'{html.escape(h_badge)}</span>'
             )
         holiday_rows.append(
             '<tr>'
-            f'<td style="{h_pad}{h_border}vertical-align:middle;padding-right:12px;">'
+            f'<td style="{h_pad}{h_border}vertical-align:middle;padding-right:10px;">'
             f'<span style="font-size:14px;font-weight:500;color:#2a241e;">{html.escape(h_name)}</span>'
             '&nbsp;&nbsp;'
             '<span style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
@@ -5044,9 +5128,9 @@ def build_daily_email_content(
             '</tr>'
         )
     holiday_section_html = (
-        '<tr><td style="padding:20px 28px 24px;background:#faf8f4;">'
+        '<tr><td style="padding:18px 20px 22px;background:#faf8f4;">'
         '<div style="font-size:11px;font-weight:600;letter-spacing:0.14em;color:#8b8176;'
-        'margin-bottom:12px;">节假</div>'
+        'margin-bottom:10px;">节假</div>'
         '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
         'style="border-collapse:collapse;">'
         + "".join(holiday_rows)
@@ -5057,7 +5141,7 @@ def build_daily_email_content(
         '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         f"<title>{html.escape(subject)}</title></head>"
-        '<body style="margin:0;padding:28px 14px;background:#f6f3ed;'
+        '<body style="margin:0;padding:18px 10px;background:#f6f3ed;'
         'font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',\'PingFang SC\','
         '\'Hiragino Sans GB\',\'Microsoft YaHei\',sans-serif;color:#1f1b17;'
         '-webkit-font-smoothing:antialiased;">'
@@ -5065,11 +5149,11 @@ def build_daily_email_content(
         'style="width:100%;max-width:560px;table-layout:fixed;margin:0 auto;background:#ffffff;'
         'border:1px solid #e8e1d5;border-radius:14px;overflow:hidden;">'
         f"{header_banner_html}"
-        '<tr><td style="padding:16px 28px;background:#ffffff;border-bottom:1px solid #efeae0;">'
+        '<tr><td style="padding:14px 20px;background:#ffffff;border-bottom:1px solid #efeae0;">'
         '<div style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
-        f'font-size:12.5px;font-weight:600;letter-spacing:0.14em;color:#5c544b;">{date_pill}</div>'
+        f'font-size:12px;font-weight:600;letter-spacing:0.14em;color:#5c544b;">{date_pill}</div>'
         '</td></tr>'
-        f"{sched_section_html}"
+        f"{ddl_section_html}"
         f"{calendar_section_html}"
         f"{holiday_section_html}"
         '</table></body></html>'
@@ -5192,14 +5276,16 @@ async def send_daily_email_briefing(
     provider = get_active_mail_provider()
     mail_from = get_effective_mail_from(provider)
     recipients = get_mail_recipients()
-    upcoming_targets = get_upcoming_targets(now=cur_now)
     upcoming_holidays = get_upcoming_holidays(cur_now.date(), limit=3)
-    calendar_events, cal_errors = await fetch_upcoming_calendar_events(
+    cal_bundle = await fetch_calendar_bundle(
         now=cur_now,
         client=client,
         window_hours=24,
+        ddl_forward_days=365,
     )
-    for cal_lbl, cal_err in cal_errors:
+    upcoming_targets = cal_bundle["ddls"]
+    calendar_events = cal_bundle["timeline"]
+    for cal_lbl, cal_err in cal_bundle["errors"]:
         logger.warning("抓取日历 [%s] 失败（已跳过，不阻塞发信）: %s", cal_lbl, cal_err)
 
     header_img = _load_daily_email_header_image()
@@ -5279,7 +5365,7 @@ def build_mail_status_html(now: datetime | None = None) -> str:
     mail_from = get_effective_mail_from(provider) if provider else (MAIL_FROM or "未填写")
     last_sent = get_setting("last_daily_mail_at", "尚未发送") or "尚未发送"
     sched_str = (
-        f"每天 {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d}（汇总日程倒计时 + Google 日历未来 24h 时间线 + 节假）"
+        f"每天 {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d}（自动汇总日历 [DDL] + 未来 24h 时间轴 + 节假）"
         if is_daily_mail_schedule_enabled()
         else "已关闭定时发送"
     )
@@ -5289,7 +5375,6 @@ def build_mail_status_html(now: datetime | None = None) -> str:
         else ("Resend API" if provider == "resend" else "未配置")
     )
     status_line = "已就绪" if ok_cfg else f"未就绪（{cfg_err}）"
-    upcoming_cnt = len(get_upcoming_targets(now=cur_now))
     cal_sources = list_calendar_sources_indexed()
     cal_summary = (
         f"已绑定 {len(cal_sources)} 个（" + " ".join(s["label"] for s in cal_sources[:3]) + "）"
@@ -5305,12 +5390,12 @@ def build_mail_status_html(now: datetime | None = None) -> str:
         f"• 发件地址：<code>{html.escape(mail_from)}</code>\n"
         f"• 收件地址：<code>{html.escape(masked_to)}</code>\n"
         f"• 定时计划：{html.escape(sched_str)}\n"
-        f"• 进行中日程：{upcoming_cnt} 项\n"
         f"• Google 日历：{html.escape(cal_summary)}\n"
+        f"• DDL 同步：自动识别日历中带 <code>[DDL]</code> 标签的事件\n"
         f"• 最近发送：<code>{html.escape(last_sent)}</code>"
         "</blockquote>\n\n"
         "绑定/更换收件邮箱：<code>/mail 你的邮箱地址</code>（解绑：<code>/mail off</code>）\n"
-        "管理 Google 日历：<code>/cal</code>  立即发信：<code>/mail</code>"
+        "查看 DDL：<code>/ddl</code>  管理日历：<code>/cal</code>  立即发信：<code>/mail</code>"
     )
 
 
@@ -5370,20 +5455,15 @@ HELP_TEXT = (
     "• <code>/del &lt;序号/区间/名称...&gt;</code> - 支持批量移除（如 <code>/del 3 5</code>、<code>/del 10-12</code> 或 <code>/del 源名</code>）\n"
     "• <code>/export</code> - 导出标准 .opml 订阅文件\n"
     "• <b>直接发送 .opml 文件</b> - 并发探测连通性并批量导入\n\n"
-    f"<b>五、 Google 日历与每日邮件（每天 {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d} 自动送达）</b>\n"
-    "• <code>/cal [add|del]</code> - 绑定/管理 Google 日历（私有 iCal 链接），未来 24 小时日程以时间线展示在邮件倒计时下方\n"
+    f"<b>五、 Google 日历、DDL 与每日邮件（每天 {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d} 自动送达）</b>\n"
+    "• <code>/ddl</code> - 实时读取已绑定 Google 日历中所有带 <code>[DDL]</code> 标签的未来考试与截止日期（支持查看历史 DDL，并提前 24h 自动提醒）\n"
+    "• <code>/cal [add|del]</code> - 绑定/管理 Google 日历（私有 iCal 链接），未来 24 小时日程以莫兰迪时间标尺展示在邮件 DDL 下方\n"
     "• <code>/mail [邮箱地址|off|status]</code> - 绑定收件邮箱、立即发信或查看邮件与日历状态\n\n"
-    "<b>六、 日程倒数看板</b>\n"
-    "• <code>/targets</code> - 查看进行中的日程倒数（精确到天与小时，提前 24h 自动提醒）\n"
-    "• <code>/alltargets</code> - 一键查看全部已过期历史日程（倒序归档并显示已过时长）\n"
-    "• <code>/target &lt;日期&gt; [时间段] &lt;事项&gt; [备注]</code> - 新增或更新日程（支持年份、24h 制、多行批量与 <code>|</code> 复杂备注）\n"
-    "  <i>例：<code>/target 2026-12-23 15:05-16:40 线性代数 教学2B305</code> 或 <code>/target 2027-01-04 思想道德与法治 | 教学3B401 闭卷</code></i>\n"
-    "• <code>/deltarget &lt;事项或序号...&gt;</code> - 手动移除一条或多条进行中日程\n\n"
-    "<b>七、 关键词屏蔽（规则自动连续编号 #1..#N）</b>\n"
+    "<b>六、 关键词屏蔽（规则自动连续编号 #1..#N）</b>\n"
     "• <code>/blocklist</code> - 查看当前屏蔽规则列表\n"
     "• <code>/block &lt;源序号/名称/*&gt; &lt;词...&gt;</code> - 添加屏蔽词并追溯清理历史缓存\n"
     "• <code>/unblock &lt;规则序号/区间...&gt;</code> 或 <code>/unblock &lt;源&gt; &lt;词&gt;</code> - 批量解除屏蔽\n\n"
-    f"<i>每日 {MORNING_DIGEST_HOUR:02d}:{MORNING_DIGEST_MINUTE:02d} 送达早报，{DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d} 邮件汇总日程倒数、Google 日历未来 24h 时间线与节假，全天静默采集，每晚 {EVENING_DIGEST_HOUR:02d}:{EVENING_DIGEST_MINUTE:02d} 准时送达晚报。</i>"
+    f"<i>每日 {MORNING_DIGEST_HOUR:02d}:{MORNING_DIGEST_MINUTE:02d} 送达早报，{DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d} 邮件自动汇总日历 [DDL]、未来 24h 时间轴与节假，全天静默采集，每晚 {EVENING_DIGEST_HOUR:02d}:{EVENING_DIGEST_MINUTE:02d} 准时送达晚报。</i>"
 )
 
 
@@ -5393,6 +5473,7 @@ def get_bot_commands() -> list[BotCommand]:
         BotCommand("menu", "控制中心 · 一键管理全部功能"),
         BotCommand("morning", "早报 · 预览今日 06:00 早报"),
         BotCommand("digest", "晚报 · 预览今日 22:00 晚报"),
+        BotCommand("ddl", "DDL · 查看日历中的未来 [DDL] 倒数"),
         BotCommand("cal", "日历 · 管理 Google 日历与未来 24h 日程"),
         BotCommand("mail", "邮件 · 手动发邮件或查看状态 (/mail)"),
         BotCommand("acm", "竞赛 · 三平台战绩与完整赛程"),
@@ -5408,10 +5489,6 @@ def get_bot_commands() -> list[BotCommand]:
         BotCommand("add", "订阅 · 单个或批量添加 (/add URL)"),
         BotCommand("del", "订阅 · 单个或批量移除 (/del 序号/区间/名称)"),
         BotCommand("export", "订阅 · 导出 OPML 备份文件"),
-        BotCommand("targets", "日程 · 查看进行中日程倒数"),
-        BotCommand("alltargets", "日程 · 查看全部历史日程"),
-        BotCommand("target", "日程 · 添加日程 (/target 日期 事项)"),
-        BotCommand("deltarget", "日程 · 单个或批量删除日程"),
         BotCommand("blocklist", "屏蔽 · 查看关键词屏蔽列表"),
         BotCommand("block", "屏蔽 · 添加屏蔽词 (/block 源 词)"),
         BotCommand("unblock", "屏蔽 · 批量解除屏蔽 (/unblock 序号)"),
@@ -5484,7 +5561,6 @@ def _collect_system_snapshot(context: ContextTypes.DEFAULT_TYPE | None = None) -
         filter_count = sum(len(kws) for kws in filters_map.values())
         last_poll_at = get_setting("last_poll_at", "尚未记录", conn)
 
-    upcoming = get_upcoming_targets(now=now)
     holiday = get_next_holiday(now.date())
     reader_engine = "自托管单页 WebApp" if is_web_digest_enabled() else "Telegra.ph 多卷"
 
@@ -5524,7 +5600,6 @@ def _collect_system_snapshot(context: ContextTypes.DEFAULT_TYPE | None = None) -
         "art_24h": art_24h,
         "filter_count": filter_count,
         "last_poll_at": last_poll_at or "尚未记录",
-        "upcoming": upcoming,
         "holiday": holiday,
         "reader_engine": reader_engine,
         "uptime_str": uptime_str,
@@ -5561,7 +5636,6 @@ def build_home_panel(
     snap = _collect_system_snapshot(context)
     feed_cnt = snap["feed_count"]
     bad_cnt = len(snap["unhealthy"])
-    upcoming = snap["upcoming"]
     filter_cnt = snap["filter_count"]
 
     if bad_cnt:
@@ -5569,20 +5643,18 @@ def build_home_panel(
     else:
         feed_line = f"• 订阅源：<code>{feed_cnt}</code> 源（全部健康）"
 
-    if upcoming:
-        nearest = upcoming[0]
-        cd_txt = format_target_countdown(
-            nearest["target_date"], nearest.get("time_range", ""), now=snap["now"], compact=True
+    h_name, h_days, _ = snap["holiday"]
+    h_cd = format_holiday_countdown(h_days)
+    if snap["calendar_count"] > 0:
+        sched_line = (
+            f"• 日历与 DDL：已绑定 <code>{snap['calendar_count']}</code> 个日历"
+            f"（下个节假：{html.escape(h_name)} <code>{html.escape(h_cd)}</code>）"
         )
-        title_rm = _format_target_title_with_remark(
-            nearest["title"], nearest.get("remark", ""), bold_title=False
-        )
-        extra = f"（共 {len(upcoming)} 项）" if len(upcoming) > 1 else ""
-        sched_line = f"• 近期日程：<code>{html.escape(cd_txt)}</code>  {title_rm}{extra}"
     else:
-        h_name, h_days, _ = snap["holiday"]
-        h_cd = format_holiday_countdown(h_days)
-        sched_line = f"• 近期日程：暂无（下个节假：{html.escape(h_name)} <code>{html.escape(h_cd)}</code>）"
+        sched_line = (
+            f"• 日历与 DDL：未绑定日历"
+            f"（下个节假：{html.escape(h_name)} <code>{html.escape(h_cd)}</code>）"
+        )
 
     acm_parts: list[str] = []
     if snap["cf_handle"]:
@@ -5622,7 +5694,7 @@ def build_home_panel(
             ],
             [
                 InlineKeyboardButton(f"订阅管理 ({feed_cnt})", callback_data="p:feeds:0"),
-                InlineKeyboardButton(f"日程看板 ({len(upcoming)})", callback_data="p:targets"),
+                InlineKeyboardButton("DDL 看板", callback_data="p:ddl"),
             ],
             [
                 InlineKeyboardButton(f"邮件与日历 ({snap['calendar_count']})", callback_data="p:mail"),
@@ -5967,185 +6039,6 @@ def build_feeds_del_confirm_panel(
     return "\n".join(lines), kb
 
 
-def build_targets_panel(now: datetime | None = None) -> tuple[str, InlineKeyboardMarkup]:
-    now_dt = (now or datetime.now(TIMEZONE)).astimezone(TIMEZONE)
-    now_date = now_dt.date()
-    upcoming = get_upcoming_targets(now=now_dt)
-    upcoming_holidays = get_upcoming_holidays(now_date, limit=3)
-
-    quote_lines: list[str] = ["<b>近期日程</b>"]
-    if upcoming:
-        for t in upcoming:
-            cd_lbl = format_target_countdown(
-                t["target_date"], t.get("time_range", ""), now=now_dt, compact=True
-            )
-            dt_lbl = _format_compact_target_dt(
-                t["target_date"], t.get("time_range", ""), today=now_date
-            )
-            title_part = _format_target_title_with_remark(
-                t["title"], t.get("remark", ""), bold_title=False
-            )
-            quote_lines.append(
-                f"• <code>{html.escape(cd_lbl)}</code>  {title_part} (<code>{html.escape(dt_lbl)}</code>)"
-            )
-    else:
-        quote_lines.append("• 暂无进行中的个人日程")
-
-    quote_lines.append("")
-    quote_lines.append("<b>近期节假</b>")
-    for h_name, h_days, h_date in upcoming_holidays:
-        h_cd = format_holiday_countdown(h_days)
-        h_dt = _format_compact_target_dt(h_date, "", today=now_date)
-        quote_lines.append(
-            f"• <code>{html.escape(h_cd)}</code>  {html.escape(h_name)} (<code>{html.escape(h_dt)}</code>)"
-        )
-
-    count_suffix = f"（共 {len(upcoming)} 项）" if upcoming else ""
-    past_count = count_past_targets(now_date)
-    text = (
-        f"<b>日程倒数看板{count_suffix}</b>\n\n"
-        f"<blockquote>{chr(10).join(quote_lines)}</blockquote>\n\n"
-        "<i>每项日程将提前 24 小时自动提醒；过期后自动归档保留，发送 /alltargets 可随时查看历史。</i>"
-    )
-
-    action_row = [InlineKeyboardButton("添加日程", callback_data="i:add_target")]
-    if upcoming:
-        action_row.append(InlineKeyboardButton("删除日程", callback_data="p:tdel"))
-    hist_lbl = f"历史日程 ({past_count})" if past_count > 0 else "历史日程"
-    kb = InlineKeyboardMarkup(
-        [
-            action_row,
-            [
-                InlineKeyboardButton(hist_lbl, callback_data="p:thist:0"),
-                InlineKeyboardButton("返回控制中心", callback_data="p:home"),
-            ],
-        ]
-    )
-    return text, kb
-
-
-PANEL_TARGET_HISTORY_PAGE_SIZE = 15
-
-
-def build_target_history_panel(
-    page: int = 0,
-    now: datetime | None = None,
-) -> tuple[str, InlineKeyboardMarkup]:
-    now_dt = (now or datetime.now(TIMEZONE)).astimezone(TIMEZONE)
-    now_date = now_dt.date()
-    past = get_past_targets(now=now_dt)
-    total = len(past)
-    if total == 0:
-        text = (
-            "<b>历史日程归档</b>\n\n"
-            "<blockquote><b>已过日程</b>\n"
-            "• 暂无已过期的历史日程记录</blockquote>\n\n"
-            "<i>日程过期后将自动归档于此，不再自动删除。</i>"
-        )
-        kb = InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton("查看进行中日程", callback_data="p:targets"),
-                    InlineKeyboardButton("返回控制中心", callback_data="p:home"),
-                ]
-            ]
-        )
-        return text, kb
-
-    total_pages = max(1, (total + PANEL_TARGET_HISTORY_PAGE_SIZE - 1) // PANEL_TARGET_HISTORY_PAGE_SIZE)
-    page = max(0, min(page, total_pages - 1))
-    start = page * PANEL_TARGET_HISTORY_PAGE_SIZE
-    slice_items = past[start : start + PANEL_TARGET_HISTORY_PAGE_SIZE]
-
-    page_suffix = f" · 第 {page + 1}/{total_pages} 页" if total_pages > 1 else ""
-    quote_lines: list[str] = ["<b>已过日程</b>"]
-    for t in slice_items:
-        elapsed_lbl = t.get("elapsed") or format_target_elapsed(
-            t["target_date"], t.get("time_range", ""), now=now_dt, compact=True
-        )
-        dt_lbl = _format_compact_target_dt(
-            t["target_date"], t.get("time_range", ""), today=now_date
-        )
-        title_part = _format_target_title_with_remark(
-            t["title"], t.get("remark", ""), bold_title=False
-        )
-        quote_lines.append(
-            f"• <code>{html.escape(elapsed_lbl)}</code>  {title_part} (<code>{html.escape(dt_lbl)}</code>)"
-        )
-
-    text = (
-        f"<b>历史日程归档（共 {total} 项{page_suffix}）</b>\n\n"
-        f"<blockquote>{chr(10).join(quote_lines)}</blockquote>\n\n"
-        "<i>按日期倒序展示全部已过期日程（不自动删除）。</i>"
-    )
-    rows: list[list[InlineKeyboardButton]] = []
-    if total_pages > 1:
-        rows.append(_build_pagination_row("p:thist", page, total_pages))
-    rows.append(
-        [
-            InlineKeyboardButton("查看进行中日程", callback_data="p:targets"),
-            InlineKeyboardButton("返回控制中心", callback_data="p:home"),
-        ]
-    )
-    return text, InlineKeyboardMarkup(rows)
-
-
-def build_targets_del_panel() -> tuple[str, InlineKeyboardMarkup]:
-    now_dt = datetime.now(TIMEZONE)
-    upcoming = get_upcoming_targets(now=now_dt)
-    if not upcoming:
-        return build_targets_panel(now=now_dt)
-
-    text = "<b>删除日程</b>\n\n请点击要移除的日程："
-    rows: list[list[InlineKeyboardButton]] = []
-    for idx, t in enumerate(upcoming, start=1):
-        dt_lbl = _format_target_datetime_label(
-            t["target_date"],
-            t["days"],
-            t.get("time_range", ""),
-            short=True,
-            today=now_dt.date(),
-        )
-        rm = (t.get("remark") or "").strip()
-        base_name = f"{t['title']} {rm}" if rm else t["title"]
-        lbl = f"[{idx}] {_short_label(base_name, 15)} ({dt_lbl})"
-        rows.append([InlineKeyboardButton(lbl, callback_data=f"p:tdel_cf:{t['id']}")])
-    rows.append([InlineKeyboardButton("返回日程看板", callback_data="p:targets")])
-    return text, InlineKeyboardMarkup(rows)
-
-
-def build_target_del_confirm_panel(target_id: int) -> tuple[str, InlineKeyboardMarkup]:
-    with get_db() as conn:
-        row = conn.execute(
-            "SELECT id, title, target_date, COALESCE(time_range, '') AS time_range, "
-            "COALESCE(remark, '') AS remark "
-            "FROM countdown_targets WHERE id = ?",
-            (target_id,),
-        ).fetchone()
-    if not row:
-        return build_targets_panel()
-
-    dt_lbl = _format_target_datetime_label(
-        row["target_date"], None, row["time_range"] or "", short=False
-    )
-    title_line = _format_target_title_with_remark(
-        row["title"], row["remark"] or "", bold_title=True
-    )
-    text = (
-        "<b>确认删除日程</b>\n\n"
-        f"<blockquote>{title_line}\n<code>{html.escape(dt_lbl)}</code></blockquote>"
-    )
-    kb = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton("确认删除", callback_data=f"p:tdel_ok:{target_id}"),
-                InlineKeyboardButton("取消", callback_data="p:tdel"),
-            ]
-        ]
-    )
-    return text, kb
-
-
 def build_filters_panel(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
     rows = list_filters_indexed()
 
@@ -6286,8 +6179,7 @@ def build_status_text(context: ContextTypes.DEFAULT_TYPE | None = None) -> str:
         f"• 长报引擎：{snap['reader_engine']}\n"
         f"• 订阅源数：<b>{feed_count}</b> 个（健康 {feed_count - len(unhealthy)} / 异常 {len(unhealthy)}）\n"
         f"• 过去 24h 待发池：<b>{snap['art_24h']}</b> 篇（库内累计 {snap['art_total']} 篇）\n"
-        f"• 进行中日程：{len(snap['upcoming'])} 项\n"
-        f"• Google 日历：已绑定 {snap['calendar_count']} 个\n"
+        f"• Google 日历与 DDL：已绑定 {snap['calendar_count']} 个日历（自动识别 [DDL] 标签）\n"
         f"• 关键词屏蔽规则：{snap['filter_count']} 条\n"
         f"• ACM 竞赛账号：{acm_status}\n"
         f"• 最近轮询：{html.escape(snap['last_poll_at'])}\n"
@@ -6773,228 +6665,39 @@ async def cmd_export(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     )
 
 
-# ==================== 日程倒数指令 ====================
-async def _execute_add_target(
-    message,
-    raw_input: str,
-    post_kb: InlineKeyboardMarkup | None = None,
-) -> tuple[bool, str | None]:
-    now_dt = datetime.now(TIMEZONE)
-    now = now_dt.date()
-    raw_lines = [ln.strip() for ln in (raw_input or "").splitlines() if ln.strip()]
-    if not raw_lines:
-        return (
-            False,
-            "请按「日期 [时间] 事项名称 [备注]」格式输入，例如：2026-12-23 15:05-16:40 线性代数 教学2B305",
-        )
-
-    parsed_entries: list[tuple[str, str, str, str, int]] = []
-    errors: list[str] = []
-    for idx_line, ln in enumerate(raw_lines, start=1):
-        target_date, time_range, title, remark, err = parse_target_submission(ln, today=now)
-        if err or not target_date:
-            errors.append(f"第 {idx_line} 行：{err or '输入格式无效'}")
-            continue
-        t_date = datetime.strptime(target_date, "%Y-%m-%d").date()
-        diff_days = (t_date - now).days
-        if diff_days < 0:
-            errors.append(
-                f"第 {idx_line} 行：日期 {target_date} 已经过去，日程倒数仅支持今天及以后的日期。"
-            )
-            continue
-        parsed_entries.append((target_date, time_range, title, remark, diff_days))
-
-    if not parsed_entries:
-        if len(raw_lines) == 1 and errors:
-            return False, errors[0].split("：", 1)[1]
-        return False, "\n".join(errors)
-
-    today_str = now.strftime("%Y-%m-%d")
-    saved_items: list[dict] = []
-    with get_db() as conn:
-        cur = conn.cursor()
-        for target_date, time_range, title, remark, diff_days in parsed_entries:
-            existing = cur.execute(
-                "SELECT id FROM countdown_targets WHERE title = ? AND target_date >= ? ORDER BY id DESC LIMIT 1",
-                (title, today_str),
-            ).fetchone()
-            if existing:
-                cur.execute(
-                    "UPDATE countdown_targets SET target_date = ?, time_range = ?, remark = ? WHERE id = ?",
-                    (target_date, time_range, remark, existing["id"]),
-                )
-                is_update = True
-            else:
-                cur.execute(
-                    "INSERT INTO countdown_targets (title, target_date, time_range, remark) VALUES (?, ?, ?, ?)",
-                    (title, target_date, time_range, remark),
-                )
-                is_update = False
-            saved_items.append(
-                {
-                    "title": title,
-                    "target_date": target_date,
-                    "time_range": time_range,
-                    "remark": remark,
-                    "days": diff_days,
-                    "countdown": format_target_countdown(target_date, time_range, now=now_dt, compact=True),
-                    "is_update": is_update,
-                }
-            )
-        conn.commit()
-
-    if len(saved_items) == 1 and not errors:
-        item = saved_items[0]
-        action_desc = "已为主人更新日程倒数" if item["is_update"] else "已为主人记入日程倒数"
-        dt_lbl = _format_target_datetime_label(
-            item["target_date"], item["days"], item["time_range"], short=False
-        )
-        title_line = _format_target_title_with_remark(
-            item["title"], item["remark"], bold_title=True
-        )
-        remind_hint = (
-            "\n<i>将提前 24 小时自动提醒。</i>"
-            if item["days"] > 0 or item["time_range"]
-            else ""
-        )
-        await message.reply_text(
-            f"{action_desc}：\n"
-            f"• <code>{html.escape(item['countdown'])}</code>  {title_line} (<code>{html.escape(dt_lbl)}</code>)"
-            f"{remind_hint}",
-            parse_mode=ParseMode.HTML,
-            reply_markup=post_kb,
-        )
-        return True, None
-
-    block_lines: list[str] = []
-    for item in saved_items:
-        dt_lbl = _format_target_datetime_label(
-            item["target_date"], item["days"], item["time_range"], short=False
-        )
-        title_line = _format_target_title_with_remark(
-            item["title"], item["remark"], bold_title=False
-        )
-        tag = "更新" if item["is_update"] else "新增"
-        block_lines.append(
-            f"• <code>{html.escape(item['countdown'])}</code>  {title_line} (<code>{html.escape(dt_lbl)}</code>) <i>[{tag}]</i>"
-        )
-
-    msg_parts = [
-        f"<b>已批量处理 {len(saved_items)} 项日程：</b>",
-        f"<blockquote>{chr(10).join(block_lines)}</blockquote>",
-        "<i>每项日程均将提前 24 小时自动提醒。</i>",
-    ]
-    if errors:
-        err_html = "\n".join(f"• {html.escape(e)}" for e in errors)
-        msg_parts.append(f"<i>以下行未能识别已跳过：\n{err_html}</i>")
-    await message.reply_text(
-        "\n\n".join(msg_parts),
-        parse_mode=ParseMode.HTML,
-        reply_markup=post_kb,
-    )
-    return True, None
-
-
-async def cmd_target(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+# ==================== 日历 [DDL] 看板指令 ====================
+async def cmd_ddl(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await auth_check(update):
         return
     _clear_pending(context)
-    raw_msg = (update.effective_message.text or "").strip()
-    parts = raw_msg.split(None, 1)
-    raw_body = parts[1].strip() if len(parts) > 1 else ""
-    if not raw_body:
+    args = context.args or []
+    show_hist = bool(args and args[0].strip().lower() in ("hist", "history", "all", "past", "历史"))
+    sources = list_calendar_sources_indexed()
+    if not sources:
+        text, kb = build_ddl_panel_sync()
         await update.effective_message.reply_text(
-            "格式：<code>/target &lt;日期&gt; [时间段] &lt;事项&gt; [备注]</code>（支持多行批量录入）\n"
-            "<i>示例：\n"
-            "• <code>/target 2026-12-23 15:05-16:40 线性代数 教学2B305</code>\n"
-            "• <code>/target 2027-01-04 15:10-16:45 思想道德与法治 | 教学3B401 闭卷</code>\n"
-            "• <code>/target 20270105 10:45-12:20 高等数学A（一） 教学2B101</code>\n"
-            "• <code>/target 12-23 期末考试</code></i>",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    ok, err_msg = await _execute_add_target(update.effective_message, raw_body)
-    if not ok and err_msg:
-        await update.effective_message.reply_text(html.escape(err_msg), parse_mode=ParseMode.HTML)
-
-
-async def cmd_targets(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await auth_check(update):
-        return
-    _clear_pending(context)
-    text, kb = build_targets_panel()
-    await update.effective_message.reply_text(
-        text,
-        parse_mode=ParseMode.HTML,
-        reply_markup=kb,
-    )
-
-
-async def cmd_alltargets(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await auth_check(update):
-        return
-    _clear_pending(context)
-    text, kb = build_target_history_panel(page=0)
-    await update.effective_message.reply_text(
-        text,
-        parse_mode=ParseMode.HTML,
-        reply_markup=kb,
-    )
-
-
-async def cmd_deltarget(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await auth_check(update):
-        return
-    _clear_pending(context)
-    upcoming = get_upcoming_targets()
-    if not upcoming:
-        await update.effective_message.reply_text("当前暂无进行中的日程可删除。")
-        return
-
-    raw_msg = update.effective_message.text or ""
-    matched, unmatched = resolve_target_selectors(raw_msg, upcoming)
-    if not matched and not unmatched:
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("点选删除日程", callback_data="p:tdel")]])
-        await update.effective_message.reply_text(
-            "支持按名称或顺序批量移除（如 <code>/deltarget 英语四级</code> 或 <code>/deltarget 1 2</code>），也可直接点选：",
+            text + "\n\n" + CALENDAR_ICAL_GUIDE_HTML,
             parse_mode=ParseMode.HTML,
             reply_markup=kb,
         )
         return
-
-    if not matched:
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("查看日程看板", callback_data="p:targets")]])
-        await update.effective_message.reply_text(
-            f"未找到匹配日程：<code>{html.escape(', '.join(unmatched))}</code>，请打开看板核对。",
-            parse_mode=ParseMode.HTML,
-            reply_markup=kb,
-        )
-        return
-
-    removed = delete_targets_by_db_ids([t["id"] for t in matched])
-    if len(removed) == 1:
-        r0 = removed[0]
-        dt_lbl = _format_target_datetime_label(
-            r0["target_date"], None, r0.get("time_range", ""), short=False
-        )
-        title_line = _format_target_title_with_remark(
-            r0["title"], r0.get("remark", ""), bold_title=True
-        )
-        lines = [f"已从看板中移除 {title_line}（<code>{html.escape(dt_lbl)}</code>）。"]
-    else:
-        lines = [f"<b>已批量移除 {len(removed)} 项日程：</b>"]
-        for r in removed:
-            dt_lbl = _format_target_datetime_label(
-                r["target_date"], None, r.get("time_range", ""), short=False
-            )
-            title_line = _format_target_title_with_remark(
-                r["title"], r.get("remark", ""), bold_title=False
-            )
-            lines.append(f"• {title_line}（<code>{html.escape(dt_lbl)}</code>）")
-    if unmatched:
-        lines.append(f"\n<i>未匹配跳过：<code>{html.escape(', '.join(unmatched))}</code></i>")
-    await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+    status_msg = await update.effective_message.reply_text("正在读取 Google 日历中的 [DDL] 事项...")
+    now = datetime.now(TIMEZONE)
+    bundle = await fetch_calendar_bundle(
+        now=now,
+        client=get_http_client(context),
+        window_hours=24,
+        ddl_forward_days=365,
+        ddl_past_days=90 if show_hist else 0,
+    )
+    text, kb = build_ddl_panel_sync(
+        ddls=bundle["ddls"],
+        past_ddls=bundle["past_ddls"],
+        errors=bundle["errors"],
+        now=now,
+        show_history=show_hist,
+    )
+    await status_msg.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
 # ==================== 每日邮件指令 ====================
@@ -7017,7 +6720,7 @@ async def _run_manual_mail_send(
         )
         return
 
-    status_msg = await message.reply_text("正在整理日程倒计时、日历时间线与节假并发送邮件...")
+    status_msg = await message.reply_text("正在同步 Google 日历 [DDL]、时间轴与节假并发送邮件...")
     result = await send_daily_email_briefing(
         now=now,
         is_manual=True,
@@ -7033,7 +6736,7 @@ async def _run_manual_mail_send(
             f"• 主题：{html.escape(result['subject'])}\n"
             f"• 通道：{result['provider'].upper()}\n"
             f"• 收件：<code>{html.escape(recipients)}</code>\n"
-            f"• 内容：日程 {result['target_count']} 项{cal_part} + 节假"
+            f"• 内容：DDL {result['target_count']} 项{cal_part} + 节假"
             "</blockquote>",
             parse_mode=ParseMode.HTML,
         )
@@ -7075,7 +6778,7 @@ async def _execute_bind_mail_to(message, raw_addr: str) -> None:
     await message.reply_text(
         "<b>收件邮箱已绑定</b>\n\n"
         f"<blockquote>• 收件地址：<code>{html.escape(masked)}</code>\n"
-        f"• 定时计划：每天 {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d} 自动汇总日程倒计时、日历时间线与节假</blockquote>\n\n"
+        f"• 定时计划：每天 {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d} 自动汇总日历 [DDL]、未来 24h 时间轴与节假</blockquote>\n\n"
         "现在就可以点下方按钮或发送 <code>/mail</code> 实测收信。",
         parse_mode=ParseMode.HTML,
         reply_markup=kb,
@@ -7182,13 +6885,16 @@ async def _execute_add_calendar(
         return
 
     now = datetime.now(TIMEZONE)
-    preview_events = parse_ics_events_in_window(
+    bundle = parse_ics_calendar_bundle(
         text,
         now=now,
         calendar_label=label,
         window_hours=24,
+        ddl_forward_days=365,
         tz=TIMEZONE,
     )
+    preview_events = bundle["timeline"]
+    preview_ddls = bundle["ddls"]
     created, row = add_or_update_calendar_source(label, ics_url)
     verb = "已绑定" if created else "已更新"
     ev_lines: list[str] = []
@@ -7202,9 +6908,10 @@ async def _execute_add_calendar(
     kb = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("查看日历管理", callback_data="p:cal"),
+                InlineKeyboardButton("查看 DDL 看板", callback_data="p:ddl"),
                 InlineKeyboardButton("立即发测试邮件", callback_data="a:mail:now"),
-            ]
+            ],
+            [InlineKeyboardButton("查看日历管理", callback_data="p:cal")],
         ]
     )
     await status_msg.edit_text(
@@ -7212,10 +6919,11 @@ async def _execute_add_calendar(
         "<blockquote>"
         f"• 名称：<b>{html.escape(row['label'])}</b>（序号 #{row['idx']}）\n"
         f"• 地址：<code>{html.escape(row['masked_url'])}</code>\n"
+        f"• 已识别未来 [DDL]：{len(preview_ddls)} 项\n"
         f"• 未来 24 小时日程（{len(preview_events)} 项）：\n"
         + "\n".join(ev_lines)
         + "</blockquote>\n\n"
-        f"每日 {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d} 邮件将在倒计时下方自动展示未来 24 小时日程。",
+        f"每日 {DAILY_MAIL_HOUR:02d}:{DAILY_MAIL_MINUTE:02d} 邮件将自动汇总日历中的 [DDL] 倒数与未来 24 小时时间轴。",
         parse_mode=ParseMode.HTML,
         reply_markup=kb,
     )
@@ -7236,14 +6944,20 @@ async def cmd_cal(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 reply_markup=kb,
             )
             return
-        status_msg = await update.effective_message.reply_text("正在刷新已绑定日历的未来 24 小时日程...")
+        status_msg = await update.effective_message.reply_text("正在刷新已绑定日历的 [DDL] 与未来 24 小时日程...")
         now = datetime.now(TIMEZONE)
-        events, errors = await fetch_upcoming_calendar_events(
+        bundle = await fetch_calendar_bundle(
             now=now,
             client=get_http_client(context),
             window_hours=24,
+            ddl_forward_days=365,
         )
-        text, kb = build_calendar_panel_sync(events=events, errors=errors, now=now)
+        text, kb = build_calendar_panel_sync(
+            events=bundle["timeline"],
+            errors=bundle["errors"],
+            now=now,
+            ddls=bundle["ddls"],
+        )
         await status_msg.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
         return
 
@@ -7637,32 +7351,6 @@ async def handle_pending_text_input(update: Update, context: ContextTypes.DEFAUL
         await _execute_add_feeds_batch(update.effective_message, context, urls, post_kb=post_kb)
         return
 
-    if action_type == "add_target":
-        post_kb = InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton("继续添加", callback_data="i:add_target"),
-                    InlineKeyboardButton("查看日程看板", callback_data="p:targets"),
-                ],
-                [InlineKeyboardButton("返回控制中心", callback_data="p:home")],
-            ]
-        )
-        ok, err_msg = await _execute_add_target(
-            update.effective_message, raw_text, post_kb=post_kb
-        )
-        if ok:
-            _clear_pending(context)
-        else:
-            cancel_kb = InlineKeyboardMarkup(
-                [[InlineKeyboardButton("取消并返回日程看板", callback_data="i:cancel:targets")]]
-            )
-            await update.effective_message.reply_text(
-                f"{html.escape(err_msg or '输入有误')}\n请重新输入，或点击下方取消：",
-                parse_mode=ParseMode.HTML,
-                reply_markup=cancel_kb,
-            )
-        return
-
     if action_type == "add_block":
         feed_id = int(pending.get("feed_id", 0))
         keywords = [kw.strip() for kw in raw_text.split() if kw.strip()]
@@ -7773,7 +7461,6 @@ LEGACY_CALLBACK_MAP = {
     "menu_poll": "a:poll",
     "menu_status": "p:status",
     "menu_list": "p:feeds:0",
-    "menu_targets": "p:targets",
     "menu_blocklist": "p:filters:0",
     "menu_export": "a:export",
     "menu_help": "p:help",
@@ -7844,16 +7531,40 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         await _edit_panel(query, text, kb)
         return
 
-    if data == "p:targets":
+    if data in ("p:ddl", "p:ddl_hist"):
         _clear_pending(context)
-        text, kb = build_targets_panel()
-        await _edit_panel(query, text, kb)
-        return
-
-    if len(parts) == 3 and parts[0] == "p" and parts[1] == "thist" and parts[2].isdigit():
-        _clear_pending(context)
-        text, kb = build_target_history_panel(page=int(parts[2]))
-        await _edit_panel(query, text, kb)
+        show_hist = data == "p:ddl_hist"
+        sources = list_calendar_sources_indexed()
+        if sources:
+            await query.answer("正在读取 Google 日历 [DDL]...")
+            now = datetime.now(TIMEZONE)
+            bundle = await fetch_calendar_bundle(
+                now=now,
+                client=get_http_client(context),
+                window_hours=24,
+                ddl_forward_days=365,
+                ddl_past_days=90 if show_hist else 0,
+            )
+            text, kb = build_ddl_panel_sync(
+                ddls=bundle["ddls"],
+                past_ddls=bundle["past_ddls"],
+                errors=bundle["errors"],
+                now=now,
+                show_history=show_hist,
+            )
+            try:
+                await query.edit_message_text(
+                    text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb,
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
+            except BadRequest as exc:
+                if "message is not modified" not in str(exc).lower():
+                    raise
+        else:
+            text, kb = build_ddl_panel_sync()
+            await _edit_panel(query, text, kb)
         return
 
     if data == "p:mail":
@@ -7866,14 +7577,20 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         _clear_pending(context)
         sources = list_calendar_sources_indexed()
         if sources:
-            await query.answer("正在刷新未来 24 小时日历...")
+            await query.answer("正在刷新日历 [DDL] 与未来 24h 日程...")
             now = datetime.now(TIMEZONE)
-            events, errors = await fetch_upcoming_calendar_events(
+            bundle = await fetch_calendar_bundle(
                 now=now,
                 client=get_http_client(context),
                 window_hours=24,
+                ddl_forward_days=365,
             )
-            text, kb = build_calendar_panel_sync(events=events, errors=errors, now=now)
+            text, kb = build_calendar_panel_sync(
+                events=bundle["timeline"],
+                errors=bundle["errors"],
+                now=now,
+                ddls=bundle["ddls"],
+            )
             try:
                 await query.edit_message_text(
                     text,
@@ -7900,29 +7617,6 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         removed = delete_calendar_source_by_id(int(parts[2]))
         toast = f"已移除日历：{removed['label']}" if removed else "该日历已不存在"
         text, kb = build_calendar_panel_sync(events=None)
-        await _edit_panel(query, text, kb, toast=toast)
-        return
-
-    if data == "p:tdel":
-        _clear_pending(context)
-        text, kb = build_targets_del_panel()
-        await _edit_panel(query, text, kb)
-        return
-
-    if len(parts) == 3 and parts[0] == "p" and parts[1] == "tdel_cf" and parts[2].isdigit():
-        _clear_pending(context)
-        text, kb = build_target_del_confirm_panel(int(parts[2]))
-        await _edit_panel(query, text, kb)
-        return
-
-    if len(parts) == 3 and parts[0] == "p" and parts[1] == "tdel_ok" and parts[2].isdigit():
-        _clear_pending(context)
-        t_id = int(parts[2])
-        with get_db() as conn:
-            row = conn.execute("SELECT title FROM countdown_targets WHERE id = ?", (t_id,)).fetchone()
-            conn.execute("DELETE FROM countdown_targets WHERE id = ?", (t_id,))
-        toast = f"已删除日程：{row['title']}" if row else "日程已不存在"
-        text, kb = build_targets_panel()
         await _edit_panel(query, text, kb, toast=toast)
         return
 
@@ -8043,23 +7737,6 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         await _edit_panel(query, text, kb)
         return
 
-    if data == "i:add_target":
-        _set_pending(context, "add_target")
-        text = (
-            "<b>添加日程倒数</b>\n\n"
-            "请直接发送「<code>日期 [24h时间/时间段] 事项 [备注]</code>」（支持一次粘贴多行）：\n"
-            "• <code>2026-12-23 15:05-16:40 线性代数 教学2B305</code>\n"
-            "• <code>2027-01-04 15:10-16:45 思想道德与法治 | 教学3B401 闭卷</code>\n"
-            "• <code>20270105 10:45-12:20 高等数学A（一） 教学2B101</code>\n"
-            "• <code>12-23 期末考试</code>\n\n"
-            "<i>支持 4 位/2 位年份与 8 位紧凑日期；每项日程会提前 24 小时提醒，同名事项将自动更新（5 分钟内有效）。</i>"
-        )
-        kb = InlineKeyboardMarkup(
-            [[InlineKeyboardButton("取消并返回日程看板", callback_data="i:cancel:targets")]]
-        )
-        await _edit_panel(query, text, kb)
-        return
-
     if data == "i:bind_mail_to":
         _set_pending(context, "bind_mail_to")
         cur_recs = get_mail_recipients()
@@ -8176,8 +7853,6 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         target = parts[2]
         if target == "feeds":
             text, kb = build_feeds_panel(0)
-        elif target == "targets":
-            text, kb = build_targets_panel()
         elif target == "mail":
             text, kb = build_mail_panel()
         elif target == "cal":
@@ -11144,8 +10819,8 @@ async def job_contest_reminders(context: ContextTypes.DEFAULT_TYPE) -> None:
         set_setting("reminded_contests", json.dumps(reminded[-60:], ensure_ascii=False))
 
 
-def _format_target_countdown_phrase(minutes_left: int) -> str:
-    """格式化日程距离开始的中文相对时长提示"""
+def _format_ddl_countdown_phrase(minutes_left: int) -> str:
+    """格式化 [DDL] 距离开始的中文相对时长提示"""
     if 23 * 60 + 40 <= minutes_left <= 24 * 60 + 15:
         return "约 24 小时"
     if minutes_left >= 60:
@@ -11154,23 +10829,24 @@ def _format_target_countdown_phrase(minutes_left: int) -> str:
     return f"约 {max(1, minutes_left)} 分钟"
 
 
-def evaluate_due_target_reminders(
+def evaluate_due_ddl_reminders(
+    ddls: list[dict],
     now: datetime | None = None,
     reminded_keys: set[str] | None = None,
 ) -> list[dict]:
-    """筛选当前达到提前 24h 提醒条件（纯日期按前一天 09:00，不足 24h 补发 1 次）的日程"""
+    """筛选当前达到提前 24h 提醒条件（纯日期按前一天 09:00，不足 24h 补发 1 次）的日历 [DDL]"""
     cur_now = (now or datetime.now(TIMEZONE)).astimezone(TIMEZONE)
-    upcoming = get_upcoming_targets(now=cur_now)
     seen_keys = reminded_keys or set()
     due: list[dict] = []
 
-    for t in upcoming:
+    for t in ddls:
         try:
             y, m, d = (int(p) for p in t["target_date"].split("-"))
         except Exception:
             continue
-        start_hm = t.get("start_time") or _extract_target_start_time(t.get("time_range", ""))
-        rem_key = f"{t['id']}:{t['target_date']}:{start_hm or 'ALLDAY'}"
+        start_hm = t.get("start_time") or _extract_ddl_start_time(t.get("time_range", ""))
+        uid_key = (t.get("uid") or t.get("title") or "").strip()
+        rem_key = f"{uid_key}:{t['target_date']}:{start_hm or 'ALLDAY'}"
         if rem_key in seen_keys:
             continue
 
@@ -11183,7 +10859,7 @@ def evaluate_due_target_reminders(
             remind_at = event_dt - timedelta(hours=24)
             if remind_at <= cur_now < event_dt:
                 mins_left = max(1, int((event_dt - cur_now).total_seconds() // 60))
-                dt_lbl = _format_target_datetime_label(
+                dt_lbl = _format_ddl_datetime_label(
                     t["target_date"],
                     t["days"],
                     t.get("time_range", ""),
@@ -11196,7 +10872,7 @@ def evaluate_due_target_reminders(
                         "reminder_key": rem_key,
                         "dt_label": dt_lbl,
                         "is_timed": True,
-                        "countdown_phrase": _format_target_countdown_phrase(mins_left),
+                        "countdown_phrase": _format_ddl_countdown_phrase(mins_left),
                     }
                 )
         else:
@@ -11204,7 +10880,7 @@ def evaluate_due_target_reminders(
             remind_at = datetime(prev_day.year, prev_day.month, prev_day.day, 9, 0, tzinfo=TIMEZONE)
             cutoff_dt = datetime(y, m, d, 0, 0, tzinfo=TIMEZONE)
             if remind_at <= cur_now < cutoff_dt:
-                dt_lbl = _format_target_datetime_label(
+                dt_lbl = _format_ddl_datetime_label(
                     t["target_date"], t["days"], "", short=True, today=cur_now.date()
                 )
                 due.append(
@@ -11219,40 +10895,55 @@ def evaluate_due_target_reminders(
     return due
 
 
-async def run_target_reminders_check(
+async def run_ddl_reminders_check(
     bot,
     chat_id: int,
     now: datetime | None = None,
+    client: httpx.AsyncClient | None = None,
 ) -> list[dict]:
-    """执行一轮日程提前 24h 提醒巡检与持久化去重，返回成功发送的条目"""
+    """执行一轮日历 [DDL] 提前 24h 提醒巡检与持久化去重，返回成功发送的条目"""
+    if count_calendar_sources() == 0:
+        return []
+    cur_now = (now or datetime.now(TIMEZONE)).astimezone(TIMEZONE)
+    bundle = await fetch_calendar_bundle(
+        now=cur_now,
+        client=client,
+        window_hours=24,
+        ddl_forward_days=30,
+        ddl_past_days=0,
+    )
+    ddls = bundle["ddls"]
+    if not ddls:
+        return []
+
     try:
-        reminded: list[str] = json.loads(get_setting("reminded_targets", "[]") or "[]")
+        reminded: list[str] = json.loads(get_setting("reminded_ddls", "[]") or "[]")
         if not isinstance(reminded, list):
             reminded = []
     except Exception:
         reminded = []
     reminded_set = set(reminded)
 
-    due = evaluate_due_target_reminders(now=now, reminded_keys=reminded_set)
+    due = evaluate_due_ddl_reminders(ddls, now=cur_now, reminded_keys=reminded_set)
     if not due:
         return []
 
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("查看日程看板", callback_data="p:targets")]])
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("查看 DDL 看板", callback_data="p:ddl")]])
     sent_items: list[dict] = []
     for item in due:
         if item["is_timed"]:
             hint_line = (
-                f"主人，这项日程距离开始还有{item['countdown_phrase']}，"
+                f"主人，这项 DDL 距离开始还有{item['countdown_phrase']}，"
                 "提前备忘一下，记得提前做好准备。"
             )
         else:
-            hint_line = "主人，这项日程就在明天，提前向主人备忘一声，祝明日一切顺心。"
+            hint_line = "主人，这项 DDL 就在明天，提前向主人备忘一声，祝明日一切顺心。"
 
-        title_line = _format_target_title_with_remark(
+        title_line = _format_ddl_title_with_remark(
             item["title"], item.get("remark", ""), bold_title=True
         )
         msg_html = (
-            "<b>日程提前提醒</b>\n\n"
+            "<b>DDL 提前提醒</b>\n\n"
             "<blockquote>"
             f"{title_line}\n"
             f"<code>{html.escape(item['dt_label'])}</code>"
@@ -11270,18 +10961,18 @@ async def run_target_reminders_check(
             reminded.append(item["reminder_key"])
             reminded_set.add(item["reminder_key"])
             sent_items.append(item)
-            logger.info("已发送日程 24h 提醒: %s (%s)", item["reminder_key"], item["title"])
+            logger.info("已发送 DDL 24h 提醒: %s (%s)", item["reminder_key"], item["title"])
         except Exception as exc:
-            logger.warning("发送日程提醒失败 (%s): %s", item["reminder_key"], exc)
+            logger.warning("发送 DDL 提醒失败 (%s): %s", item["reminder_key"], exc)
 
     if sent_items:
-        set_setting("reminded_targets", json.dumps(reminded[-120:], ensure_ascii=False))
+        set_setting("reminded_ddls", json.dumps(reminded[-160:], ensure_ascii=False))
     return sent_items
 
 
-async def job_target_reminders(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """每 10 分钟静默巡检：在日程开始前 24 小时自动发送 1 次温和提醒（绝不重复刷屏）"""
-    await run_target_reminders_check(context.bot, ADMIN_USER_ID)
+async def job_ddl_reminders(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """每 30 分钟静默巡检已绑定 Google 日历中的 [DDL]：开始前 24 小时自动发送 1 次温和提醒"""
+    await run_ddl_reminders_check(context.bot, ADMIN_USER_ID, client=get_http_client(context))
 
 
 async def _run_morning_preview(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -11681,13 +11372,8 @@ def main() -> None:
     app.add_handler(CommandHandler("monthly", cmd_monthly))
     app.add_handler(CommandHandler("annual", cmd_annual))
 
-    # 日程倒数指令
-    app.add_handler(CommandHandler("target", cmd_target))
-    app.add_handler(CommandHandler("targets", cmd_targets))
-    app.add_handler(CommandHandler("alltargets", cmd_alltargets))
-    app.add_handler(CommandHandler("deltarget", cmd_deltarget))
-
-    # Google 日历与每日邮件指令
+    # Google 日历、[DDL] 看板与每日邮件指令
+    app.add_handler(CommandHandler("ddl", cmd_ddl))
     app.add_handler(CommandHandler("cal", cmd_cal))
     app.add_handler(CommandHandler("calendar", cmd_cal))
     app.add_handler(CommandHandler("mail", cmd_mail))
@@ -11741,9 +11427,9 @@ def main() -> None:
         job_kwargs={"misfire_grace_time": 120, "coalesce": True, "max_instances": 1},
     )
     job_queue.run_repeating(
-        job_target_reminders,
-        interval=timedelta(minutes=10),
-        first=90,
+        job_ddl_reminders,
+        interval=timedelta(minutes=30),
+        first=120,
         job_kwargs={"misfire_grace_time": 120, "coalesce": True, "max_instances": 1},
     )
 
